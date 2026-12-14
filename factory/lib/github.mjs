@@ -77,6 +77,14 @@ export async function issueContext(gh, number, { related = false } = {}) {
   return ctx;
 }
 
+/** The issue a pull request implements: a closing keyword in its body, else a factory/issue-<n> branch. */
+export function linkedIssueNumber(body, headRef) {
+  const m = String(body ?? '').match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/i);
+  if (m) return Number(m[1]);
+  const b = String(headRef ?? '').match(/^factory\/issue-(\d+)$/);
+  return b ? Number(b[1]) : undefined;
+}
+
 export async function prFiles(gh, number) {
   return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
 }
@@ -124,6 +132,10 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           const folded = e.comments.map((c) => `- \`${c.path}:${c.line}\` ${c.body}`).join('\n');
           await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: `${e.body}\n\n${folded}` });
         }
+        break;
+      case 'requestReviewers':
+        try { await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/requested_reviewers`, { reviewers: e.reviewers }); }
+        catch (err) { if (!/422/.test(err.message)) throw err; } // e.g. already reviewed or not a collaborator: the mention still notifies
         break;
       case 'status':
         await gh.req('POST', `/repos/{repo}/statuses/${e.sha}`, { state: e.state, context: e.context, description: e.description.slice(0, 140), target_url: e.targetUrl }); break;

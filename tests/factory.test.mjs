@@ -377,3 +377,72 @@ test('runs compact at 100k tokens on haiku and 200k on every other model', async
   assert.equal(windowOf(runArgs('architect', {}, { model: 'claude-haiku-5-5' }, '{}')), 100000, 'override to haiku');
   assert.equal(windowOf(runArgs('cpp-implementer', { model: 'sonnet' }, {}, '{}')), 200000, 'override away from haiku');
 });
+
+test('code review: four lenses, findings deduped by line, lens tags and the contract on the review', () => {
+  const ctx = { hop: 2, subject: { type: 'pr', number: 8, headRef: 'factory/issue-5', headSha: 'sha8' } };
+  const out = {
+    verdict: 'changes', summary_markdown: 'S',
+    contract: [{ rule: 'Armour at zero means destroyed', source: 'brief, Behaviour' }],
+    comments: [
+      { path: 'a.h', line: 17, body: 'Zero-armour spec starts alive.', blocking: true, lenses: ['contract'] },
+      { path: 'a.h', line: 17, body: 'zero-armour  spec starts alive.', blocking: false, lenses: ['entry-points'] },
+      { path: 'a.h', line: 17, body: 'Default state is 0/0 yet alive.', blocking: false, lenses: ['entry-points', 'bugs'] },
+      { path: 'a.cpp', line: 3, body: 'Nit worth knowing.', blocking: false, lenses: ['bugs'] },
+    ],
+  };
+  const review = planEffects('code-reviewer', out, ctx).find((f) => f.op === 'review');
+  assert.equal(review.event, 'REQUEST_CHANGES');
+  assert.equal(review.comments.length, 2, 'same line merged; non-blocking findings still posted');
+  const [merged, nit] = review.comments;
+  assert.match(merged.body, /^\*\*Blocking:\*\* Zero-armour spec starts alive\.\n\n---\n\nDefault state is 0\/0 yet alive\./);
+  assert.match(merged.body, /Found by: contract, entry points, bug checklist<\/sub>$/);
+  assert.doesNotMatch(nit.body, /Blocking/);
+  assert.match(review.body, /<summary>Contract checked \(1\)<\/summary>[\s\S]*Armour at zero means destroyed <sub>\(brief, Behaviour\)<\/sub>/);
+});
+
+test('the reviewer gets the linked issue as its spec', async () => {
+  const { linkedIssueNumber } = await import('../factory/lib/github.mjs');
+  assert.equal(linkedIssueNumber('Closes #5\n\nmore', 'factory/issue-9'), 5);
+  assert.equal(linkedIssueNumber('This fixes #12.', 'x'), 12);
+  assert.equal(linkedIssueNumber('see #3', 'factory/issue-9'), 9);
+  assert.equal(linkedIssueNumber('see #3', 'feat/x'), undefined);
+  const context = { number: 5, title: 'Damage', author: 'Cadacious', association: 'OWNER', labels: [], body: 'brief', comments: [] };
+  const p = buildPrompt('code-reviewer', { subject: { type: 'pr', number: 8, headRef: 'factory/issue-5', headSha: 'abcdef1234567' }, hop: 1, event: 'e', context, contextRole: 'spec', projectOnly: true });
+  assert.match(p, /implements issue #5\. Its brief and plan, below, are the spec/);
+  assert.match(p, /all four passes[\s\S]*dedupe/);
+  assert.doesNotMatch(p, /need not fetch it again/);
+});
+
+test('code-reviewer schema requires the contract and lenses on every comment', async () => {
+  const { validate } = await import('../factory/lib/validate.mjs');
+  const { readFileSync } = await import('node:fs');
+  const schema = JSON.parse(readFileSync(new URL('../factory/schemas/code-reviewer.json', import.meta.url)));
+  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: false, lenses: ['bugs'] }] };
+  assert.deepEqual(validate(schema, good), []);
+  assert.ok(validate(schema, { ...good, contract: undefined }).length);
+  assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: [] }] }).length);
+  assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: ['vibes'] }] }).length);
+});
+
+test('ready for review: announced once per head commit when every factory status is green', async () => {
+  const { readyPlan, reviewersFrom, readyMarker } = await import('../factory/lib/ready.mjs');
+  const pr = { number: 8, state: 'open', draft: false, head: { ref: 'factory/issue-5', sha: 'abc123def4567890' }, labels: [] };
+  const ok = (context) => ({ context, state: 'success', description: `${context} ok` });
+  const base = { pr, statuses: [ok('factory/code-review'), ok('factory/perf')], files: ['Source/x.cpp'], comments: [], reviewers: ['Cadacious'] };
+  const plan = readyPlan(base);
+  assert.equal(plan.ready, true);
+  assert.deepEqual(plan.effects[0], { op: 'requestReviewers', pr: 8, reviewers: ['Cadacious'] });
+  assert.match(plan.effects[1].body, /^@Cadacious \*\*Ready for your review\.\*\*/);
+  assert.ok(plan.effects[1].body.includes(readyMarker(pr.head.sha)));
+  assert.match(readyPlan({ ...base, comments: [plan.effects[1].body] }).reason, /already announced/);
+  assert.match(readyPlan({ ...base, statuses: [ok('factory/code-review')] }).reason, /factory\/perf \(not set\)/);
+  assert.match(readyPlan({ ...base, statuses: [ok('factory/perf'), { context: 'factory/code-review', state: 'failure' }] }).reason, /code-review \(failure\)/);
+  assert.match(readyPlan({ ...base, files: ['Content/Data/Story/Scenes.csv'] }).reason, /factory\/originality \(not set\)/);
+  assert.match(readyPlan({ ...base, statuses: [...base.statuses, { context: 'factory/originality', state: 'pending' }] }).reason, /originality \(pending\)/);
+  assert.equal(readyPlan({ ...base, files: ['Content/Data/Story/Scenes.csv'], statuses: [...base.statuses, ok('factory/originality')] }).ready, true);
+  assert.match(readyPlan({ ...base, pr: { ...pr, head: { ...pr.head, ref: 'feat/mine' } } }).reason, /not a factory branch/);
+  assert.match(readyPlan({ ...base, pr: { ...pr, draft: true } }).reason, /draft/);
+  assert.match(readyPlan({ ...base, pr: { ...pr, labels: [{ name: 'factory:halted' }] } }).reason, /halted/);
+  assert.match(readyPlan({ ...base, reviewers: [] }).reason, /FACTORY_REVIEWERS/);
+  assert.deepEqual(reviewersFrom({ FACTORY_REVIEWERS: '@Cadacious, bob  bad;name' }), ['Cadacious', 'bob']);
+});

@@ -29,7 +29,7 @@ const TASK = {
   'content-builder': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Build the content for ${subjectLine(s)}. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'story-writer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Write the scenes for ${subjectLine(s)} with the write-scene skill. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'test-engineer': (s) => `Add Unreal Automation tests for ${subjectLine(s)}. You are on its branch. Commit the tests; do not push.`,
-  'code-reviewer': (s) => `Review ${subjectLine(s)}. Read the diff with \`gh pr diff ${s.number}\`.`,
+  'code-reviewer': (s) => `Review ${subjectLine(s)}. Read the diff with \`gh pr diff ${s.number}\`. Make all four passes from your instructions in this one run, then dedupe and return every relevant finding.`,
   'originality-reviewer': (s) => `Review ${subjectLine(s)} for originality against the guardrails. Read the diff with \`gh pr diff ${s.number}\`.`,
   'perf-sentinel': (s) => `Report frame time on the reference scene for ${subjectLine(s)}. The factory has already run \`scripts/unreal/perf.ps1\`; its result is \`Saved/Perf/latest.json\` and it decides the commit status. Do not run the capture again. Explain the numbers (or why there are none), using Unreal MCP's profiling tools if you need to name the top costs.`,
   'build-doctor': (s, d) => `The build failed for ${subjectLine(s)} at stage \`${d?.stage ?? 'unknown'}\`. Log excerpt:\n\n\`\`\`\n${String(d?.log_tail ?? '').slice(-6000)}\n\`\`\`\n\nDiagnose it, fix it on this branch, commit, and do not push.`,
@@ -85,13 +85,15 @@ export function issueBlock(c, { nonce = randomBytes(6).toString('hex'), projectO
   ].join('\n\n');
 }
 
-export function buildPrompt(agent, { subject, hop, event, data, context, projectOnly = false, nonce }) {
+export function buildPrompt(agent, { subject, hop, event, data, context, projectOnly = false, nonce, contextRole = 'subject' }) {
   const task = TASK[agent];
   if (!task) throw new Error(`no prompt for agent ${agent}`);
   return [
     `Factory event: ${event}. You are step ${hop} of at most 5 before a human must act.`,
     task(subject, data),
-    context ? `${issueBlock(context, { projectOnly, nonce })}\n\nThe issue above is current; you need not fetch it again.${projectOnly ? ' Work from it; do not fetch the comments it leaves out.' : ''}` : '',
+    context && contextRole === 'spec'
+      ? `This pull request implements issue #${context.number}. Its brief and plan, below, are the spec you review against.\n\n${issueBlock(context, { projectOnly, nonce })}`
+      : context ? `${issueBlock(context, { projectOnly, nonce })}\n\nThe issue above is current; you need not fetch it again.${projectOnly ? ' Work from it; do not fetch the comments it leaves out.' : ''}` : '',
     'Finish by returning the structured result the schema asks for. The factory applies it to GitHub; you have no GitHub write access.',
   ].filter(Boolean).join('\n\n');
 }
