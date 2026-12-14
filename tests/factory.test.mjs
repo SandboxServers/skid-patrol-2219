@@ -412,6 +412,7 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   assert.ok(validate(schema, { ...good, contract: undefined }).length);
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: [] }] }).length);
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: ['vibes'] }] }).length);
+});
 
 test('ready for review: announced once per head commit when every factory status is green', async () => {
   const { readyPlan, reviewersFrom, readyMarker } = await import('../factory/lib/ready.mjs');
