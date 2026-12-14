@@ -18,8 +18,8 @@ import { route, classifySender, ROSTER } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop.mjs';
 import { validate } from './lib/validate.mjs';
 import { planEffects, pushPlan } from './lib/effects.mjs';
-import { buildPrompt, TOOLS } from './lib/prompts.mjs';
-import { client, threadTexts, prFiles, execute } from './lib/github.mjs';
+import { buildPrompt } from './lib/prompts.mjs';
+import { client, threadTexts, prFiles, execute, issueContext } from './lib/github.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 
@@ -141,23 +141,20 @@ function perfPreflight(outDir) {
   return readJson(dest);
 }
 
-function cmdRun(a) {
+async function cmdRun(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
   const schemaPath = join(ROOT, 'factory', 'schemas', `${agent}.json`);
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data });
-  const claudeArgs = [
-    '-p', prompt,
-    '--plugin-dir', join(ROOT, 'plugins', 'skid-factory'),
-    '--agent', `skid-factory:${agent}`,
-    '--model', a.model ?? w.model ?? ROSTER[agent].model,
-    '--effort', a.effort ?? w.effort ?? ROSTER[agent].effort,
-    '--output-format', 'json',
-    '--json-schema', readFileSync(schemaPath, 'utf8'),
-    '--permission-mode', 'dontAsk',
-    '--allowedTools', TOOLS[agent].join(','),
-    '--max-turns', String(a['max-turns'] ?? 60),
-  ];
+  // Agents woken on an issue get it in the prompt, so reading their subject never hinges on a tool call.
+  let context;
+  if (w.subject?.type === 'issue' && a.offline !== true) {
+    try { context = await issueContext(client(), w.subject.number, { related: agent === 'triage' }); }
+    catch (e) { console.error(`could not fetch issue #${w.subject.number}; the agent will read it itself: ${e.message}`); }
+  }
+  // Windows-lane agents run on the workstation: they see only what project members wrote.
+  const projectOnly = ROSTER[agent]?.lane === 'windows';
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, projectOnly });
+  const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   const outFile = String(a.out ?? 'result.json');
   const outDir = dirname(outFile) || '.';
@@ -166,10 +163,32 @@ function cmdRun(a) {
     const perf = perfPreflight(outDir);
     summary(`perf capture: ${perf.status}${perf.frame?.p95 != null ? ` (p95 ${perf.frame.p95} ms / ${perf.budget_ms} ms)` : ''}`);
   }
-  const r = spawnSync(process.env.CLAUDE_BIN ?? 'claude', claudeArgs, { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
+  // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
+  // Windows command line (~32 K characters).
+  const r = spawnSync(process.env.CLAUDE_BIN ?? 'claude', claudeArgs, { cwd: ROOT, env, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
   if (r.error) throw r.error;
   const { final } = finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') });
   summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
+}
+
+/**
+ * Arguments for a factory `claude -p` run. Runs skip permission checks: the owner chose this so that
+ * agents are never stopped by an allowlist gap. What still holds: the job's GitHub token is read-only,
+ * checkout keeps no push credentials, and only the separate apply job writes, after validating the
+ * result and pushing nothing but factory/ branches. The prompt itself is passed on stdin.
+ */
+export function runArgs(agent, w, a, schema) {
+  return [
+    '-p',
+    '--plugin-dir', join(ROOT, 'plugins', 'skid-factory'),
+    '--agent', `skid-factory:${agent}`,
+    '--model', a.model ?? w.model ?? ROSTER[agent].model,
+    '--effort', a.effort ?? w.effort ?? ROSTER[agent].effort,
+    '--output-format', 'json',
+    '--json-schema', schema,
+    '--dangerously-skip-permissions',
+    '--max-turns', String(a['max-turns'] ?? 60),
+  ];
 }
 
 /**

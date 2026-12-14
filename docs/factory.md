@@ -20,7 +20,7 @@ The design ([docs/design/README.md](design/README.md), "Event-driven software fa
 ## One event, end to end
 
 1. **Route** (GitHub-hosted, default-branch code). `node factory/cli.mjs route` reads the event, ignores forks and bots other than the factory App, enforces the human gate on `spec:approved`, works out the hop, and outputs the wakes split by lane.
-2. **Agent** (hosted or `[self-hosted, windows, unreal]`). `cli.mjs run` starts `claude -p --agent skid-factory:<agent> --model <m> --effort <e> --json-schema <schema> --permission-mode dontAsk --allowedTools <list>`. The job token is read-only and the tool list has no `git push`, `gh pr create` or `gh api`. Implementers commit on `factory/issue-<n>`. `cli.mjs bundle` packs only the new commits into `branch.bundle`; the result and bundle are uploaded as an artifact.
+2. **Agent** (hosted or `[self-hosted, windows, unreal]`). `cli.mjs run` starts `claude -p --agent skid-factory:<agent> --model <m> --effort <e> --json-schema <schema> --dangerously-skip-permissions`. Permission checks are off by the owner's choice, so an allowlist gap never stops a run. The job token is read-only and checkout keeps no push credentials, so an agent still cannot write to GitHub. Implementers commit on `factory/issue-<n>`. `cli.mjs bundle` packs only the new commits into `branch.bundle`; the result and bundle are uploaded as an artifact.
 3. **Apply** (GitHub-hosted, default-branch code, never the agent's workspace). `cli.mjs push` re-validates the result, recomputes the branch from it (`pushTarget`: `factory/*` only; a human's PR branch is never pushed), and pushes the bundle. `cli.mjs apply` writes the comments, labels, PRs, statuses and draft releases, each signed with the next hop marker.
 4. Those writes are new events from the App's bot, so the chain continues until an agent has nothing to hand on, a human gate is reached, or hop 5.
 
@@ -54,7 +54,7 @@ perf-sentinel's status comes from the factory, not the agent. `cli.mjs run` runs
 
 ## Run transcripts
 
-The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json` and Lore assets. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or a tool is denied, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
+The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json` and Lore assets. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or reports a denied tool, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
 
 Models and reasoning effort per agent are in `ROSTER` and in each agent's frontmatter; a test fails if they disagree.
 
@@ -63,6 +63,9 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges.
 - **Hop limit**: a human acting resets the count to 0; after 5 agent steps the thread gets `factory:halted` and stops until a human removes it.
 - **No write tokens in agents**: writes happen only in `apply`, with code from the default branch, after schema validation.
+- **Permission checks are off** (`--dangerously-skip-permissions`) on both lanes, by the owner's choice. An agent can run any command on its runner. The repository is public, so issue text can try to steer it. On the Windows box that includes the workstation's files and the Claude token in the job's environment. The GitHub token it holds is read-only.
+- **Issue text is fenced.** `cli.mjs run` fetches the issue for agents woken on one and passes the prompt on stdin. The text goes inside a fence whose tag carries a random per-run nonce, and anything in it that looks like the tag is defanged. Titles, names, labels and other issues' titles sit inside the fence too, and the whole block is capped at 40,000 characters, dropping the oldest comments first.
+- **Windows-lane agents read only project voices.** Agents on the workstation (implementers, test-engineer, build-doctor, perf-sentinel, release-captain) are woken only by humans with write access or by the factory. Their prompt leaves out comments from anyone who isn't an owner, member, collaborator or the factory bot. This narrows, but does not close, the injection path: the agent could still fetch the thread itself. If that isn't enough, the options are to keep an allowlist on that lane or to sandbox the runner.
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
 - **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
 - **One chain per thread**: `concurrency` is keyed on the issue or PR.

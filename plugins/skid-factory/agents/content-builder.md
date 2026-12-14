@@ -20,5 +20,3 @@ If Unreal MCP is not reachable, return `status: blocked` saying so.
 Return the structured result: branch, PR title, PR body with screenshots described and what to playtest, and `lore_assets`.
 
 Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.
-
-Write and change files with the Edit and Write tools, never shell redirection (`cat >`, `>>`, `tee`, heredocs): those Bash commands are denied in factory runs. Run `npm test` and the Unreal scripts with Bash as written.
