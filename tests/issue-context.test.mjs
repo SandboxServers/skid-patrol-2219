@@ -22,8 +22,8 @@ test('issueContext maps title, author, labels (objects and strings), null body a
   const gh = fakeGh({ issue: ISSUE, comments: [{ user: { login: 'a' }, body: 'hi' }, { user: null, body: null }] });
   const ctx = await issueContext(gh, 5);
   assert.deepEqual(ctx, {
-    number: 5, title: 'Damage model', author: 'rhea-dev', labels: ['kind:systems', 'area:skid'], body: '',
-    comments: [{ author: 'a', body: 'hi' }, { author: undefined, body: '' }],
+    number: 5, title: 'Damage model', author: 'rhea-dev', association: undefined, labels: ['kind:systems', 'area:skid'], body: '',
+    comments: [{ author: 'a', association: undefined, body: 'hi' }, { author: undefined, association: undefined, body: '' }],
   });
   assert.ok(!gh.calls.some((c) => c.includes('/issues?')), 'related list not fetched unless asked');
 });
@@ -41,8 +41,8 @@ test('issueContext related excludes the issue itself and pull requests', async (
 test('issueBlock keeps only the last 30 comments and caps each at 8000 characters', () => {
   const comments = Array.from({ length: 35 }, (_, i) => ({ author: `u${i}`, body: i === 34 ? 'z'.repeat(9000) : `body${i}` }));
   const block = issueBlock({ number: 1, title: 't', author: 'a', labels: [], body: 'b', comments });
-  assert.doesNotMatch(block, /Comment by u4\n/);
-  assert.match(block, /Comment by u5\n/);
+  assert.doesNotMatch(block, /Comment by u4 /);
+  assert.match(block, /Comment by u5 /);
   assert.match(block, /cut at 8000 characters/);
   assert.match(block, /Labels: none\./);
 });
@@ -57,7 +57,7 @@ test('issueBlock caps the title and the related list', () => {
 
 test('without fetched context the prompt has no issue block and still tells the agent to read it', () => {
   const p = buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'issues.opened' });
-  assert.doesNotMatch(p, /<issue>/);
+  assert.doesNotMatch(p, /<issue-/);
   assert.doesNotMatch(p, /need not fetch it again/);
   assert.match(p, /gh issue view 5 --comments/);
 });
@@ -65,8 +65,8 @@ test('without fetched context the prompt has no issue block and still tells the 
 test('the issue block comes before the closing instruction, and PR subjects never get one', () => {
   const context = { number: 5, title: 't', author: 'a', labels: [], body: 'b', comments: [] };
   const p = buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context });
-  assert.ok(p.indexOf('</issue>') < p.indexOf('need not fetch it again'));
+  assert.ok(p.indexOf('</issue-') < p.indexOf('need not fetch it again'));
   assert.ok(p.indexOf('need not fetch it again') < p.indexOf('structured result'));
   const pr = buildPrompt('code-reviewer', { subject: { type: 'pr', number: 6, headRef: 'x', headSha: 'abcdef1234567' }, hop: 1, event: 'e' });
-  assert.doesNotMatch(pr, /<issue>/);
+  assert.doesNotMatch(pr, /<issue-/);
 });
