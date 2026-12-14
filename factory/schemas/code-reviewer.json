@@ -1,6 +1,9 @@
-{"type":"object","additionalProperties":false,"required":["verdict","summary_markdown","comments"],
+{"type":"object","additionalProperties":false,"required":["verdict","summary_markdown","contract","comments"],
  "properties":{
   "verdict":{"type":"string","enum":["pass","changes"]},
   "summary_markdown":{"type":"string","maxLength":10000},
-  "comments":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["path","line","body","blocking"],
-    "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"body":{"type":"string","maxLength":4000},"blocking":{"type":"boolean"}}}}}}
+  "contract":{"type":"array","maxItems":40,"description":"Pass 1: the rules and acceptance criteria the change must keep, each with where it is stated.","items":{"type":"object","additionalProperties":false,"required":["rule","source"],
+    "properties":{"rule":{"type":"string","maxLength":400},"source":{"type":"string","maxLength":200}}}},
+  "comments":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["path","line","body","blocking","lenses"],
+    "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"body":{"type":"string","maxLength":4000},"blocking":{"type":"boolean"},
+      "lenses":{"type":"array","minItems":1,"items":{"type":"string","enum":["contract","entry-points","bugs","rules"]}}}}}}}

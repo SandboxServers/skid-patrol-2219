@@ -92,6 +92,32 @@ export function loreAssetsNote(out, ctx = {}) {
  * @param {object} out  validated agent output
  * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string }} ctx
  */
+const LENS_NAMES = { contract: 'contract', 'entry-points': 'entry points', bugs: 'bug checklist', rules: 'repo rules' };
+
+/**
+ * The reviewer dedupes across its four passes; this is the safety net. Comments on the same line are
+ * merged into one: distinct bodies joined, blocking if any was, lenses united.
+ */
+export function dedupeComments(comments = []) {
+  const norm = (t) => String(t).toLowerCase().replace(/\s+/g, ' ').trim();
+  const byLine = new Map();
+  for (const c of comments) {
+    const key = `${c.path}:${c.line}`;
+    const had = byLine.get(key);
+    if (!had) { byLine.set(key, { ...c, lenses: [...new Set(c.lenses ?? [])], bodies: [c.body] }); continue; }
+    had.blocking ||= c.blocking;
+    for (const l of c.lenses ?? []) if (!had.lenses.includes(l)) had.lenses.push(l);
+    if (!had.bodies.some((b) => norm(b) === norm(c.body))) had.bodies.push(c.body);
+  }
+  return [...byLine.values()].map(({ bodies, ...c }) => ({ ...c, body: bodies.join('\n\n---\n\n') }));
+}
+
+/** The contract the reviewer held the change to, folded under the summary so humans can check it. */
+function contractNote(contract) {
+  if (!contract?.length) return '';
+  return `\n\n<details><summary>Contract checked (${contract.length})</summary>\n\n${contract.map((c) => `- ${c.rule} <sub>(${c.source})</sub>`).join('\n')}\n\n</details>`;
+}
+
 export function planEffects(agent, out, ctx) {
   const { hop, subject } = ctx;
   const n = subject.number;
@@ -162,13 +188,14 @@ export function planEffects(agent, out, ctx) {
       break;
     }
     case 'code-reviewer': {
+      out = { ...out, comments: dedupeComments(out.comments) };
       const blocking = out.comments.some((c) => c.blocking);
       const pass = out.verdict === 'pass' && !blocking;
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(out.summary_markdown),
-        comments: out.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: `${c.blocking ? '**Blocking:** ' : ''}${c.body}` })),
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}`),
+        comments: out.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: `${c.blocking ? '**Blocking:** ' : ''}${c.body}${c.lenses?.length ? `\n\n<sub>Found by: ${c.lenses.map((l) => LENS_NAMES[l] ?? l).join(', ')}</sub>` : ''}` })),
       });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking comments' : 'Blocking review comments open', targetUrl: ctx.runUrl });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.comments.filter((c) => c.blocking)]));

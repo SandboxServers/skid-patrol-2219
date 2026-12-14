@@ -19,7 +19,7 @@ import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop
 import { validate } from './lib/validate.mjs';
 import { planEffects, pushPlan } from './lib/effects.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
-import { client, threadTexts, prFiles, execute, issueContext } from './lib/github.mjs';
+import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 
@@ -151,9 +151,21 @@ async function cmdRun(a) {
     try { context = await issueContext(client(), w.subject.number, { related: agent === 'triage' }); }
     catch (e) { console.error(`could not fetch issue #${w.subject.number}; the agent will read it itself: ${e.message}`); }
   }
-  // Windows-lane agents run on the workstation: they see only what project members wrote.
-  const projectOnly = ROSTER[agent]?.lane === 'windows';
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, projectOnly });
+  // The code reviewer reviews against the spec: the brief and plan on the issue the PR implements,
+  // as written by project members and the factory.
+  let contextRole = 'subject';
+  if (agent === 'code-reviewer' && w.subject?.type === 'pr' && a.offline !== true) {
+    try {
+      const gh = client();
+      const pr = await gh.req('GET', `/repos/{repo}/pulls/${w.subject.number}`);
+      const n = linkedIssueNumber(pr.body, pr.head?.ref);
+      if (n) { context = await issueContext(gh, n); contextRole = 'spec'; }
+    } catch (e) { console.error(`could not fetch the spec for PR #${w.subject.number}: ${e.message}`); }
+  }
+  // Windows-lane agents run on the workstation, and spec context is the project's word: only what
+  // project members and the factory wrote.
+  const projectOnly = ROSTER[agent]?.lane === 'windows' || contextRole === 'spec';
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, projectOnly, contextRole });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   const outFile = String(a.out ?? 'result.json');
