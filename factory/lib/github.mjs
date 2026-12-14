@@ -53,6 +53,29 @@ export async function threadTexts(gh, number) {
   return [issue.body ?? '', ...items.map((i) => i.body ?? '')];
 }
 
+/**
+ * An issue as the agent should see it: title, labels, body and comments, fetched by the factory so the
+ * agent need not run commands to read its own subject. With `related`, the other recent issues too
+ * (for duplicate checks).
+ */
+export async function issueContext(gh, number, { related = false } = {}) {
+  const issue = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+  const comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+  const ctx = {
+    number,
+    title: issue.title,
+    author: issue.user?.login,
+    labels: (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
+    body: issue.body ?? '',
+    comments: comments.map((c) => ({ author: c.user?.login, body: c.body ?? '' })),
+  };
+  if (related) {
+    const recent = await gh.req('GET', '/repos/{repo}/issues?state=all&per_page=100&sort=created&direction=desc');
+    ctx.related = recent.filter((i) => i.number !== number && !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state }));
+  }
+  return ctx;
+}
+
 export async function prFiles(gh, number) {
   return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
 }

@@ -19,7 +19,7 @@ import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop
 import { validate } from './lib/validate.mjs';
 import { planEffects, pushPlan } from './lib/effects.mjs';
 import { buildPrompt, TOOLS } from './lib/prompts.mjs';
-import { client, threadTexts, prFiles, execute } from './lib/github.mjs';
+import { client, threadTexts, prFiles, execute, issueContext } from './lib/github.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 
@@ -141,11 +141,17 @@ function perfPreflight(outDir) {
   return readJson(dest);
 }
 
-function cmdRun(a) {
+async function cmdRun(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
   const schemaPath = join(ROOT, 'factory', 'schemas', `${agent}.json`);
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data });
+  // Agents woken on an issue get it in the prompt, so reading their subject never hinges on a tool call.
+  let context;
+  if (w.subject?.type === 'issue' && a.offline !== true) {
+    try { context = await issueContext(client(), w.subject.number, { related: agent === 'triage' }); }
+    catch (e) { console.error(`could not fetch issue #${w.subject.number}; the agent will read it itself: ${e.message}`); }
+  }
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context });
   const claudeArgs = [
     '-p', prompt,
     '--plugin-dir', join(ROOT, 'plugins', 'skid-factory'),
