@@ -22,6 +22,7 @@ import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
+import { announceIfReady } from './lib/ready.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -270,8 +271,14 @@ async function cmdApply(a) {
   const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
   const effects = planEffects(agent, result, { hop: w.hop, subject: w.subject, data: w.data, perf, runUrl, defaultBranch: a.base ?? 'main' });
   if (a['dry-run']) { console.log(JSON.stringify(effects, null, 2)); return; }
-  await execute(client(), effects);
+  const gh = client();
+  await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
+  // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
+  if (w.subject?.type === 'pr' && ['code-reviewer', 'originality-reviewer', 'perf-sentinel'].includes(agent)) {
+    const ready = await announceIfReady(gh, w.subject.number, { execute });
+    summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
+  }
 }
 
 const git = (args, opts = {}) => {
