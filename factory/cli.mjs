@@ -177,12 +177,23 @@ async function cmdRun(a) {
  * checkout keeps no push credentials, and only the separate apply job writes, after validating the
  * result and pushing nothing but factory/ branches. The prompt itself is passed on stdin.
  */
+/**
+ * Tokens of context before a run auto-compacts: 100k for haiku, 200k for every other model. The
+ * current models default to a 1M window, which `claude -p` would let grow to about 367k before
+ * compacting.
+ */
+export function compactWindow(model) {
+  return /haiku/i.test(model) ? 100000 : 200000;
+}
+
 export function runArgs(agent, w, a, schema) {
+  const model = a.model ?? w.model ?? ROSTER[agent].model;
   return [
     '-p',
     '--plugin-dir', join(ROOT, 'plugins', 'skid-factory'),
     '--agent', `skid-factory:${agent}`,
-    '--model', a.model ?? w.model ?? ROSTER[agent].model,
+    '--model', model,
+    '--autocompact', String(compactWindow(model)),
     '--effort', a.effort ?? w.effort ?? ROSTER[agent].effort,
     '--output-format', 'json',
     '--json-schema', schema,
