@@ -4,6 +4,10 @@ The design ([docs/design/README.md](design/README.md), "Event-driven software fa
 
 ![Factory internals: GitHub events go to the route job, which wakes agents on the hosted or Windows lane with read-only tokens; the apply job validates their output and writes to GitHub with the factory App token; those writes are new events; humans approve specs and merge](img/factory-internals.svg)
 
+## Context window
+
+Every factory run passes `--autocompact`, so its context compacts at 200k tokens, or 100k on haiku (`compactWindow` in `factory/cli.mjs`). The current models default to a 1M window, which `claude -p` would let grow to about 367k before compacting. Don't set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on the runners: it overrides the flag for every model.
+
 ## Pieces
 
 | Piece | Where | Job |

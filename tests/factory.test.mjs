@@ -368,6 +368,16 @@ test('Windows-lane prompts carry only what project members and the factory wrote
   assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
 });
 
+test('runs compact at 100k tokens on haiku and 200k on every other model', async () => {
+  const { ROSTER } = await import('../factory/lib/routes.mjs');
+  const windowOf = (args) => Number(args[args.indexOf('--autocompact') + 1]);
+  for (const [agent, { model }] of Object.entries(ROSTER)) {
+    assert.equal(windowOf(runArgs(agent, {}, {}, '{}')), model === 'haiku' ? 100000 : 200000, agent);
+  }
+  assert.equal(windowOf(runArgs('architect', {}, { model: 'claude-haiku-5-5' }, '{}')), 100000, 'override to haiku');
+  assert.equal(windowOf(runArgs('cpp-implementer', { model: 'sonnet' }, {}, '{}')), 200000, 'override away from haiku');
+});
+
 test('code review: four lenses, findings deduped by line, lens tags and the contract on the review', () => {
   const ctx = { hop: 2, subject: { type: 'pr', number: 8, headRef: 'factory/issue-5', headSha: 'sha8' } };
   const out = {
