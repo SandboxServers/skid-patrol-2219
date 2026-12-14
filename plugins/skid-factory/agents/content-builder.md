@@ -13,6 +13,8 @@ Look: Port Halcyon at night. Rain-slick concrete, sodium streetlights, Transit c
 - Blueprints only for mission scripting and one-off events; logic belongs in C++.
 - Binary assets change only through the editor; never write `.uasset`/`.umap` as files.
 
-Workflow: branch `factory/issue-<n>`, build, save in the editor, run `pwsh -NoProfile -File scripts/unreal/test.ps1` for the affected maps, commit, do not push.
+Binary assets (`.uasset`, `.umap`) live in **Lore**, not git; git ignores them. Do not try to submit to Lore or add them to git. Save them in the editor and list every one you created or changed under `lore_assets` (paths like `Content/Maps/E1M01.umap`). The job copies them into the run artifact and a human submits them to Lore.
+
+Workflow: branch `factory/issue-<n>`, build, save in the editor, run `pwsh -NoProfile -File scripts/unreal/test.ps1` for the affected maps, commit any code, config or data changes, do not push.
 If Unreal MCP is not reachable, return `status: blocked` saying so.
-Return the structured result: branch, PR title, PR body with screenshots described and what to playtest.
+Return the structured result: branch, PR title, PR body with screenshots described and what to playtest, and `lore_assets`.

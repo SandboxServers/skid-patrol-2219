@@ -21,3 +21,14 @@ result.json
 .claude/settings.local.json
 .claude/worktrees/
 *.log
+
+# Lore owns binary assets; git keeps only the story CSVs under Content/.
+.lore/
+/Content/*
+!/Content/Data/
+/Content/Data/*
+!/Content/Data/Story/
+/Content/Data/Story/*
+!/Content/Data/Story/*.csv
+*.uasset
+*.umap

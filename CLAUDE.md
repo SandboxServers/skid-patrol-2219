@@ -59,7 +59,13 @@ TD2192 is CC BY-ND 3.0. Its genre, structure and tone are free to use; its expre
 ## Assets and version control
 
 - `.uasset`/`.umap` change only in the Unreal Editor (or through Unreal MCP); a hook blocks writing them as files.
-- The design picks **Lore** for code and binary assets (Anchorpoint-hosted or self-hosted; Perforce as fallback). The factory needs GitHub as its event bus, so for now code and text data live on GitHub and binaries go in Git LFS, lockable (`git lfs lock`). Moving binaries to Lore is an open decision before the cockpit prototype.
+- **Two version-control systems share the project folder:**
+  - **Lore** holds binary assets: `Content/**/*.uasset`, `*.umap`, plus raw art and audio. Use the editor's Lore plugin (Revision Control > Lore) to sync, lock and submit them.
+  - **Git (GitHub)** holds code and text: `Source/`, `Config/`, the story CSVs, docs and the factory. The factory needs GitHub as its event bus.
+  - `.gitignore` and `.loreignore` keep the two apart. Never add binaries to git.
+- Lore is pre-1.0 and its locks are advisory, so lock an asset before you edit it.
+- Factory agents can't submit to Lore. content-builder lists its assets under `lore_assets`; the run artifact carries them; a human submits them from the editor before merging.
+- CI and release builds take content from the build box's Lore workspace (`SKID_LORE_WORKSPACE`, see `scripts/lore/sync-content.ps1`).
 
 ## The harness (`plugins/skid-factory`)
 

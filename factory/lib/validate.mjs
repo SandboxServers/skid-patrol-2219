@@ -1,5 +1,5 @@
 // Minimal JSON Schema subset validator for agent outputs.
-// Supports: type, enum, required, properties, additionalProperties:false, items, maxLength, maxItems, minimum.
+// Supports: type, enum, required, properties, additionalProperties:false, items, maxLength, pattern, maxItems, minimum.
 // Kept tiny on purpose: the factory has no npm dependencies.
 
 export function validate(schema, value, path = '$') {
@@ -12,6 +12,7 @@ export function validate(schema, value, path = '$') {
   }
   if (schema.enum && !schema.enum.includes(value)) errors.push(`${path}: not one of ${schema.enum.join(', ')}`);
   if (typeof value === 'string' && schema.maxLength != null && value.length > schema.maxLength) errors.push(`${path}: longer than ${schema.maxLength}`);
+  if (typeof value === 'string' && schema.pattern != null && !new RegExp(schema.pattern, 'u').test(value)) errors.push(`${path}: does not match ${schema.pattern}`);
   if (typeof value === 'number' && schema.minimum != null && value < schema.minimum) errors.push(`${path}: below ${schema.minimum}`);
   if (Array.isArray(value)) {
     if (schema.maxItems != null && value.length > schema.maxItems) errors.push(`${path}: more than ${schema.maxItems} items`);

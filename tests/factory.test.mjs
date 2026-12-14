@@ -164,3 +164,18 @@ test('agent tools never include GitHub writes or pushes', () => {
     for (const t of tools) assert.doesNotMatch(t, /git push|gh (pr|issue) (create|edit|comment|merge)|gh api/, `${agent}: ${t}`);
   }
 });
+
+test('content-builder lists Lore assets in the PR, and only Content/ binaries validate', async () => {
+  const { loreAssetsNote } = await import('../factory/lib/effects.mjs');
+  const { validate } = await import('../factory/lib/validate.mjs');
+  const { readFileSync } = await import('node:fs');
+  assert.equal(loreAssetsNote({}), '');
+  const note = loreAssetsNote({ lore_assets: ['Content/Maps/E1M01.umap'] }, { runUrl: 'https://example.test/run' });
+  assert.match(note, /Binary assets for Lore/);
+  assert.match(note, /`Content\/Maps\/E1M01\.umap`/);
+  const schema = JSON.parse(readFileSync(new URL('../factory/schemas/content-builder.json', import.meta.url)));
+  const base = { status: 'ready', branch: 'factory/issue-1', title: 't', body_markdown: 'b' };
+  assert.equal(validate(schema, { ...base, lore_assets: ['Content/Maps/E1M01.umap'] }).length, 0);
+  assert.ok(validate(schema, { ...base, lore_assets: ['Source/evil.cpp'] }).length > 0);
+  assert.ok(validate(schema, { ...base, lore_assets: ['Content/../x.uasset'] }).length > 0);
+});

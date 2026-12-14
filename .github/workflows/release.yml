@@ -24,8 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          lfs: true
           persist-credentials: false
+      - name: Lore content
+        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1 -Require
       - name: Package ${{ matrix.platform }}
         run: pwsh -NoProfile -File scripts/unreal/package.ps1 -Platform ${{ matrix.platform }} -Config Shipping
       - name: Archive
