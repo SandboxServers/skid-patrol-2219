@@ -1,0 +1,7 @@
+{
+  "name": "skid-factory",
+  "version": "0.1.0",
+  "description": "Skid Patrol 2219 AI SDLC harness: the event-driven factory's agents, the content skills, and the guardrail hooks. One plugin for the desk, GitHub Actions and cloud scheduled tasks.",
+  "author": { "name": "Skid Patrol 2219" },
+  "license": "MIT"
+}

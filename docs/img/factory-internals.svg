@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13" role="img" aria-labelledby="t d">
+  <title id="t">Factory internals: one event, end to end</title>
+  <desc id="d">A GitHub event starts the Factory workflow. The route job, using code from the default branch, decides which agents wake and on which lane, and stops the chain at five hops. Each agent runs claude -p with a read-only token on GitHub-hosted or the self-hosted Windows runner, and uploads its structured result and a git bundle. The apply job, again on trusted default-branch code, validates the result against the agent's schema, pushes only factory branches, and writes comments, labels, pull requests and statuses with the factory App token. Those writes are new GitHub events. Humans approve specs and merge.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5f6368"/></marker>
+    <style>
+      .box{fill:#fff;stroke:#5f6368;stroke-width:1.5;rx:8}
+      .gate{fill:#e8f0fe;stroke:#1a73e8;stroke-width:1.5}
+      .trust{fill:#e6f4ea;stroke:#188038;stroke-width:1.5}
+      .h{font-weight:600;font-size:14px;fill:#202124}
+      .s{fill:#5f6368;font-size:12px}
+      .ln{stroke:#5f6368;stroke-width:1.5;fill:none;marker-end:url(#a)}
+      .fb{stroke:#5f6368;stroke-width:1.5;fill:none;stroke-dasharray:6 4;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="960" height="420" fill="#fff"/>
+
+  <!-- events -->
+  <rect class="box" x="20" y="40" width="170" height="190" rx="8"/>
+  <text class="h" x="35" y="64">GitHub events</text>
+  <text class="s" x="35" y="88">issues: opened, labeled</text>
+  <text class="s" x="35" y="108">pull_request</text>
+  <text class="s" x="35" y="128">repository_dispatch</text>
+  <text class="s" x="45" y="145">build.failed · playtest</text>
+  <text class="s" x="35" y="165">workflow_run (Factory CI)</text>
+  <text class="s" x="35" y="185">push tag v*</text>
+  <text class="s" x="35" y="212">factory.yml</text>
+
+  <!-- route -->
+  <rect class="trust" x="230" y="40" width="180" height="190" rx="8"/>
+  <text class="h" x="245" y="64">route</text>
+  <text class="s" x="245" y="88">default-branch code</text>
+  <text class="s" x="245" y="108">routes.mjs: who wakes,</text>
+  <text class="s" x="245" y="125">which lane, model, effort</text>
+  <text class="s" x="245" y="149">hop marker: halt at 5</text>
+  <text class="s" x="245" y="173">gate check: only a human</text>
+  <text class="s" x="245" y="190">adds spec:approved</text>
+  <text class="s" x="245" y="214">forks and other bots: ignored</text>
+
+  <!-- agent lanes -->
+  <rect class="box" x="450" y="30" width="200" height="95" rx="8"/>
+  <text class="h" x="465" y="54">agent · GitHub-hosted</text>
+  <text class="s" x="465" y="76">claude -p --agent …</text>
+  <text class="s" x="465" y="94">--model --effort --json-schema</text>
+  <text class="s" x="465" y="112">read-only token</text>
+  <rect class="box" x="450" y="145" width="200" height="95" rx="8"/>
+  <text class="h" x="465" y="169">agent · Windows box</text>
+  <text class="s" x="465" y="191">self-hosted, unreal</text>
+  <text class="s" x="465" y="209">UE 5.9, Unreal MCP, one at a time</text>
+  <text class="s" x="465" y="227">read-only token</text>
+
+  <!-- artifact -->
+  <text class="s" x="668" y="122">result.json</text>
+  <text class="s" x="668" y="138">branch.bundle</text>
+
+  <!-- apply -->
+  <rect class="trust" x="760" y="40" width="180" height="190" rx="8"/>
+  <text class="h" x="775" y="64">apply</text>
+  <text class="s" x="775" y="88">default-branch code</text>
+  <text class="s" x="775" y="108">validate against schema</text>
+  <text class="s" x="775" y="132">push factory/* only</text>
+  <text class="s" x="775" y="156">comments · labels · PRs</text>
+  <text class="s" x="775" y="173">statuses · releases</text>
+  <text class="s" x="775" y="197">factory App token</text>
+  <text class="s" x="775" y="214">every write signed hop N/5</text>
+
+  <path class="ln" d="M190,135 H228"/>
+  <path class="ln" d="M410,110 C430,100 430,80 448,78"/>
+  <path class="ln" d="M410,160 C430,170 430,190 448,192"/>
+  <path class="ln" d="M650,78 C700,78 710,110 758,115"/>
+  <path class="ln" d="M650,192 C700,192 710,160 758,155"/>
+
+  <!-- feedback -->
+  <path class="fb" d="M850,230 V300 H105 V232"/>
+  <text class="s" x="390" y="292">factory writes are new events (sender: the App's bot)</text>
+
+  <!-- humans -->
+  <rect class="gate" x="300" y="330" width="360" height="60" rx="8"/>
+  <text class="h" x="318" y="355">Humans</text>
+  <text class="s" x="318" y="376">add spec:approved · merge · remove factory:halted · restart a chain (hop 0)</text>
+  <path class="fb" d="M300,360 H105 V302"/>
+</svg>

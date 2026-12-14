@@ -1,0 +1,16 @@
+name: Playtest report (manual)
+description: Paste playtest notes. Prefer /playtest-report, which dispatches them to playtest-analyst.
+labels: ['playtest']
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Build or commit
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+    validations:
+      required: true

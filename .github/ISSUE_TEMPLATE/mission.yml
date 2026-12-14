@@ -1,0 +1,30 @@
+name: Mission
+description: One of the 45 missions. Story-writer and content-builder work from this.
+labels: ['kind:content']
+body:
+  - type: input
+    id: id
+    attributes:
+      label: Mission id
+      placeholder: E1M04
+    validations:
+      required: true
+  - type: dropdown
+    id: type
+    attributes:
+      label: Type
+      options: [Intercept, ConvoyEscort, Defend, Pursuit, HeavySortie, Recon, Strike, AceDuel, Boss]
+    validations:
+      required: true
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective and twist
+      description: Every mission needs a distinct objective or twist.
+    validations:
+      required: true
+  - type: textarea
+    id: scenes
+    attributes:
+      label: Scene beats (pre and post)
+      description: Beats only. Write every scene fresh; see docs/originality.

@@ -1,0 +1,12 @@
+{
+  "Name": "E1M04",
+  "Episode": "1",
+  "Index": "4",
+  "Type": "ConvoyEscort",
+  "Title": "",
+  "District": "Harborline",
+  "Objective": "",
+  "Twist": "",
+  "PreScene": "E1M04_pre",
+  "PostScene": "E1M04_post"
+}

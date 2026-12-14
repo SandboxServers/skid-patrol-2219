@@ -1,0 +1,21 @@
+# Unreal Engine house style, approximately (tabs, Allman braces, 4-wide).
+BasedOnStyle: Microsoft
+Language: Cpp
+Standard: c++20
+UseTab: Always
+TabWidth: 4
+IndentWidth: 4
+ColumnLimit: 0
+BreakBeforeBraces: Allman
+AccessModifierOffset: -4
+NamespaceIndentation: All
+PointerAlignment: Left
+SortIncludes: Never
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLambdasOnASingleLine: Inline
+IndentCaseLabels: true
+FixNamespaceComments: false
+AlignAfterOpenBracket: DontAlign
+# Keep Unreal reflection macros on their own lines.
+StatementMacros: [GENERATED_BODY, GENERATED_UCLASS_BODY, GENERATED_USTRUCT_BODY, UPROPERTY, UFUNCTION, UCLASS, USTRUCT, UENUM, UINTERFACE, UMETA, UPARAM]

@@ -1,0 +1,117 @@
+// The factory's routing table: which GitHub event wakes which agent, on which lane.
+// Workflows call `factory route`; nothing else decides who runs.
+
+import { LABELS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
+
+/** Agent roster: lane and model per the design doc. */
+export const ROSTER = {
+  'triage':               { lane: 'hosted',  model: 'haiku', effort: 'low' },
+  'spec-writer':          { lane: 'hosted',  model: 'sonnet', effort: 'high' },
+  'architect':            { lane: 'hosted',  model: 'opus', effort: 'xhigh' },
+  'cpp-implementer':      { lane: 'windows', model: 'sonnet', effort: 'high' },
+  'content-builder':      { lane: 'windows', model: 'sonnet', effort: 'medium' },
+  'story-writer':         { lane: 'hosted',  model: 'opus', effort: 'high' },
+  'test-engineer':        { lane: 'windows', model: 'sonnet', effort: 'medium' },
+  'code-reviewer':        { lane: 'hosted',  model: 'sonnet', effort: 'high' },
+  'originality-reviewer': { lane: 'hosted',  model: 'opus', effort: 'high' },
+  'perf-sentinel':        { lane: 'windows', model: 'sonnet', effort: 'low' },
+  'build-doctor':         { lane: 'windows', model: 'sonnet', effort: 'high' },
+  'playtest-analyst':     { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
+  'release-captain':      { lane: 'windows', model: 'sonnet', effort: 'low' },
+  'docs-keeper':          { lane: 'cloud',   model: 'sonnet', effort: 'medium' },
+};
+
+/** Who sent the event: a human, the factory's own app, or some other bot (ignored). */
+export function classifySender(sender, env = process.env) {
+  if (!sender) return 'unknown';
+  if (sender.login === factoryBotLogin(env)) return 'factory';
+  if (sender.type === 'Bot' || /\[bot\]$/.test(sender.login ?? '')) return 'other-bot';
+  return 'human';
+}
+
+const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
+const kindOf = (labels) => (labels.find((l) => l.startsWith('kind:')) ?? '').slice(5) || null;
+const wake = (agent, subject, extra = {}) => ({ agent, ...ROSTER[agent], subject, ...extra });
+
+/**
+ * Route one event.
+ * @param {string} event  GitHub event name (issues, pull_request, repository_dispatch, workflow_run, push)
+ * @param {object} payload GitHub event payload
+ * @param {{ files?: string[], env?: object, repo?: string }} ctx  extra facts the workflow fetched
+ * @returns {{ wake: object[], ignore?: string, gateViolation?: string }}
+ */
+export function route(event, payload, ctx = {}) {
+  const env = ctx.env ?? process.env;
+  const sender = classifySender(payload.sender, env);
+  if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app` };
+
+  if (event === 'issues') {
+    const issue = payload.issue;
+    const labels = labelNames(issue);
+    if (labels.includes(LABELS.halted)) return { wake: [], ignore: 'issue is halted; a human must remove factory:halted' };
+    if (issue.pull_request) return { wake: [], ignore: 'pull request, not an issue' };
+    const subject = { type: 'issue', number: issue.number };
+
+    if (payload.action === 'opened') return { wake: [wake('triage', subject)] };
+    if (payload.action !== 'labeled') return { wake: [], ignore: `issues.${payload.action} wakes no one` };
+
+    const added = payload.label?.name;
+    if (added === LABELS.needsSpec) return { wake: [wake('spec-writer', subject)] };
+    if (added === LABELS.needsPlan) return { wake: [wake('architect', subject)] };
+    if (added === LABELS.specApproved) {
+      if (sender !== 'human') return { wake: [], gateViolation: `${LABELS.specApproved} added by ${payload.sender.login}; only a human may approve a spec` };
+      const kind = kindOf(labels);
+      if (kind === 'story') return { wake: [wake('story-writer', subject)] };
+      if (kind === 'content') return { wake: [wake('content-builder', subject)] };
+      return { wake: [wake('cpp-implementer', subject)] };
+    }
+    return { wake: [], ignore: `label ${added} wakes no one` };
+  }
+
+  if (event === 'pull_request') {
+    const pr = payload.pull_request;
+    if (pr.head?.repo?.full_name !== payload.repository?.full_name) {
+      return { wake: [], ignore: 'pull request from a fork; the factory runs only on branches from this repository' };
+    }
+    if (labelNames(pr).includes(LABELS.halted)) return { wake: [], ignore: 'pull request is halted' };
+    if (pr.draft) return { wake: [], ignore: 'draft pull request' };
+    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha };
+    const out = [];
+    if (payload.action === 'opened' || payload.action === 'ready_for_review') out.push(wake('test-engineer', subject));
+    if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
+      out.push(wake('code-reviewer', subject));
+      const files = ctx.files ?? [];
+      if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) out.push(wake('originality-reviewer', subject));
+    }
+    return out.length ? { wake: out } : { wake: [], ignore: `pull_request.${payload.action} wakes no one` };
+  }
+
+  if (event === 'repository_dispatch') {
+    const p = payload.client_payload ?? {};
+    const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
+    if (payload.action === 'build.failed') {
+      if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
+      return { wake: [wake('build-doctor', subject, { data: p })] };
+    }
+    if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
+    if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };
+    return { wake: [], ignore: `dispatch ${payload.action} wakes no one` };
+  }
+
+  if (event === 'workflow_run') {
+    const run = payload.workflow_run;
+    if (run.name !== CI_WORKFLOW_NAME || run.conclusion !== 'success') return { wake: [], ignore: 'not a successful CI run' };
+    if (run.head_repository?.full_name !== payload.repository?.full_name) return { wake: [], ignore: 'CI run from a fork' };
+    const pr = run.pull_requests?.[0];
+    const subject = pr ? { type: 'pr', number: pr.number, headRef: run.head_branch, headSha: run.head_sha } : { type: 'commit', headSha: run.head_sha };
+    return { wake: [wake('perf-sentinel', subject)] };
+  }
+
+  if (event === 'push') {
+    const ref = payload.ref ?? '';
+    if (ref.startsWith('refs/tags/v')) return { wake: [wake('release-captain', { type: 'tag', tag: ref.slice(10) })] };
+    return { wake: [], ignore: 'push wakes no one' };
+  }
+
+  return { wake: [], ignore: `event ${event} is not routed` };
+}

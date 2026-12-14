@@ -1,0 +1,13 @@
+{
+  "id": "M0",
+  "name": "Research and rights",
+  "gate": "Story bible and names locked.",
+  "focus": [
+    "Play all 60 TD2192 missions; log weapons, enemies and objectives as feel reference (docs/research/)",
+    "Write the series bible: world, cast, episode outlines (docs/story/)",
+    "Grow docs/originality/denylist.json as research turns up names and phrases",
+    "Harness and factory: plugin skeleton, CLAUDE.md, triage, spec-writer and code-reviewer agents live",
+    "Workstation: UE 5.9, VS, clang-format, Linux toolchain"
+  ],
+  "next": { "id": "M1", "name": "Cockpit prototype", "gate": "A blind playtest says it feels like TD2192." }
+}

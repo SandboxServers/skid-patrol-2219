@@ -1,0 +1,23 @@
+# Unreal
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+.vs/
+.idea/
+*.sln
+*.suo
+*.VC.db
+*.opensdf
+*.sdf
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+Build/*/Build*/
+!Build/**/*.ico
+
+# Tooling
+node_modules/
+result.json
+.claude/settings.local.json
+.claude/worktrees/
+*.log

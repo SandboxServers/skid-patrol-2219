@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 500" width="760" height="500" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">Roadmap</title>
+  <desc id="d">Five phases, each closed by a gate: research and rights, cockpit prototype, vertical slice, episode one, episodes two and three. Not to scale.</desc>
+  <defs>
+    <style>
+      .box{fill:#fff;stroke:#d0d4d9;stroke-width:1.2}
+      .h{font-size:13px;font-weight:600;fill:#202124}
+      .s{font-size:11px;fill:#5f6368}
+      .d{font-size:11.5px;fill:#202124}
+      .cap{font-size:14px;font-weight:600;fill:#202124}
+      .g{font-size:11px;fill:#5f6368}
+      .gnow{font-size:11px;fill:#202124;font-weight:600}
+      .dia{fill:#f1f3f4;stroke:#bdc1c6}
+      .dianow{fill:#e8f0fe;stroke:#1a73e8;stroke-width:1.6}
+    </style>
+  </defs>
+  <rect width="760" height="500" fill="#fff"/>
+  <text x="20" y="26" class="cap">Five phases, each closed by a gate; the story bible comes first</text>
+
+  <g transform="translate(0,44)">
+    <rect x="20" y="0" width="720" height="56" rx="6" class="box"/>
+    <text x="36" y="33" class="h">0. Research and rights</text>
+    <text x="270" y="24" class="d">Play all 60 missions; log weapons, enemies, objectives</text>
+    <text x="270" y="42" class="s">Write the series bible: world, cast, episode outlines</text>
+    <path d="M50 64 l10 10 l-10 10 l-10 -10 z" class="dianow"/>
+    <text x="72" y="78" class="gnow">Gate: story bible and names locked</text>
+  </g>
+  <g transform="translate(0,136)">
+    <rect x="20" y="0" width="720" height="56" rx="6" class="box"/>
+    <text x="36" y="33" class="h">1. Cockpit prototype</text>
+    <text x="270" y="24" class="d">One skid, one district, three Choir pilot roles</text>
+    <text x="270" y="42" class="s">Both control schemes; Classic mode toggle</text>
+    <path d="M50 64 l10 10 l-10 10 l-10 -10 z" class="dia"/>
+    <text x="72" y="78" class="g">Gate: a blind playtest says it feels like TD2192</text>
+  </g>
+  <g transform="translate(0,228)">
+    <rect x="20" y="0" width="720" height="56" rx="6" class="box"/>
+    <text x="36" y="33" class="h">2. Vertical slice</text>
+    <text x="270" y="24" class="d">Episode one, missions 1 to 3 with hangar hub, dialogue, music</text>
+    <text x="270" y="42" class="s">MegaLights and Lumen Lite on</text>
+    <path d="M50 64 l10 10 l-10 10 l-10 -10 z" class="dia"/>
+    <text x="72" y="78" class="g">Gate: 60 fps on a mid-range GPU and the script reads right</text>
+  </g>
+  <g transform="translate(0,320)">
+    <rect x="20" y="0" width="720" height="56" rx="6" class="box"/>
+    <text x="36" y="33" class="h">3. Episode one</text>
+    <text x="270" y="24" class="d">15 missions, episode finale, wingman roster</text>
+    <text x="270" y="42" class="s">Free browser demo, as TD2192 shipped shareware</text>
+    <path d="M50 64 l10 10 l-10 10 l-10 -10 z" class="dia"/>
+    <text x="72" y="78" class="g">Gate: public demo feedback</text>
+  </g>
+  <g transform="translate(0,412)">
+    <rect x="20" y="0" width="720" height="56" rx="6" class="box"/>
+    <text x="36" y="33" class="h">4. Episodes two and three</text>
+    <text x="270" y="24" class="d">30 missions, cyborg systems, squad command</text>
+    <text x="270" y="42" class="s">Finale at the Spire; optional voice acting</text>
+  </g>
+</svg>

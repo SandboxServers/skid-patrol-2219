@@ -1,0 +1,11 @@
+{
+  "extraKnownMarketplaces": {
+    "skid-patrol": {
+      "source": { "source": "directory", "path": "." }
+    }
+  },
+  "enabledPlugins": {
+    "skid-factory@skid-patrol": true
+  },
+  "enabledMcpjsonServers": ["unreal-mcp"]
+}

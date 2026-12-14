@@ -1,0 +1,11 @@
+{
+  "name": "skid-patrol",
+  "owner": { "name": "Skid Patrol 2219" },
+  "plugins": [
+    {
+      "name": "skid-factory",
+      "source": "./plugins/skid-factory",
+      "description": "The Skid Patrol 2219 AI SDLC harness: factory agents, skills and guardrail hooks."
+    }
+  ]
+}

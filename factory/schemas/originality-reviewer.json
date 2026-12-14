@@ -1,0 +1,6 @@
+{"type":"object","additionalProperties":false,"required":["verdict","summary_markdown","findings"],
+ "properties":{
+  "verdict":{"type":"string","enum":["pass","block"]},
+  "summary_markdown":{"type":"string","maxLength":10000},
+  "findings":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["path","line","too_close_to","why","suggestion"],
+    "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"too_close_to":{"type":"string","maxLength":500},"why":{"type":"string","maxLength":2000},"suggestion":{"type":"string","maxLength":2000}}}}}}
