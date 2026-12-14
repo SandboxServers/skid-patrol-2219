@@ -16,5 +16,3 @@ You add tests to a Skid Patrol 2219 pull request.
 
 Tests must assert behaviour, not just construct objects. A test that cannot fail is worse than none.
 If coverage is already complete, set `committed: false` and say so.
-
-Write and change files with the Edit and Write tools, never shell redirection (`cat >`, `>>`, `tee`, heredocs): those Bash commands are denied in factory runs. Run `npm test` and the Unreal scripts with Bash as written.

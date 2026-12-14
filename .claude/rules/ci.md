@@ -7,7 +7,7 @@ paths:
 
 - Pin third-party actions to a full commit SHA with a version comment; first-party `actions/*` may use a major tag.
 - Default `permissions: {}` at the top of each workflow; grant per job, least privilege.
-- Agent jobs get **read-only** tokens. Writes happen only in the separate `apply`/`push` steps with the factory App token, never inside `claude -p`.
+- Agent jobs get **read-only** tokens. Writes happen only in the separate `apply`/`push` steps with the factory App token, never inside `claude -p`. Factory runs use `--dangerously-skip-permissions` (owner's decision), so the read-only token and credential-free checkout are the boundary: never put a write token in an agent job's env.
 - Self-hosted (`[self-hosted, windows, unreal]`) jobs must guard: `github.event.pull_request.head.repo.full_name == github.repository` (or not a PR). Never run fork code there.
 - Routing lives in `factory/lib/routes.mjs`, not in workflow `if:` expressions. Workflows call `node factory/cli.mjs route` and fan out on its output.
 - Never interpolate `${{ github.event.* }}` text (titles, bodies, branch names) into `run:` scripts; pass through `env:`.

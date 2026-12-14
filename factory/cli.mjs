@@ -18,7 +18,7 @@ import { route, classifySender, ROSTER } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop.mjs';
 import { validate } from './lib/validate.mjs';
 import { planEffects, pushPlan } from './lib/effects.mjs';
-import { buildPrompt, TOOLS } from './lib/prompts.mjs';
+import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext } from './lib/github.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
@@ -152,18 +152,7 @@ async function cmdRun(a) {
     catch (e) { console.error(`could not fetch issue #${w.subject.number}; the agent will read it itself: ${e.message}`); }
   }
   const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context });
-  const claudeArgs = [
-    '-p', prompt,
-    '--plugin-dir', join(ROOT, 'plugins', 'skid-factory'),
-    '--agent', `skid-factory:${agent}`,
-    '--model', a.model ?? w.model ?? ROSTER[agent].model,
-    '--effort', a.effort ?? w.effort ?? ROSTER[agent].effort,
-    '--output-format', 'json',
-    '--json-schema', readFileSync(schemaPath, 'utf8'),
-    '--permission-mode', 'dontAsk',
-    '--allowedTools', TOOLS[agent].join(','),
-    '--max-turns', String(a['max-turns'] ?? 60),
-  ];
+  const claudeArgs = runArgs(agent, w, a, prompt, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   const outFile = String(a.out ?? 'result.json');
   const outDir = dirname(outFile) || '.';
@@ -176,6 +165,26 @@ async function cmdRun(a) {
   if (r.error) throw r.error;
   const { final } = finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') });
   summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
+}
+
+/**
+ * Arguments for a factory `claude -p` run. Runs skip permission checks: the owner chose this so that
+ * agents are never stopped by an allowlist gap. What still holds: the job's GitHub token is read-only,
+ * checkout keeps no push credentials, and only the separate apply job writes, after validating the
+ * result and pushing nothing but factory/ branches.
+ */
+export function runArgs(agent, w, a, prompt, schema) {
+  return [
+    '-p', prompt,
+    '--plugin-dir', join(ROOT, 'plugins', 'skid-factory'),
+    '--agent', `skid-factory:${agent}`,
+    '--model', a.model ?? w.model ?? ROSTER[agent].model,
+    '--effort', a.effort ?? w.effort ?? ROSTER[agent].effort,
+    '--output-format', 'json',
+    '--json-schema', schema,
+    '--dangerously-skip-permissions',
+    '--max-turns', String(a['max-turns'] ?? 60),
+  ];
 }
 
 /**

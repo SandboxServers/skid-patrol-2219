@@ -1,29 +1,5 @@
-// What each headless agent run is told, and which tools it may use.
+// What each headless agent run is told.
 // Role instructions live in plugins/skid-factory/agents/<agent>.md; this adds the event.
-
-const READ = ['Read', 'Grep', 'Glob', 'Bash(git log *)', 'Bash(git diff *)', 'Bash(git show *)', 'Bash(git status *)'];
-const GH_READ = ['Bash(gh repo view *)', 'Bash(gh issue view *)', 'Bash(gh issue list *)', 'Bash(gh search issues *)', 'Bash(gh pr view *)', 'Bash(gh pr diff *)', 'Bash(gh release list *)'];
-const EDIT = ['Edit', 'Write', 'Bash(git checkout *)', 'Bash(git switch *)', 'Bash(git add *)', 'Bash(git commit *)', 'Bash(git restore *)', 'Bash(git rm *)', 'Bash(git mv *)'];
-const UNREAL = ['Bash(pwsh -NoProfile -File scripts/unreal/*)', 'Bash(clang-format *)'];
-const HARNESS = ['Bash(npm test*)', 'Bash(node --test *)'];
-const SCENE = ['Bash(node plugins/skid-factory/skills/write-scene/scene.mjs *)'];
-
-/** --allowedTools per agent. Runs use --permission-mode dontAsk, so anything else is denied. */
-export const TOOLS = {
-  'triage': [...READ, ...GH_READ],
-  'spec-writer': [...READ, ...GH_READ, 'WebFetch', 'WebSearch'],
-  'architect': [...READ, ...GH_READ],
-  'cpp-implementer': [...READ, ...GH_READ, ...EDIT, ...UNREAL, ...HARNESS],
-  'content-builder': [...READ, ...GH_READ, ...EDIT, ...UNREAL, 'mcp__unreal'],
-  'story-writer': [...READ, ...GH_READ, ...SCENE, 'Bash(git checkout *)', 'Bash(git switch *)', 'Bash(git add *)', 'Bash(git commit *)'],
-  'test-engineer': [...READ, ...GH_READ, ...EDIT, ...UNREAL, ...HARNESS],
-  'code-reviewer': [...READ, ...GH_READ],
-  'originality-reviewer': [...READ, ...GH_READ],
-  'perf-sentinel': [...READ, ...UNREAL, 'mcp__unreal'],
-  'build-doctor': [...READ, ...GH_READ, ...EDIT, ...UNREAL, ...HARNESS],
-  'playtest-analyst': [...READ, ...GH_READ],
-  'release-captain': [...READ, ...GH_READ],
-};
 
 const subjectLine = (s) => ({
   issue: `issue #${s.number}`,
@@ -73,7 +49,6 @@ export function issueBlock(c) {
   ].join('\n\n');
 }
 
-const TOOL_RULES = 'Tool use: run one command per Bash call. Do not chain with `;`, `&&`, `||` or pipes, and do not redirect output: each call must match an allowed command on its own, or it is denied. If a call is denied, try the plain allowed form (for example `gh issue view 5 --comments` on its own) before deciding you cannot continue. Change files with Edit and Write.';
 
 export function buildPrompt(agent, { subject, hop, event, data, context }) {
   const task = TASK[agent];
@@ -82,7 +57,6 @@ export function buildPrompt(agent, { subject, hop, event, data, context }) {
     `Factory event: ${event}. You are step ${hop} of at most 5 before a human must act.`,
     task(subject, data),
     context ? `${issueBlock(context)}\n\nThe issue above is current; you need not fetch it again.` : '',
-    TOOL_RULES,
     'Finish by returning the structured result the schema asks for. The factory applies it to GitHub; you have no GitHub write access.',
   ].filter(Boolean).join('\n\n');
 }
