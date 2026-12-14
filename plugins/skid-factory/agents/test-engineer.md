@@ -1,7 +1,7 @@
 ---
 name: test-engineer
 description: Factory test engineer. Woken by pull_request.opened. Adds Unreal Automation tests covering the pull request's change on its branch.
-tools: Read, Grep, Glob, Edit, Write, Bash, PowerShell, StructuredOutput
+tools: Read, Grep, Glob, Edit, Write, Bash, StructuredOutput
 model: sonnet
 effort: medium
 maxTurns: 80
