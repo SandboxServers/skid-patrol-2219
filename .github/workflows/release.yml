@@ -1,0 +1,40 @@
+# Package a tagged release. release-captain (via Factory) drafts the notes; a human publishes.
+name: Release packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  package:
+    runs-on: [self-hosted, windows, unreal]
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        platform: [Win64, Linux]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Package ${{ matrix.platform }}
+        run: pwsh -NoProfile -File scripts/unreal/package.ps1 -Platform ${{ matrix.platform }} -Config Shipping
+      - name: Archive
+        run: |
+          $dir = "Saved/Packages/${{ matrix.platform }}"
+          if (Test-Path $dir) { Compress-Archive -Path "$dir/*" -DestinationPath "SkidPatrol2219-${{ matrix.platform }}.zip" -Force }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.platform }}
+          path: SkidPatrol2219-*.zip
+          if-no-files-found: ignore
+  # macOS: add a job on a Mac runner with Xcode and UE 5.9 once one is registered (design doc, Platforms).

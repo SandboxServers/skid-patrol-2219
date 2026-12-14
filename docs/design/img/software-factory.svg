@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 420" width="800" height="420" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">Event-driven software factory</title>
+  <desc id="d">Nine stages from issue to release. You hold two gates: approving the spec and merging. Two feedback loops: a failed build goes back to the implementer, and every playtest becomes new issues.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#9aa0a6"/></marker>
+    <style>
+      .box{fill:#fff;stroke:#d0d4d9;stroke-width:1.2}
+      .you{fill:#e8f0fe;stroke:#1a73e8;stroke-width:1.6}
+      .h{font-size:13px;font-weight:600;fill:#202124}
+      .s{font-size:11px;fill:#5f6368}
+      .cap{font-size:14px;font-weight:600;fill:#202124}
+      .lab{font-size:11px;fill:#5f6368}
+      .ln{stroke:#9aa0a6;stroke-width:1.4;fill:none;marker-end:url(#a)}
+      .fb{stroke:#9aa0a6;stroke-width:1.2;fill:none;stroke-dasharray:5 4;marker-end:url(#a)}
+    </style>
+  </defs>
+  <rect width="800" height="420" fill="#fff"/>
+  <text x="30" y="26" class="cap">Every change flows through events; you hold the two human gates</text>
+
+  <!-- row 1 -->
+  <rect x="30" y="70" width="220" height="74" rx="6" class="box"/>
+  <text x="44" y="92" class="h">1. Issue opened</text><text x="44" y="112" class="s">idea, bug or task template</text><text x="44" y="128" class="s">triage agent labels it</text>
+  <rect x="290" y="70" width="220" height="74" rx="6" class="box"/>
+  <text x="304" y="92" class="h">2. Spec written</text><text x="304" y="112" class="s">spec-writer drafts the brief</text><text x="304" y="128" class="s">architect adds the plan</text>
+  <rect x="550" y="70" width="220" height="74" rx="6" class="you"/>
+  <text x="564" y="92" class="h">3. You approve the spec</text><text x="564" y="112" class="s">label spec:approved</text><text x="564" y="128" class="s">starts the build</text>
+  <path d="M250 107 H288" class="ln"/><path d="M510 107 H548" class="ln"/>
+  <path d="M660 144 V178" class="ln"/>
+
+  <!-- row 2 (right to left) -->
+  <rect x="550" y="180" width="220" height="74" rx="6" class="box"/>
+  <text x="564" y="202" class="h">4. Build</text><text x="564" y="222" class="s">implementers in worktrees</text><text x="564" y="238" class="s">content via Unreal MCP</text>
+  <rect x="290" y="180" width="220" height="74" rx="6" class="box"/>
+  <text x="304" y="202" class="h">5. CI verify</text><text x="304" y="222" class="s">compile, automation tests</text><text x="304" y="238" class="s">perf budget on Windows box</text>
+  <rect x="30" y="180" width="220" height="74" rx="6" class="box"/>
+  <text x="44" y="202" class="h">6. AI review</text><text x="44" y="222" class="s">code, originality, voice</text><text x="44" y="238" class="s">all must pass to continue</text>
+  <path d="M550 217 H512" class="ln"/><path d="M290 217 H252" class="ln"/>
+  <path d="M140 254 V298" class="ln"/>
+
+  <!-- build.failed loop -->
+  <path d="M400 254 V272 H660 V256" class="fb"/>
+  <text x="440" y="288" class="lab">build.failed: fix and retry</text>
+
+  <!-- row 3 -->
+  <rect x="30" y="300" width="220" height="74" rx="6" class="you"/>
+  <text x="44" y="322" class="h">7. You merge</text><text x="44" y="342" class="s">the only path to main</text><text x="44" y="358" class="s">a tag cuts a release</text>
+  <rect x="290" y="300" width="220" height="74" rx="6" class="box"/>
+  <text x="304" y="322" class="h">8. Package</text><text x="304" y="342" class="s">Windows, Linux, Steam Deck</text><text x="304" y="358" class="s">macOS runner, web build</text>
+  <rect x="550" y="300" width="220" height="74" rx="6" class="box"/>
+  <text x="564" y="322" class="h">9. Playtest and release</text><text x="564" y="342" class="s">playtest notes become issues</text><text x="564" y="358" class="s">release-captain drafts notes</text>
+  <path d="M250 337 H288" class="ln"/><path d="M510 337 H548" class="ln"/>
+
+  <!-- playtest.reported loop -->
+  <path d="M770 337 H788 V48 H140 V68" class="fb"/>
+  <text x="600" y="42" class="lab">playtest.reported: new issues</text>
+
+  <text x="30" y="404" class="lab">Blue: human gates. Dashed: feedback loops.</text>
+</svg>

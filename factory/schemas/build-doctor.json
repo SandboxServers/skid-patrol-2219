@@ -1,0 +1,4 @@
+{"type":"object","additionalProperties":false,"required":["fixed","diagnosis_markdown"],
+ "properties":{
+  "fixed":{"type":"boolean"},
+  "diagnosis_markdown":{"type":"string","maxLength":10000}}}

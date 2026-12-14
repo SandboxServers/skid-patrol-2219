@@ -1,0 +1,5 @@
+{"type":"object","additionalProperties":false,"required":["module_plan_markdown","test_plan_markdown","modules"],
+ "properties":{
+  "module_plan_markdown":{"type":"string","maxLength":20000},
+  "test_plan_markdown":{"type":"string","maxLength":10000},
+  "modules":{"type":"array","maxItems":12,"items":{"type":"string","maxLength":80}}}}

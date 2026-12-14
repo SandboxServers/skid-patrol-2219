@@ -1,0 +1,40 @@
+// Factory-wide constants. One place to change the rules the design doc sets.
+
+/** No chain runs more than this many agent steps without a human. */
+export const MAX_HOPS = 5;
+
+/** Labels the factory reads or writes. `create-labels` syncs these to GitHub. */
+export const LABELS = {
+  needsSpec: 'needs-spec',
+  needsPlan: 'needs-plan',
+  specReady: 'spec:ready',
+  specApproved: 'spec:approved',
+  inPr: 'factory:in-pr',
+  halted: 'factory:halted',
+  duplicate: 'duplicate',
+  blocker: 'blocker',
+  playtest: 'playtest',
+};
+
+export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];
+
+/** Labels an agent may apply. Gate labels (spec:approved) are human-only and never listed. */
+export const AGENT_LABEL_ALLOW = [/^kind:/, /^area:/, /^priority:/, /^severity:/, /^blocker$/, /^playtest$/];
+
+/** Paths whose changes wake the originality reviewer. */
+export const ORIGINALITY_PATHS = [/^Content\/Data\/Story\//, /^docs\/art-briefs\//, /^docs\/story\//];
+
+/** Name of the CI workflow whose success wakes perf-sentinel. */
+export const CI_WORKFLOW_NAME = 'Factory CI';
+
+/** Commit-status contexts the factory sets on PRs. Make them required in branch protection. */
+export const STATUS = {
+  codeReview: 'factory/code-review',
+  originality: 'factory/originality',
+  perf: 'factory/perf',
+};
+
+/** The factory's own GitHub App bot login (the only bot actor the factory listens to). */
+export function factoryBotLogin(env = process.env) {
+  return env.FACTORY_BOT_LOGIN || 'skid-factory[bot]';
+}

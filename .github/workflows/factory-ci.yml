@@ -1,0 +1,111 @@
+# Build and test gate. Its success wakes perf-sentinel; its failure on a PR dispatches build.failed.
+name: Factory CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Harness and factory tests
+        run: npm test
+      - name: Story data
+        run: npm run story:validate
+      - name: Originality scan
+        run: node plugins/skid-factory/skills/originality-check/check.mjs
+      - name: Lint workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+
+  unreal:
+    # Self-hosted: same-repository branches only, never forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, windows, unreal]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Compile Win64
+        run: pwsh -NoProfile -File scripts/unreal/build.ps1 *>&1 | Tee-Object -FilePath ci-build-win64.log
+      - name: Compile Linux
+        if: env.LINUX_MULTIARCH_ROOT != ''
+        run: pwsh -NoProfile -File scripts/unreal/build.ps1 -Platform Linux *>&1 | Tee-Object -FilePath ci-build-linux.log
+      - name: Automation tests
+        run: pwsh -NoProfile -File scripts/unreal/test.ps1 *>&1 | Tee-Object -FilePath ci-test.log
+      - name: Keep logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: ci-*.log
+          retention-days: 7
+
+  report-failure:
+    needs: [harness, unreal]
+    if: failure() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted dispatch code, not the PR's
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ci-logs
+          path: logs
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Dispatch build.failed
+        if: steps.app.outputs.token != ''
+        run: |
+          STAGE=$([ "$HARNESS" = failure ] && echo harness || echo unreal)
+          TAIL=$(cat logs/*.log 2>/dev/null | tail -c 6000 || true)
+          PAYLOAD=$(jq -n --arg stage "$STAGE" --arg tail "$TAIL" --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" --argjson pr "$PR" --arg run "$RUN_URL" \
+            '{pr:$pr, head_ref:$ref, head_sha:$sha, stage:$stage, log_tail:$tail, run_url:$run}')
+          node factory/cli.mjs dispatch --type build.failed --payload "$PAYLOAD" --thread "$PR" --actor "$ACTOR"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          HARNESS: ${{ needs.harness.result }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

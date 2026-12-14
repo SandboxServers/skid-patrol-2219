@@ -1,0 +1,23 @@
+name: Idea / feature
+description: Something the game should do. Triage sorts it; spec-writer turns it into a brief.
+body:
+  - type: markdown
+    attributes:
+      value: Opening this wakes the factory's **triage** agent. No code is written until a human adds `spec:approved`.
+  - type: textarea
+    id: what
+    attributes:
+      label: What should happen?
+      description: The player-facing behaviour, in a few sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: Which pillar or mission it serves (see docs/design/README.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [Skid handling, Weapons, Choir AI, Missions, Story, Hangar hub, UI, Audio, Platform, Factory/tooling]

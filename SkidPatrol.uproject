@@ -1,0 +1,23 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.9",
+	"Category": "",
+	"Description": "Skid Patrol 2219: a top-down hoverskid shooter set in Port Halcyon.",
+	"Modules": [
+		{ "Name": "SkidPatrol", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "SkidPatrolCore", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "SkidPatrolSkid", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "SkidPatrolWeapons", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "SkidPatrolAI", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "SkidPatrolMissions", "Type": "Runtime", "LoadingPhase": "Default" },
+		{ "Name": "SkidPatrolStory", "Type": "Runtime", "LoadingPhase": "Default" }
+	],
+	"Plugins": [
+		{ "Name": "ModelContextProtocol", "Enabled": true },
+		{ "Name": "AllToolsets", "Enabled": true },
+		{ "Name": "StateTree", "Enabled": true },
+		{ "Name": "GameplayStateTree", "Enabled": true },
+		{ "Name": "EnhancedInput", "Enabled": true },
+		{ "Name": "AndroidFileServer", "Enabled": false }
+	]
+}

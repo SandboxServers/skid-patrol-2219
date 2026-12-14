@@ -1,0 +1,111 @@
+# How the factory is built
+
+The design ([docs/design/README.md](design/README.md), "Event-driven software factory") says *what* the factory does. This page says how this repository implements it, where it deviates from the design, and how to run or debug each piece.
+
+![Factory internals: GitHub events go to the route job, which wakes agents on the hosted or Windows lane with read-only tokens; the apply job validates their output and writes to GitHub with the factory App token; those writes are new events; humans approve specs and merge](img/factory-internals.svg)
+
+## Pieces
+
+| Piece | Where | Job |
+|---|---|---|
+| Harness plugin | `plugins/skid-factory/` | Agents, skills and hooks. The same plugin loads at your desk, in Actions and in cloud tasks. |
+| Factory CLI | `factory/cli.mjs` | `route`, `run`, `bundle`, `push`, `apply`, `dispatch`, `labels`. No npm dependencies. |
+| Routing table | `factory/lib/routes.mjs` | Which event wakes which agent, on which lane, with which model and effort (`ROSTER`). |
+| Hop counter | `factory/lib/hop.mjs` | `<!-- skid-factory:hop=N agent=X -->` in every factory write; halt after `MAX_HOPS` (5). |
+| Output schemas | `factory/schemas/<agent>.json` | Each agent's structured result. Validated before anything is written. |
+| Effects | `factory/lib/effects.mjs` | Turns a result into GitHub writes. Pure, so it is unit-tested; filters labels to an allowlist. |
+| Workflows | `.github/workflows/factory.yml`, `factory-ci.yml`, `release.yml` | The event bus wiring. |
+| Workstation | `scripts/setup/`, `scripts/unreal/` | Setup, checks, compile, test, perf and packaging. |
+
+## One event, end to end
+
+1. **Route** (GitHub-hosted, default-branch code). `node factory/cli.mjs route` reads the event, ignores forks and bots other than the factory App, enforces the human gate on `spec:approved`, works out the hop, and outputs the wakes split by lane.
+2. **Agent** (hosted or `[self-hosted, windows, unreal]`). `cli.mjs run` starts `claude -p --agent skid-factory:<agent> --model <m> --effort <e> --json-schema <schema> --permission-mode dontAsk --allowedTools <list>`. The job token is read-only and the tool list has no `git push`, `gh pr create` or `gh api`. Implementers commit on `factory/issue-<n>`. `cli.mjs bundle` packs only the new commits into `branch.bundle`; the result and bundle are uploaded as an artifact.
+3. **Apply** (GitHub-hosted, default-branch code, never the agent's workspace). `cli.mjs push` re-validates the result, recomputes the branch from it (`pushTarget`: `factory/*` only; a human's PR branch is never pushed), and pushes the bundle. `cli.mjs apply` writes the comments, labels, PRs, statuses and draft releases, each signed with the next hop marker.
+4. Those writes are new events from the App's bot, so the chain continues until an agent has nothing to hand on, a human gate is reached, or hop 5.
+
+## Routing
+
+| Event | Agent | Lane |
+|---|---|---|
+| issue opened | triage | hosted |
+| `needs-spec` added | spec-writer | hosted |
+| `needs-plan` added | architect | hosted |
+| `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), else cpp-implementer (Windows) | |
+| PR opened / ready | test-engineer (Windows) + code-reviewer (hosted) | |
+| PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
+| `build.failed` dispatch on a PR | build-doctor | Windows |
+| Factory CI succeeded | perf-sentinel | Windows |
+| `playtest.reported` dispatch | playtest-analyst | hosted |
+| tag `v*` | release-captain (notes); `release.yml` packages | Windows |
+| weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+
+Models and reasoning effort per agent are in `ROSTER` and in each agent's frontmatter; a test fails if they disagree.
+
+## Safety rails
+
+- **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges.
+- **Hop limit**: a human acting resets the count to 0; after 5 agent steps the thread gets `factory:halted` and stops until a human removes it.
+- **No write tokens in agents**: writes happen only in `apply`, with code from the default branch, after schema validation.
+- **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
+- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
+- **One chain per thread**: `concurrency` is keyed on the issue or PR.
+
+## Deviations from the design
+
+| Design says | Here | Why |
+|---|---|---|
+| Stop hook is an HTTP hook to the factory | A command hook (`emit-session.mjs`) that sends `repository_dispatch` | The dispatch API needs `event_type` and a token; a command hook can use `gh`'s login. Off unless `SKID_FACTORY_EMIT=1`. |
+| perf-sentinel wakes on `check_run` success | Wakes on `workflow_run` of **Factory CI** | Check runs created by Actions do not trigger workflows. |
+| Lore for code and binaries | Code and text on GitHub; binaries in Git LFS, lockable | The factory uses GitHub as its event bus. Moving binaries to Lore is an open decision before the cockpit prototype. |
+| perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
+
+## Setting it up
+
+**Repository (once, by an admin):**
+
+1. `node factory/setup-app.mjs` creates the factory bot as a GitHub App from a manifest. It opens your browser; you click *Create GitHub App*, then *Install* (choose this repository only). It asks for Contents, Issues, Pull requests and Commit statuses read/write, plus Metadata read, with no webhook. It then sets variable `FACTORY_APP_ID`, variable `FACTORY_BOT_LOGIN` and secret `FACTORY_APP_PRIVATE_KEY`, piping the key straight to `gh secret set` so it never touches disk.
+2. Run `claude setup-token` and store the result: `gh secret set CLAUDE_CODE_OAUTH_TOKEN`.
+3. `npm run factory:labels` creates the labels.
+4. `pwsh scripts/setup/register-runner.ps1` registers the workstation as the runner (`self-hosted, windows, unreal`). It installs the latest `actions/runner` after checking its SHA-256 against GitHub's published digest, and starts it at logon from the Startup folder; use `-AsService` in an elevated shell for a Windows service instead. The repository is public, so the script also sets *require approval for all outside contributors* on fork workflows; the workflows already keep fork code off the runner.
+5. Branch protection on `main`: require a PR with one approving review and the Factory CI checks `harness` and `unreal`. Once the App is installed, also require `factory/code-review`, `factory/originality` and `factory/perf`.
+
+Without the App the workflows fall back to `github.token`. That works for a dry run, but writes made with it do not trigger further workflows, so chains stop after one hop.
+
+### Workstation
+
+`npm run check` reports what is missing; `pwsh scripts/setup/setup-workstation.ps1` installs command-line tools and fixes PATH.
+
+| Need | State on the build box |
+|---|---|
+| Unreal Engine 5.9 | `C:\Users\Steve\Epic Games\UE_5.9` (5.9.0, CL 61469031), Linux target included. `UE_ROOT` points at it; the scripts also scan the usual install folders because the Launcher's install list can go missing. |
+| Linux cross-compile | Epic toolchain `v26_clang-20.1.8-rockylinux8` (the version `Engine/Config/Linux/Linux_SDK.json` pins), in `C:\UnrealToolchains`, `LINUX_MULTIARCH_ROOT` set machine-wide. Covers Linux and Steam Deck. |
+| Visual Studio | 2026 with the C++ game workload. |
+| macOS | Needs a Mac with Xcode; not buildable from Windows. |
+| Web demo | The installed engine ships Wasm build scripts but no runtime libraries, so the web build needs a source-built engine. |
+
+### Unreal MCP
+
+The engine's **Unreal MCP** plugin (`ModelContextProtocol`, experimental, on by default) serves Streamable HTTP on `http://127.0.0.1:8000/mcp`, loopback only, no auth. The committed [`.mcp.json`](../.mcp.json) points Claude Code at it and `.claude/settings.json` pre-approves it (`enabledMcpjsonServers`), so any session started in the repo while the editor runs gets the editor's tools. Sessions without an editor (GitHub-hosted agents) just see the server as unavailable.
+
+- **Start the server.** In this build `bAutoStartServer` defaults to off: launch the editor with `-ModelContextProtocolStartServer`, or turn on *Editor Preferences > Agentic Workflows > Model Context Protocol > Auto Start Server*, or run `ModelContextProtocol.StartServer` in the console. `-ModelContextProtocolPort=N` changes the port (then regenerate `.mcp.json` with `ModelContextProtocol.GenerateClientConfig ClaudeCode`).
+- **Toolsets.** Enable the **All Toolsets** plugin in the project for rendering, profiling, testing and level-building tools. With tool search on (default) the client sees four meta-tools: `list_toolsets`, `describe_toolsets`, `describe_tools`, `call_tool`. After changing toolsets run `ModelContextProtocol.RefreshTools` and reconnect.
+- **Limits.** Calls run one at a time on the game thread, so the Windows lane runs one agent at a time (`max-parallel: 1`). Claude Code times out a call after about 120 s; long builds go through `scripts/unreal/`, not MCP. Debug with `Log LogModelContextProtocol Verbose`.
+- The *Unreal Assistant* side panel (Window > Unreal Assistant) can host Claude Code too, through `claude-agent-acp`; the factory does not need it.
+
+Reference: [Unreal MCP in Unreal Editor](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-mcp-in-unreal-editor).
+
+## Running pieces by hand
+
+```sh
+# What would this event wake? (offline, no GitHub calls)
+node factory/cli.mjs route --event issues --payload event.json --offline
+
+# What would this result write?
+node factory/cli.mjs apply --agent triage --wake '{"hop":1,"subject":{"type":"issue","number":12}}' --result result.json --dry-run
+
+# Send a playtest report
+node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
+```
+
+Tests: `npm test` covers routing, hops, gates, effects, push targets, schemas, guards, story validation and roster consistency. Lint workflows with `actionlint`.

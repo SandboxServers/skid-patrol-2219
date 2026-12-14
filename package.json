@@ -1,0 +1,15 @@
+{
+  "name": "skid-patrol-2219",
+  "private": true,
+  "type": "module",
+  "description": "Skid Patrol 2219 — harness and factory tooling. The game itself is an Unreal Engine 5.9 project.",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test \"tests/**/*.test.mjs\"",
+    "story:validate": "node plugins/skid-factory/skills/write-scene/scene.mjs validate",
+    "originality": "node plugins/skid-factory/skills/originality-check/check.mjs",
+    "factory:labels": "node factory/cli.mjs labels",
+    "lint:actions": "actionlint",
+    "check": "pwsh -NoProfile -File scripts/setup/check-workstation.ps1"
+  }
+}

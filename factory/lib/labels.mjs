@@ -1,0 +1,16 @@
+// Labels the factory needs on GitHub. `node factory/cli.mjs labels` syncs them.
+import { LABELS, KINDS } from './config.mjs';
+
+export const LABEL_SPECS = [
+  { name: LABELS.needsSpec, color: 'fbca04', description: 'Wakes spec-writer' },
+  { name: LABELS.needsPlan, color: 'fbca04', description: 'Wakes architect (systems work)' },
+  { name: LABELS.specReady, color: '0e8a16', description: 'Brief ready; waiting for your approval' },
+  { name: LABELS.specApproved, color: '1d76db', description: 'Human gate: starts the build (humans only)' },
+  { name: LABELS.inPr, color: 'c5def5', description: 'A factory pull request is open' },
+  { name: LABELS.halted, color: 'b60205', description: 'Hop limit or gate violation; a human must act' },
+  { name: LABELS.duplicate, color: 'cfd3d7', description: 'Duplicate of another issue' },
+  { name: LABELS.blocker, color: 'd93f0b', description: 'Blocks the current milestone' },
+  { name: LABELS.playtest, color: 'f9d0c4', description: 'Found in a playtest' },
+  ...KINDS.map((k) => ({ name: `kind:${k}`, color: '5319e7', description: `Kind: ${k}` })),
+  ...['low', 'medium', 'high', 'critical'].map((s) => ({ name: `severity:${s}`, color: 'e99695', description: `Severity: ${s}` })),
+];

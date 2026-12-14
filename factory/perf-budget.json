@@ -1,0 +1,9 @@
+{
+  "target": "60 fps at 2560x1440 on a mid-range GPU with Lumen Lite + MegaLights (design doc)",
+  "budget_ms": 16.67,
+  "metric": "p95 frame time",
+  "reference_map": "/Game/Maps/Perf/L_Perf_Harborline",
+  "seconds": 60,
+  "note": "Measured on the workstation's RTX 4090, which is far above mid-range. Until a mid-range reference machine is calibrated, the 4090 must hold workstation_budget_ms so the mid-range target has headroom.",
+  "workstation_budget_ms": 8.0
+}

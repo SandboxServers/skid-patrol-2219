@@ -1,0 +1,16 @@
+---
+paths:
+  - ".github/**"
+  - "factory/**"
+---
+# CI and factory conventions
+
+- Pin third-party actions to a full commit SHA with a version comment; first-party `actions/*` may use a major tag.
+- Default `permissions: {}` at the top of each workflow; grant per job, least privilege.
+- Agent jobs get **read-only** tokens. Writes happen only in the separate `apply`/`push` steps with the factory App token, never inside `claude -p`.
+- Self-hosted (`[self-hosted, windows, unreal]`) jobs must guard: `github.event.pull_request.head.repo.full_name == github.repository` (or not a PR). Never run fork code there.
+- Routing lives in `factory/lib/routes.mjs`, not in workflow `if:` expressions. Workflows call `node factory/cli.mjs route` and fan out on its output.
+- Never interpolate `${{ github.event.* }}` text (titles, bodies, branch names) into `run:` scripts; pass through `env:`.
+- Every agent hop carries the hop marker; `MAX_HOPS` is 5. Do not add a path that wakes an agent without going through `route`.
+- `concurrency:` per issue/PR so a thread runs one agent chain at a time.
+- Run `actionlint` and `npm test` before pushing workflow changes.

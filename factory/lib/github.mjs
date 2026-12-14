@@ -1,0 +1,104 @@
+// Tiny GitHub REST client (Node 22 fetch, no dependencies) and the effect executor.
+
+import { execFileSync } from 'node:child_process';
+
+// Local fallbacks so the CLI works on the workstation: gh's login and the origin remote.
+function sh(cmd, args) { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } }
+export function repoFromRemote(url) {
+  const m = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url || '');
+  return m ? m[1] : '';
+}
+const localToken = () => (process.env.CI ? '' : sh('gh', ['auth', 'token']));
+const localRepo = () => repoFromRemote(sh('git', ['remote', 'get-url', 'origin']));
+
+export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || localToken(), repo = process.env.GITHUB_REPOSITORY || localRepo(), api = process.env.GITHUB_API_URL || 'https://api.github.com' } = {}) {
+  if (!token) throw new Error('GH_TOKEN is not set');
+  if (!repo) throw new Error('GITHUB_REPOSITORY is not set');
+  async function req(method, path, body) {
+    const url = path.startsWith('http') ? path : `${api}${path.replace('{repo}', repo)}`;
+    const res = await fetch(url, {
+      method,
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'skid-factory' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (res.status === 204) return null;
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${data?.message ?? text}`);
+    return data;
+  }
+  async function paged(path) {
+    const out = [];
+    for (let page = 1; page < 50; page++) {
+      const sep = path.includes('?') ? '&' : '?';
+      const batch = await req('GET', `${path}${sep}per_page=100&page=${page}`);
+      out.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return out;
+  }
+  return { repo, req, paged };
+}
+
+/** Chronological texts of an issue or PR thread: body, then comments, then review bodies. */
+export async function threadTexts(gh, number) {
+  const issue = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+  const comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+  let items = comments.map((c) => ({ at: c.created_at, body: c.body }));
+  if (issue.pull_request) {
+    const reviews = await gh.paged(`/repos/{repo}/pulls/${number}/reviews`);
+    items = items.concat(reviews.map((r) => ({ at: r.submitted_at, body: r.body })));
+  }
+  items.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  return [issue.body ?? '', ...items.map((i) => i.body ?? '')];
+}
+
+export async function prFiles(gh, number) {
+  return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
+}
+
+/** Execute planned effects in order. Returns a log of what happened. */
+export async function execute(gh, effects, { dryRun = false } = {}) {
+  const log = [];
+  for (const e of effects) {
+    if (dryRun) { log.push({ ...e, dryRun: true }); continue; }
+    switch (e.op) {
+      case 'comment':
+        await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
+      case 'addLabels':
+        if (e.labels.length) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/labels`, { labels: e.labels }); break;
+      case 'removeLabel':
+        try { await gh.req('DELETE', `/repos/{repo}/issues/${e.issue}/labels/${encodeURIComponent(e.label)}`); } catch (err) { if (!/404/.test(err.message)) throw err; }
+        break;
+      case 'close':
+        await gh.req('PATCH', `/repos/{repo}/issues/${e.issue}`, { state: 'closed', state_reason: e.reason }); break;
+      case 'createIssue':
+        e.result = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: e.labels }); break;
+      case 'createPr': {
+        e.result = await gh.req('POST', `/repos/{repo}/pulls`, { head: e.head, base: e.base, title: e.title, body: e.body });
+        await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
+        break;
+      }
+      case 'review':
+        try {
+          await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: e.body, comments: e.comments });
+        } catch (err) {
+          // Inline comments on lines outside the diff are rejected; fall back to one review with them folded in.
+          if (!/422/.test(err.message) || !e.comments.length) throw err;
+          const folded = e.comments.map((c) => `- \`${c.path}:${c.line}\` ${c.body}`).join('\n');
+          await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: `${e.body}\n\n${folded}` });
+        }
+        break;
+      case 'status':
+        await gh.req('POST', `/repos/{repo}/statuses/${e.sha}`, { state: e.state, context: e.context, description: e.description.slice(0, 140), target_url: e.targetUrl }); break;
+      case 'draftRelease':
+        e.result = await gh.req('POST', `/repos/{repo}/releases`, { tag_name: e.tag, name: e.name, body: e.body, draft: true }); break;
+      case 'dispatch':
+        await gh.req('POST', `/repos/{repo}/dispatches`, { event_type: e.type, client_payload: e.payload }); break;
+      default:
+        throw new Error(`unknown effect ${e.op}`);
+    }
+    log.push(e);
+  }
+  return log;
+}
