@@ -50,6 +50,21 @@ void FSkidDamageState::Tick(const FSkidDamageSpec& Spec, float DeltaSeconds)
 	}
 }
 
+namespace
+{
+	// Invariant: armour at zero means destroyed. Every factory result passes through here, so a
+	// zero-armour spec or input yields a destroyed state with nothing left in shield or armour.
+	void EnforceArmourInvariant(FSkidDamageState& State)
+	{
+		if (State.Armour <= 0.f)
+		{
+			State.Armour = 0.f;
+			State.Shield = 0.f;
+			State.bDestroyed = true;
+		}
+	}
+}
+
 FSkidDamageState FSkidDamageModel::MakeInitialState(const FSkidDamageSpec& Spec)
 {
 	FSkidDamageState State;
@@ -57,6 +72,7 @@ FSkidDamageState FSkidDamageModel::MakeInitialState(const FSkidDamageSpec& Spec)
 	State.Armour = FMath::Max(0.f, Spec.MaxArmour);
 	State.SecondsSinceLastHit = FSkidDamageState::RegenReadySeconds;
 	State.bDestroyed = false;
+	EnforceArmourInvariant(State);
 	return State;
 }
 
@@ -76,5 +92,6 @@ FSkidDamageState FSkidDamageModel::MakeNextMissionState(const FSkidDamageSpec& N
 	Next.Armour = FMath::Clamp(Prev.Armour, 0.f, FMath::Max(0.f, NextSpec.MaxArmour));
 	Next.SecondsSinceLastHit = FSkidDamageState::RegenReadySeconds;
 	Next.bDestroyed = false;
+	EnforceArmourInvariant(Next);
 	return Next;
 }

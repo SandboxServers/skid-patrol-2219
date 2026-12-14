@@ -208,6 +208,44 @@ bool FSkidDamageInvalid::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidDamageZeroArmour, "SkidPatrol.Skid.Damage.ZeroArmourIsDestroyed", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidDamageZeroArmour::RunTest(const FString& Parameters)
+{
+	// Zero and negative armour specs must not produce a live skid with 0 armour.
+	const FSkidDamageSpec ZeroArmour = MakeSpec(100.f, 0.f, 20.f, 4.f);
+	const FSkidDamageState Zero = FSkidDamageModel::MakeInitialState(ZeroArmour);
+	TestEqual(TEXT("zero-armour initial armour 0"), Zero.Armour, 0.f);
+	TestTrue(TEXT("zero-armour initial is destroyed"), Zero.bDestroyed);
+	TestEqual(TEXT("zero-armour initial shield 0"), Zero.Shield, 0.f);
+
+	const FSkidDamageSpec NegArmour = MakeSpec(100.f, -10.f, 20.f, 4.f);
+	const FSkidDamageState Neg = FSkidDamageModel::MakeInitialState(NegArmour);
+	TestEqual(TEXT("negative-armour initial armour 0"), Neg.Armour, 0.f);
+	TestTrue(TEXT("negative-armour initial is destroyed"), Neg.bDestroyed);
+
+	// A living skid carried into a zero-armour mission is destroyed, not left at 0 armour alive.
+	const FSkidDamageState Live = MakeState(10.f, 55.f);
+	const FSkidDamageState Carried = FSkidDamageModel::MakeNextMissionState(ZeroArmour, Live);
+	TestEqual(TEXT("carried armour clamps to 0"), Carried.Armour, 0.f);
+	TestTrue(TEXT("carried into zero-armour spec is destroyed"), Carried.bDestroyed);
+	TestEqual(TEXT("carried shield 0"), Carried.Shield, 0.f);
+
+	// Positive armour is still alive.
+	const FSkidDamageState Normal = FSkidDamageModel::MakeInitialState(MakeSpec(100.f, 1.f, 20.f, 4.f));
+	TestFalse(TEXT("1 armour initial is alive"), Normal.bDestroyed);
+
+	// Invariant across the factories: armour 0 implies destroyed.
+	const FSkidDamageSpec Specs[] = {MakeSpec(100.f, 0.f, 20.f, 4.f), MakeSpec(0.f, 0.f, 0.f, 0.f), MakeSpec(100.f, 100.f, 20.f, 4.f)};
+	for (const FSkidDamageSpec& Spec : Specs)
+	{
+		const FSkidDamageState Initial = FSkidDamageModel::MakeInitialState(Spec);
+		TestTrue(TEXT("armour 0 implies destroyed (initial)"), Initial.Armour > 0.f || Initial.bDestroyed);
+		const FSkidDamageState Next = FSkidDamageModel::MakeNextMissionState(Spec, Live);
+		TestTrue(TEXT("armour 0 implies destroyed (next)"), Next.Armour > 0.f || Next.bDestroyed);
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidDamageCarryOver, "SkidPatrol.Skid.Damage.CarryOver", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidDamageCarryOver::RunTest(const FString& Parameters)
 {

@@ -65,12 +65,16 @@ struct SKIDPATROLSKID_API FSkidDamageState
 /** Pure constructors for damage states. No globals; deterministic. */
 struct SKIDPATROLSKID_API FSkidDamageModel
 {
-	/** Full shield, full armour, regen-ready. */
+	/**
+	 * Full shield, full armour, regen-ready. A spec with no armour (MaxArmour <= 0) starts destroyed,
+	 * so armour at zero always means destroyed.
+	 */
 	static FSkidDamageState MakeInitialState(const FSkidDamageSpec& Spec);
 
 	/**
 	 * Starting state for the next linked mission: armour carries over (clamped to the next spec's maximum),
 	 * shield starts full, timer reset. A destroyed input stays destroyed with nothing repaired.
+	 * Armour that clamps to zero under the next spec also starts destroyed.
 	 */
 	static FSkidDamageState MakeNextMissionState(const FSkidDamageSpec& NextSpec, const FSkidDamageState& Prev);
 };
