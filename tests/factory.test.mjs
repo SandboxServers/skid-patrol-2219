@@ -390,3 +390,54 @@ test('ready for review: announced once per head commit when every factory status
   assert.match(readyPlan({ ...base, reviewers: [] }).reason, /FACTORY_REVIEWERS/);
   assert.deepEqual(reviewersFrom({ FACTORY_REVIEWERS: '@Cadacious, bob  bad;name' }), ['Cadacious', 'bob']);
 });
+
+test('ready for review: closed PRs and new head commits', async () => {
+  const { readyPlan, readyMarker } = await import('../factory/lib/ready.mjs');
+  const pr = { number: 8, state: 'open', head: { ref: 'factory/issue-5', sha: 'aaaaaaaaaaaa1111' }, labels: [] };
+  const statuses = ['factory/code-review', 'factory/perf'].map((context) => ({ context, state: 'success' }));
+  const base = { pr, statuses, files: [], comments: [], reviewers: ['Cadacious'] };
+  assert.match(readyPlan({ ...base, pr: { ...pr, state: 'closed' } }).reason, /not open/);
+  // a marker for an older head commit does not suppress the signal for a new one
+  const old = readyMarker('bbbbbbbbbbbb2222');
+  assert.equal(readyPlan({ ...base, comments: [old] }).ready, true);
+  // an originality status that is present but not green blocks even when no story paths changed
+  assert.match(readyPlan({ ...base, statuses: [...statuses, { context: 'factory/originality', state: 'failure' }] }).reason, /originality \(failure\)/);
+});
+
+test('ready for review: announceIfReady fetches, executes once, and never throws', async () => {
+  const { announceIfReady } = await import('../factory/lib/ready.mjs');
+  const pr = { number: 8, state: 'open', head: { ref: 'factory/issue-5', sha: 'abc123def4567890' }, labels: [] };
+  const statuses = ['factory/code-review', 'factory/perf'].map((context) => ({ context, state: 'success' }));
+  const mk = (comments = [], fail = false) => ({
+    req: async (m, path) => {
+      if (fail) throw new Error('boom');
+      return path.endsWith('/status') ? { statuses } : pr;
+    },
+    paged: async (path) => (path.endsWith('/files') ? [{ filename: 'Source/x.cpp' }] : comments.map((body) => ({ body }))),
+  });
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  const ran = [];
+  const execute = async (_gh, effects) => ran.push(...effects);
+  const r = await announceIfReady(mk(), 8, { env, execute });
+  assert.equal(r.ready, true);
+  assert.deepEqual(ran.map((e) => e.op), ['requestReviewers', 'comment']);
+  ran.length = 0;
+  const again = await announceIfReady(mk([r.effects[1].body]), 8, { env, execute });
+  assert.equal(again.ready, false);
+  assert.equal(ran.length, 0);
+  const err = await announceIfReady(mk([], true), 8, { env, execute });
+  assert.equal(err.ready, false);
+  assert.match(err.reason, /error: boom/);
+  assert.equal(ran.length, 0);
+});
+
+test('requestReviewers tolerates a 422 but not other errors', async () => {
+  const { execute } = await import('../factory/lib/github.mjs');
+  const eff = [{ op: 'requestReviewers', pr: 8, reviewers: ['Cadacious'] }];
+  const calls = [];
+  const gh = (msg) => ({ req: async (m, path, body) => { calls.push([m, path, body]); if (msg) throw new Error(msg); } });
+  await execute(gh(), eff);
+  assert.deepEqual(calls[0], ['POST', '/repos/{repo}/pulls/8/requested_reviewers', { reviewers: ['Cadacious'] }]);
+  await execute(gh('POST ... 422 Unprocessable'), eff);
+  await assert.rejects(execute(gh('500 server error'), eff), /500/);
+});
