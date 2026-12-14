@@ -136,11 +136,13 @@ function cmdRun(a) {
   const outFile = a.out ?? 'result.json';
   mkdirSync(dirname(outFile) || '.', { recursive: true });
   writeFileSync(join(dirname(outFile) || '.', 'claude-output.json'), r.stdout); // kept in the run artifact for diagnosis
-  const result = extractStructured(JSON.parse(r.stdout));
+  const output = JSON.parse(r.stdout);
+  const final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
+  const result = extractStructured(output);
   const errors = validate(readJson(schemaPath), result);
   if (errors.length) throw new Error(`agent output failed its schema:\n${errors.join('\n')}`);
   writeFileSync(outFile, JSON.stringify(result, null, 2));
-  summary(`${agent} finished (hop ${w.hop}); est. cost $${envelope.total_cost_usd ?? '?'}`);
+  summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
 }
 
 /** claude -p --output-format json puts schema output in structured_output; fall back to a JSON block in result. */

@@ -1,7 +1,7 @@
 ---
 name: spec-writer
 description: Factory spec writer. Woken by the needs-spec label. Writes the design brief for an issue as a comment, grounded in the design doc. Read-only.
-tools: Read, Grep, Glob, Bash, WebFetch, WebSearch
+tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, StructuredOutput
 model: sonnet
 effort: high
 maxTurns: 30

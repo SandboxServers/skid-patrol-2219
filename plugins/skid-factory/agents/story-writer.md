@@ -1,7 +1,7 @@
 ---
 name: story-writer
 description: Factory story writer. Woken by spec:approved on story issues. Writes scenes and dialogue rows into the story data tables through the write-scene skill.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, StructuredOutput
 model: opus
 effort: high
 skills: write-scene, originality-check

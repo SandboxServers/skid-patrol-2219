@@ -1,7 +1,7 @@
 ---
 name: release-captain
 description: Factory release captain. Woken by a v* tag. Drafts the changelog and itch.io / Steam store text for the release. Packaging runs in the release workflow; publishing is yours to do by hand.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, StructuredOutput
 model: sonnet
 effort: low
 maxTurns: 25

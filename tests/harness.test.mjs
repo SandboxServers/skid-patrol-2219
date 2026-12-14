@@ -85,3 +85,14 @@ test('test prefixes match the automation test naming', () => {
   assert.equal(testPrefixFor('SkidPatrolAI'), 'SkidPatrol.AI');
   assert.equal(testPrefixFor('SkidPatrol'), 'SkidPatrol.Game');
 });
+
+test('every factory agent may return structured output', async () => {
+  // An agent's `tools:` allowlist hides StructuredOutput unless it is listed, and
+  // `--json-schema` then silently falls back to prose.
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const dir = new URL('../plugins/skid-factory/agents/', import.meta.url);
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.md'))) {
+    const tools = readFileSync(new URL(f, dir), 'utf8').match(/^tools:(.*)$/m)?.[1];
+    if (tools) assert.match(tools, /\bStructuredOutput\b/, `${f} lacks StructuredOutput`);
+  }
+});

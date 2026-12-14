@@ -1,7 +1,7 @@
 ---
 name: playtest-analyst
 description: Factory playtest analyst. Woken by playtest.reported. Turns raw playtest notes into one well-formed issue per finding, linked to the build.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, StructuredOutput
 model: sonnet
 effort: medium
 maxTurns: 25

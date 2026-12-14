@@ -1,7 +1,7 @@
 ---
 name: build-doctor
 description: Factory build doctor. Woken by build.failed. Diagnoses a failed CI stage on a pull request and commits a fix on the same branch.
-tools: Read, Grep, Glob, Edit, Write, Bash, PowerShell
+tools: Read, Grep, Glob, Edit, Write, Bash, PowerShell, StructuredOutput
 model: sonnet
 effort: high
 maxTurns: 80
