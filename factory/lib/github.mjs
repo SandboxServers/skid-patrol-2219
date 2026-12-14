@@ -77,6 +77,14 @@ export async function issueContext(gh, number, { related = false } = {}) {
   return ctx;
 }
 
+/** The issue a pull request implements: a closing keyword in its body, else a factory/issue-<n> branch. */
+export function linkedIssueNumber(body, headRef) {
+  const m = String(body ?? '').match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/i);
+  if (m) return Number(m[1]);
+  const b = String(headRef ?? '').match(/^factory\/issue-(\d+)$/);
+  return b ? Number(b[1]) : undefined;
+}
+
 export async function prFiles(gh, number) {
   return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
 }

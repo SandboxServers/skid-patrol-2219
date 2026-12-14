@@ -41,6 +41,17 @@ The design ([docs/design/README.md](design/README.md), "Event-driven software fa
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
 
+## How code review works
+
+code-reviewer reviews against the spec. For a PR that closes an issue (a closing keyword in the PR body, or a `factory/issue-<n>` branch), `cli.mjs run` puts that issue's brief and plan in the prompt. Only comments by project members and the factory are included. In one run, the reviewer makes four passes:
+
+1. **Contract:** the acceptance criteria and rules from the brief, plan, header comments and `.claude/rules/`, each with where it is stated.
+2. **Entry points:** every way into the new code (constructors, factories, default values, public methods, data-exposed fields at their metadata edges), checked against each rule at boundary values.
+3. **Bug checklist:** crashes, lifetimes, DeltaTime, replication, races.
+4. **Repo rules:** CLAUDE.md, `.claude/rules/`, and factory safety.
+
+It dedupes findings that share a root cause into one comment, tagged with every pass that found it, and returns all relevant findings, blocking or not. A broken contract rule is always blocking, even if a code comment documents it. `apply` merges any comments still left on the same line. The review body carries the contract under a fold, so humans can check what the change was held to.
+
 ## Ready for review
 
 When a factory pull request has nothing left for the factory to do, the bot requests a review from the people in the `FACTORY_REVIEWERS` repository variable (GitHub logins, comma-separated) and posts a comment that @mentions them. Both raise a GitHub notification, which GitHub Mobile pushes to the phone.
