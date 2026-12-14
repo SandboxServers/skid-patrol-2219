@@ -261,12 +261,12 @@ The dashed lines are the feedback loops: a failed build goes back to the impleme
 | triage | `issues.opened` | GitHub-hosted | Haiku | Labels, duplicates closed, `needs-spec` |
 | spec-writer | label `needs-spec` | GitHub-hosted | Sonnet | Design brief as an issue comment |
 | architect | brief on a systems issue | GitHub-hosted | Opus | Module plan and test plan |
-| cpp-implementer | label `spec:approved` | Windows box, worktree | Sonnet | Pull request with code and tests |
+| cpp-implementer | label `spec:approved` | Windows box, worktree | Haiku | Pull request with code and tests |
 | content-builder | label `spec:approved` on content issues | Windows box, Unreal MCP | Sonnet | Levels, PCG graphs, Blueprints in a PR |
 | story-writer | label `spec:approved` on story issues | GitHub-hosted | Opus | Dialogue rows in the story data tables |
 | test-engineer | `pull_request.opened` | Windows box | Sonnet | Unreal Automation tests for the change |
 | code-reviewer | `pull_request.synchronize` | GitHub-hosted | Sonnet | Inline review comments |
-| originality-reviewer | PR touching `Content/Data/Story/**` or art briefs | GitHub-hosted | Opus | Pass, or a blocking comment naming the too-close beat |
+| originality-reviewer | PR touching `Content/Data/Story/**` or art briefs | GitHub-hosted | Sonnet | Pass, or a blocking comment naming the too-close beat |
 | perf-sentinel | `check_run` success on the game build | Windows box, Unreal MCP | Sonnet | Frame-time report against budget |
 | build-doctor | `build.failed` | Windows box | Sonnet | Diagnosis and a fix commit on the same PR |
 | playtest-analyst | `playtest.reported` | GitHub-hosted | Sonnet | One issue per finding, linked to the build |
