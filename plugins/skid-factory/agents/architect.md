@@ -1,7 +1,7 @@
 ---
 name: architect
 description: Factory architect. Woken by needs-plan on a systems issue after its brief. Produces the module plan and test plan for Unreal C++ work. Read-only.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, StructuredOutput
 model: opus
 effort: xhigh
 maxTurns: 30

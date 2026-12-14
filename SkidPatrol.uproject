@@ -18,6 +18,7 @@
 		{ "Name": "StateTree", "Enabled": true },
 		{ "Name": "GameplayStateTree", "Enabled": true },
 		{ "Name": "EnhancedInput", "Enabled": true },
-		{ "Name": "AndroidFileServer", "Enabled": false }
+		{ "Name": "AndroidFileServer", "Enabled": false },
+		{ "Name": "LoreSourceControl", "Enabled": true }
 	]
 }

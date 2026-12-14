@@ -1,6 +1,40 @@
-{"type":"object","additionalProperties":false,"required":["status","branch","title","body_markdown"],
- "properties":{
-  "status":{"type":"string","enum":["ready","blocked"]},
-  "branch":{"type":"string","maxLength":120},
-  "title":{"type":"string","maxLength":120},
-  "body_markdown":{"type":"string","maxLength":20000}}}
+{
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "status",
+  "branch",
+  "title",
+  "body_markdown"
+ ],
+ "properties": {
+  "status": {
+   "type": "string",
+   "enum": [
+    "ready",
+    "blocked"
+   ]
+  },
+  "branch": {
+   "type": "string",
+   "maxLength": 120
+  },
+  "title": {
+   "type": "string",
+   "maxLength": 120
+  },
+  "body_markdown": {
+   "type": "string",
+   "maxLength": 20000
+  },
+  "lore_assets": {
+   "type": "array",
+   "maxItems": 500,
+   "items": {
+    "type": "string",
+    "maxLength": 260,
+    "pattern": "^Content/(?!.*\\.\\.)[A-Za-z0-9_\\-./ ]+\\.(uasset|umap)$"
+   }
+  }
+ }
+}

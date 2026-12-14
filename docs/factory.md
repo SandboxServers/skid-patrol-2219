@@ -57,7 +57,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 |---|---|---|
 | Stop hook is an HTTP hook to the factory | A command hook (`emit-session.mjs`) that sends `repository_dispatch` | The dispatch API needs `event_type` and a token; a command hook can use `gh`'s login. Off unless `SKID_FACTORY_EMIT=1`. |
 | perf-sentinel wakes on `check_run` success | Wakes on `workflow_run` of **Factory CI** | Check runs created by Actions do not trigger workflows. |
-| Lore for code and binaries | Code and text on GitHub; binaries in Git LFS, lockable | The factory uses GitHub as its event bus. Moving binaries to Lore is an open decision before the cockpit prototype. |
+| Lore for code and binaries | Binaries in Lore; code and text on GitHub, both in the same folder | The factory uses GitHub as its event bus. Agents can't submit to Lore (it has no write path that goes through `apply`), so content-builder's assets travel in the run artifact and a human submits them. |
 | perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
 
 ## Setting it up
@@ -71,6 +71,17 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 5. Branch protection on `main`: require a PR with one approving review and the Factory CI checks `harness` and `unreal`. Once the App is installed, also require `factory/code-review`, `factory/originality` and `factory/perf`.
 
 Without the App the workflows fall back to `github.token`. That works for a dry run, but writes made with it do not trigger further workflows, so chains stop after one hop.
+
+### Lore (binary assets)
+
+Lore holds `Content/` binaries; git holds everything else. `.loreignore` lists what git owns, and `.gitignore` lists what Lore owns.
+
+1. **Host.** Use [Anchorpoint's managed Lore](https://www.anchorpoint.app/lore-hosting), free for 10 users and 250 GB during the beta, or self-host on an x86 server.
+2. **Connect the project.** Open it in the editor, then go to *Revision Control > Connect to Revision Control > Lore*. Create or connect the repository with the project folder as its root. The engine's `LoreSourceControl` plugin (experimental) is enabled in `SkidPatrol.uproject`, and the editor keeps the committed `.loreignore`.
+3. **Build box.** Set `SKID_LORE_WORKSPACE` (user env var) to the synced Lore workspace, then restart the runner so it picks the variable up. `scripts/lore/sync-content.ps1` copies its `.uasset`/`.umap` files into the CI checkout before CI, release and Windows-lane agent jobs. Release builds fail without it.
+4. **Agents.** Before content-builder runs, the job records the time. Afterwards, `scripts/lore/collect-assets.ps1` copies every asset saved since then into `out/assets/` in the run artifact. The PR lists them under *Binary assets for Lore*; a reviewer submits them to Lore from the editor, then merges.
+
+Lore is pre-1.0. Pin the server, client and engine plugin versions together, and back up the store nightly.
 
 ### Workstation
 

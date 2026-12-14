@@ -1,7 +1,7 @@
 ---
 name: code-reviewer
 description: Factory code reviewer. Woken by pull_request opened/synchronize. Reviews the diff for correctness bugs and repo-rule violations and returns inline comments. Read-only.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, StructuredOutput
 model: sonnet
 effort: high
 maxTurns: 40

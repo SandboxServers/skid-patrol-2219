@@ -30,10 +30,6 @@ Report 'PowerShell' ($PSVersionTable.PSVersion.Major -ge 7 ? 'ok' : 'fail') "$($
 $node = Tool node
 if ($node) { $v = (& node --version).TrimStart('v'); Report 'Node.js' ([version]$v -ge [version]'22.0' ? 'ok' : 'fail') "$v (need 22+)" } else { Report 'Node.js' fail 'not found (winget install OpenJS.NodeJS.LTS)' }
 if (Tool git) { Report 'git' ok (& git --version) } else { Report 'git' fail 'not found' }
-if (Tool git-lfs) {
-    $hooked = (& git -C $root config --get filter.lfs.process) -ne $null
-    Report 'git-lfs' ($hooked ? 'ok' : 'warn') ((& git lfs version) + ($hooked ? '' : ' - run setup (git lfs install)'))
-} else { Report 'git-lfs' fail 'not found (winget install GitHub.GitLFS)' }
 
 # --- Claude Code and GitHub ---
 if (Tool claude) {
@@ -80,8 +76,8 @@ Report 'Web demo' warn 'the installed 5.9 has Wasm build scripts but no runtime 
 
 # --- Editor integration ---
 $mcpJson = Join-Path $root '.mcp.json'
-$mcpUrl = (Test-Path $mcpJson) ? (Get-Content $mcpJson -Raw | ConvertFrom-Json).mcpServers.'unreal-mcp'.url : $null
-if (-not $mcpUrl) { Report 'Unreal MCP' fail '.mcp.json has no unreal-mcp entry' }
+$mcpUrl = (Test-Path $mcpJson) ? (Get-Content $mcpJson -Raw | ConvertFrom-Json).mcpServers.unreal.url : $null
+if (-not $mcpUrl) { Report 'Unreal MCP' fail '.mcp.json has no "unreal" server entry' }
 else {
     $port = ([uri]$mcpUrl).Port
     $up = Test-NetConnection 127.0.0.1 -Port $port -InformationLevel Quiet -WarningAction SilentlyContinue
@@ -94,7 +90,12 @@ $al = (Tool actionlint) ?? (WinGetExe actionlint.exe); Report 'actionlint' ($al 
 $sc = (Tool shellcheck) ?? (WinGetExe shellcheck.exe); Report 'shellcheck' ($sc ? 'ok' : 'warn') ($sc ? $sc : 'not found (winget install koalaman.shellcheck)')
 
 # --- Version control decision ---
-Report 'Lore (binaries)' warn 'open decision: binaries are in Git LFS for now; move to Lore before the cockpit prototype'
+$lorePlugin = $engineRoot ? (Join-Path $engineRoot 'Engine/Plugins/Experimental/LoreSourceControl/LoreSourceControl.uplugin') : $null
+if ($lorePlugin -and (Test-Path $lorePlugin)) { Report 'Lore plugin' ok 'LoreSourceControl in the engine' } else { Report 'Lore plugin' warn 'LoreSourceControl not found in the engine' }
+if (Test-Path (Join-Path $root '.lore')) { Report 'Lore workspace' ok 'project folder is a Lore workspace' }
+else { Report 'Lore workspace' warn 'not connected: in the editor, Revision Control > Connect > Lore (docs/factory.md#lore-binary-assets)' }
+if ($env:SKID_LORE_WORKSPACE) { Report 'SKID_LORE_WORKSPACE' ((Test-Path (Join-Path $env:SKID_LORE_WORKSPACE '.lore')) ? 'ok' : 'warn') $env:SKID_LORE_WORKSPACE }
+else { Report 'SKID_LORE_WORKSPACE' warn 'unset: CI builds run without Lore content (fine until binaries exist)' }
 
 # --- Factory switches ---
 Report 'SKID_FACTORY_EMIT' ($env:SKID_FACTORY_EMIT -eq '1' ? 'ok' : 'warn') ($env:SKID_FACTORY_EMIT -eq '1' ? 'session summaries go to the factory' : 'off: set to 1 to post session summaries (needs the factory App installed)')

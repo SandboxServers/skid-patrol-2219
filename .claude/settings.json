@@ -7,5 +7,5 @@
   "enabledPlugins": {
     "skid-factory@skid-patrol": true
   },
-  "enabledMcpjsonServers": ["unreal-mcp"]
+  "enabledMcpjsonServers": ["unreal"]
 }

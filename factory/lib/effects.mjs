@@ -29,6 +29,14 @@ export function pushTarget(agent, out, subject = {}) {
   return branch && isFactoryBranch(branch) ? branch : null;
 }
 
+/** Binary assets live in Lore, not git: a human submits them from the editor after review. */
+export function loreAssetsNote(out, ctx = {}) {
+  const assets = out.lore_assets ?? [];
+  if (!assets.length) return '';
+  const where = ctx.runUrl ? `the \`assets/\` folder of the [run artifact](${ctx.runUrl})` : 'the `assets/` folder of the run artifact';
+  return `\n\n### Binary assets for Lore\n\nThese are not in this PR (git does not hold binaries). They are in ${where}. After review, copy them into your Lore workspace and submit them from the editor (Revision Control > Submit Content) before merging.\n\n${assets.map((a) => `- \`${a}\``).join('\n')}`;
+}
+
 /**
  * @param {string} agent
  * @param {object} out  validated agent output
@@ -78,7 +86,7 @@ export function planEffects(agent, out, ctx) {
         break;
       }
       if (!isFactoryBranch(out.branch)) throw new Error(`branch "${out.branch}" is not a factory/ branch`);
-      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}\n\nCloses #${n}`, hop, agent), issue: n });
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent), issue: n });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
     }

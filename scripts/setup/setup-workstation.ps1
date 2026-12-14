@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
   Idempotent workstation setup for Skid Patrol 2219. Installs missing command-line tools with winget,
-  puts LLVM on the user PATH, wires git-lfs, and prints the steps that need a GUI (Unreal 5.9, Visual Studio).
+  puts LLVM on the user PATH and prints the steps that need a GUI (Unreal 5.9, Visual Studio).
 .PARAMETER SkipInstall  Only configure; do not run winget.
 #>
 [CmdletBinding()] param([switch]$SkipInstall)
@@ -29,7 +29,6 @@ function Add-UserPath([string]$Dir) {
 Write-Host 'Command-line tools'
 Install 'OpenJS.NodeJS.LTS' 'node'
 Install 'Git.Git' 'git'
-Install 'GitHub.GitLFS' 'git-lfs'
 Install 'GitHub.cli' 'gh'
 Install 'LLVM.LLVM' 'clang-format'
 Install 'rhysd.actionlint' 'actionlint'
@@ -47,7 +46,6 @@ foreach ($exe in 'actionlint.exe', 'shellcheck.exe') {
 }
 
 Write-Host 'git'
-git -C $root lfs install --local | Out-Host
 
 Write-Host @"
 

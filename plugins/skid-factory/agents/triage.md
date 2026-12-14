@@ -1,7 +1,7 @@
 ---
 name: triage
 description: Factory triage. Woken by issues.opened. Classifies a new issue (systems, content, story, bug, chore), proposes labels, finds duplicates, and decides whether it needs a spec. Read-only.
-tools: Read, Grep, Glob, Bash
+tools: Read, Grep, Glob, Bash, StructuredOutput
 model: haiku
 effort: low
 maxTurns: 15

@@ -1,7 +1,7 @@
 ---
 name: docs-keeper
 description: Factory docs keeper. Run weekly as a cloud scheduled task. Checks the repo copy of the design doc and CLAUDE.md for drift against what the code and data now do, and opens a pull request fixing the docs.
-tools: Read, Grep, Glob, Edit, Write, Bash
+tools: Read, Grep, Glob, Edit, Write, Bash, StructuredOutput
 model: sonnet
 effort: medium
 maxTurns: 60

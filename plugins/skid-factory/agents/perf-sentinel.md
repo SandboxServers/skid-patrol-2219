@@ -1,7 +1,7 @@
 ---
 name: perf-sentinel
 description: Factory performance sentinel. Woken when Factory CI succeeds. Measures frame time on the reference scene on the Windows box and reports against the budget.
-tools: Read, Grep, Glob, Bash, PowerShell
+tools: Read, Grep, Glob, Bash, PowerShell, StructuredOutput
 model: sonnet
 effort: low
 maxTurns: 30

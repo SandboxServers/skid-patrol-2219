@@ -1,0 +1,47 @@
+# Lore tracks the binary half of the project: Content/ assets (.uasset, .umap) and raw art/audio.
+# Git (GitHub) tracks everything else, because the factory runs on GitHub. Both share this folder.
+# Patterns: https://learn.microsoft.com/en-us/dotnet/core/extensions/file-globbing
+
+# Owned by git
+.git
+.github
+.claude
+.claude-plugin
+Config
+Source
+Plugins/*/Source
+docs
+factory
+plugins
+scripts
+tests
+node_modules
+Content/Data/Story/*.csv
+*.uproject
+*.md
+*.json
+*.mjs
+*.ps1
+.clang-format
+.gitattributes
+.gitignore
+
+# Generated
+Binaries
+Plugins/*/Binaries
+DerivedDataCache
+Intermediate
+Plugins/*/Intermediate
+Saved
+.vscode
+.vs
+**/Desktop.ini
+**/*.VC.db
+**/*.opensdf
+**/*.opendb
+**/*.sdf
+**/*.sln
+**/*.suo
+**/*.xcodeproj
+**/*.xcworkspace
+**/*.code-workspace

@@ -48,8 +48,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          lfs: true
           persist-credentials: false
+      - name: Lore content
+        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
       - name: Compile Win64
         run: pwsh -NoProfile -File scripts/unreal/build.ps1 *>&1 | Tee-Object -FilePath ci-build-win64.log
       - name: Compile Linux

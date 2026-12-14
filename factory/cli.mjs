@@ -10,7 +10,7 @@
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs labels                        sync factory labels to the repository
 
-import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
@@ -133,17 +133,30 @@ function cmdRun(a) {
     console.error(r.stderr);
     throw new Error(`claude exited ${r.status}`);
   }
-  const envelope = JSON.parse(r.stdout);
-  const result = extractStructured(envelope);
+  const outFile = a.out ?? 'result.json';
+  mkdirSync(dirname(outFile) || '.', { recursive: true });
+  writeFileSync(join(dirname(outFile) || '.', 'claude-output.json'), r.stdout); // kept in the run artifact for diagnosis
+  const output = JSON.parse(r.stdout);
+  const final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
+  const result = extractStructured(output);
   const errors = validate(readJson(schemaPath), result);
   if (errors.length) throw new Error(`agent output failed its schema:\n${errors.join('\n')}`);
-  writeFileSync(a.out ?? 'result.json', JSON.stringify(result, null, 2));
-  summary(`${agent} finished (hop ${w.hop}); est. cost $${envelope.total_cost_usd ?? '?'}`);
+  writeFileSync(outFile, JSON.stringify(result, null, 2));
+  summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
 }
 
 /** claude -p --output-format json puts schema output in structured_output; fall back to a JSON block in result. */
-export function extractStructured(envelope) {
+/**
+ * Pull the schema-checked result out of `claude -p --output-format json`.
+ * Newer CLIs print an array of events (the last `type: "result"` one carries the answer); older
+ * ones print that result object alone. A JSON block in the prose is only a last resort.
+ */
+export function extractStructured(output) {
+  const envelope = Array.isArray(output) ? output.findLast((e) => e?.type === 'result') ?? {} : output ?? {};
   if (envelope.structured_output && typeof envelope.structured_output === 'object') return envelope.structured_output;
+  if (envelope.subtype && envelope.subtype !== 'success') {
+    throw new Error(`agent run ended with ${envelope.subtype}${envelope.num_turns ? ` after ${envelope.num_turns} turns` : ''}`);
+  }
   const text = String(envelope.result ?? '');
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
   try { return JSON.parse(fenced ? fenced[1] : text); } catch { throw new Error('agent returned no structured output'); }

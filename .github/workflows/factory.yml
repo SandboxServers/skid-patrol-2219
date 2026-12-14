@@ -100,6 +100,7 @@ jobs:
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
           path: out/
@@ -130,12 +131,17 @@ jobs:
         with:
           ref: ${{ matrix.wake.subject.headRef || github.event.repository.default_branch }}
           fetch-depth: 0
-          lfs: true
           persist-credentials: false
       - name: Configure git identity
         run: |
           git config user.name "skid-factory"
           git config user.email "skid-factory@users.noreply.github.com"
+      - name: Lore content
+        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
+      - name: Mark start
+        id: start
+        run: |
+          "at=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_OUTPUT
       - name: Run agent (read-only token)
         run: node factory/cli.mjs run --wake "$env:WAKE" --out out/result.json --max-turns 150
         env:
@@ -146,7 +152,13 @@ jobs:
         run: node factory/cli.mjs bundle --wake "$env:WAKE" --result out/result.json --out out/branch.bundle
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
+      - name: Collect binary assets for Lore
+        if: always()
+        run: pwsh -NoProfile -File scripts/lore/collect-assets.ps1 -Since "$env:START" -Out out/assets
+        env:
+          START: ${{ steps.start.outputs.at }}
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
           path: out/
