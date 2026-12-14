@@ -2,8 +2,8 @@
 name: originality-reviewer
 description: Factory originality reviewer. Woken by pull requests touching Content/Data/Story/** or art briefs. Passes, or blocks naming the beat that reads as a copy of TD2192. Read-only.
 tools: Read, Grep, Glob, Bash, StructuredOutput
-model: opus
-effort: high
+model: sonnet
+effort: medium
 skills: originality-check
 maxTurns: 40
 ---
