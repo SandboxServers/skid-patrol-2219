@@ -38,7 +38,7 @@ const wake = (agent, subject, extra = {}) => ({ agent, ...ROSTER[agent], subject
  * Route one event.
  * @param {string} event  GitHub event name (issues, pull_request, repository_dispatch, workflow_run, push)
  * @param {object} payload GitHub event payload
- * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string } }} ctx
+ * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean } }} ctx
  *   extra facts the workflow fetched; `pr` is the pull request a review.changes dispatch names
  * @returns {{ wake: object[], ignore?: string, gateViolation?: string }}
  */
@@ -102,9 +102,13 @@ export function route(event, payload, ctx = {}) {
       if (!p.pr || !isFactoryBranch(String(p.head_ref ?? ''))) return { wake: [], ignore: 'review.changes is only acted on for factory/ branches' };
       const info = ctx.pr;
       if (!info) return { wake: [], ignore: `pull request #${p.pr} could not be read` };
+      // A repository_dispatch skips the workflow's fork check, so route repeats it: never fork code on the Windows box.
+      if (info.fork !== false) return { wake: [], ignore: `pull request #${p.pr} is from a fork` };
       if (!info.open) return { wake: [], ignore: `pull request #${p.pr} is closed` };
       if (info.halted) return { wake: [], ignore: `pull request #${p.pr} is halted` };
       if (info.headRef !== p.head_ref) return { wake: [], ignore: `pull request #${p.pr} no longer has head ${p.head_ref}` };
+      // Several reviewers can block the same push; once a fix lands, the others' feedback is stale.
+      if (!p.head_sha || info.headSha !== p.head_sha) return { wake: [], ignore: `pull request #${p.pr} has moved past ${String(p.head_sha ?? '?').slice(0, 12)}; the review is stale` };
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
       return { wake: [wake(info.agent, subject, { data: p })] };
     }

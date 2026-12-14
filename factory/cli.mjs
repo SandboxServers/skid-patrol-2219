@@ -120,8 +120,11 @@ async function prInfo(gh, number) {
       open: p.state === 'open',
       halted: (p.labels ?? []).some((l) => l.name === LABELS.halted),
       headRef: p.head?.ref,
+      headSha: p.head?.sha,
+      // Hop markers in a PR body can be forged; the head repository cannot.
+      fork: !p.head?.repo?.full_name || p.head.repo.full_name !== p.base?.repo?.full_name,
     };
-  } catch { return undefined; }
+  } catch (e) { console.error(`could not read pull request #${number}: ${e.message}`); return undefined; }
 }
 
 /**

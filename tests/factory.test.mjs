@@ -227,17 +227,22 @@ test('a blocking review on a factory branch dispatches review.changes; a human b
 
 test('review.changes wakes the implementer that opened the PR, and only that', () => {
   const p = { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
-  const info = (over = {}) => ({ agent: 'story-writer', open: true, halted: false, headRef: 'factory/issue-9', ...over });
+  const info = (over = {}) => ({ agent: 'story-writer', open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false, ...over });
   const r = (pr, payload = p) => route('repository_dispatch', { action: 'review.changes', sender: bot, client_payload: payload }, { env, pr });
   const w = r(info()).wake[0];
   assert.equal(w.agent, 'story-writer');
   assert.deepEqual(w.subject, { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' });
   assert.equal(w.data.reviewer, 'code-reviewer');
   assert.equal(r(info({ agent: 'cpp-implementer' })).wake[0].agent, 'cpp-implementer');
-  for (const bad of [undefined, info({ open: false }), info({ halted: true }), info({ headRef: 'factory/other' }), info({ agent: 'test-engineer' }), info({ agent: null })]) {
+  for (const bad of [undefined, info({ open: false }), info({ halted: true }), info({ headRef: 'factory/other' }), info({ agent: 'test-engineer' }), info({ agent: null }),
+    // a fork PR with a factory/ head ref and a forged implementer marker
+    info({ fork: true }), info({ fork: undefined }),
+    // a later push: another reviewer's feedback on the old head is stale
+    info({ headSha: 'newer' })]) {
     assert.equal(r(bad).wake.length, 0, JSON.stringify(bad));
   }
   assert.equal(r(info({ headRef: 'steve/x' }), { ...p, head_ref: 'steve/x' }).wake.length, 0);
+  assert.equal(r(info(), { ...p, head_sha: undefined }).wake.length, 0);
 });
 
 test('an implementer fixing a review pushes the PR head and comments instead of opening a PR', () => {
@@ -291,4 +296,28 @@ test('finishRun keeps the transcript out of the result folder, and keeps it on a
   assert.throws(() => finishRun({ status: 0, stdout: JSON.stringify([bad]) }, { schema, outFile: join(r2, 'out', 'result.json'), transcriptDir: join(r2, 't') }), /failed its schema/);
   assert.deepEqual(JSON.parse(readFileSync(join(r2, 't', 'denials.json'), 'utf8'))[0].tool, 'PowerShell');
   assert.throws(() => finishRun({ status: 0, stdout: 'not json' }, { schema, outFile: join(r2, 'o2', 'r.json'), transcriptDir: join(r2, 't2') }), /no JSON/);
+});
+
+test('review.changes payload is capped', () => {
+  const ctx = { hop: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } };
+  const comments = Array.from({ length: 40 }, (_, i) => ({ path: `${'p'.repeat(400)}${i}`, line: i, body: 'b'.repeat(2000), blocking: true }));
+  const d = planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 'S', comments }, ctx).find((f) => f.op === 'dispatch');
+  assert.equal(d.payload.comments.length, 25);
+  assert.ok(d.payload.comments.every((c) => c.path.length <= 300 && c.body.length <= 1500));
+});
+
+test('an implementer woken on a PR whose head is not a factory branch pushes nothing', () => {
+  const subject = { type: 'pr', number: 9, headRef: 'steve/feature', headSha: 's' };
+  const out = { status: 'ready', branch: 'factory/issue-9', title: 'T', body_markdown: 'B' };
+  assert.equal(pushPlan('cpp-implementer', out, subject), null);
+  assert.throws(() => planEffects('cpp-implementer', out, { hop: 3, subject }), /not a factory/);
+});
+
+test('a measured perf regression on a human branch fails the status but wakes no one', () => {
+  const subject = { type: 'pr', number: 7, headRef: 'steve/x', headSha: 'abc' };
+  const fx = planEffects('perf-sentinel', { within_budget: true, frame_ms: 1, budget_ms: 99, report_markdown: 'r' }, { hop: 1, subject, perf: { status: 'ok', budget_ms: 8, frame: { p95: 9.5 } } });
+  const status = fx.find((f) => f.op === 'status');
+  assert.equal(status.state, 'failure');
+  assert.match(status.description, /9\.50 ms \/ 8 ms/);   // budget from the capture, not the agent
+  assert.equal(fx.some((f) => f.op === 'dispatch'), false);
 });

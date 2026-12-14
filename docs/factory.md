@@ -66,7 +66,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
 - **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
 - **One chain per thread**: `concurrency` is keyed on the issue or PR.
-- **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is open, not halted, still has the dispatched head, its head is a `factory/` branch, and it was opened by an implementer.
+- **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
 
 ## Deviations from the design
 
