@@ -41,6 +41,17 @@ The design ([docs/design/README.md](design/README.md), "Event-driven software fa
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
 
+## Ready for review
+
+When a factory pull request has nothing left for the factory to do, the bot requests a review from the people in the `FACTORY_REVIEWERS` repository variable (GitHub logins, comma-separated) and posts a comment that @mentions them. Both raise a GitHub notification, which GitHub Mobile pushes to the phone.
+
+"Nothing left" means that, on the PR's current head commit:
+- `factory/code-review` is success;
+- `factory/perf` is success; perf-sentinel only runs after Factory CI succeeds on that commit, so this also means CI is green;
+- `factory/originality` is success when the PR touches story or art-brief paths.
+
+The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
+
 ## Acting on reviews
 
 A blocking result never just sits on a pull request:
