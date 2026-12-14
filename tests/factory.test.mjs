@@ -367,3 +367,26 @@ test('Windows-lane prompts carry only what project members and the factory wrote
   assert.match(p, /do not fetch the comments it leaves out/);
   assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
 });
+
+test('ready for review: announced once per head commit when every factory status is green', async () => {
+  const { readyPlan, reviewersFrom, readyMarker } = await import('../factory/lib/ready.mjs');
+  const pr = { number: 8, state: 'open', draft: false, head: { ref: 'factory/issue-5', sha: 'abc123def4567890' }, labels: [] };
+  const ok = (context) => ({ context, state: 'success', description: `${context} ok` });
+  const base = { pr, statuses: [ok('factory/code-review'), ok('factory/perf')], files: ['Source/x.cpp'], comments: [], reviewers: ['Cadacious'] };
+  const plan = readyPlan(base);
+  assert.equal(plan.ready, true);
+  assert.deepEqual(plan.effects[0], { op: 'requestReviewers', pr: 8, reviewers: ['Cadacious'] });
+  assert.match(plan.effects[1].body, /^@Cadacious \*\*Ready for your review\.\*\*/);
+  assert.ok(plan.effects[1].body.includes(readyMarker(pr.head.sha)));
+  assert.match(readyPlan({ ...base, comments: [plan.effects[1].body] }).reason, /already announced/);
+  assert.match(readyPlan({ ...base, statuses: [ok('factory/code-review')] }).reason, /factory\/perf \(not set\)/);
+  assert.match(readyPlan({ ...base, statuses: [ok('factory/perf'), { context: 'factory/code-review', state: 'failure' }] }).reason, /code-review \(failure\)/);
+  assert.match(readyPlan({ ...base, files: ['Content/Data/Story/Scenes.csv'] }).reason, /factory\/originality \(not set\)/);
+  assert.match(readyPlan({ ...base, statuses: [...base.statuses, { context: 'factory/originality', state: 'pending' }] }).reason, /originality \(pending\)/);
+  assert.equal(readyPlan({ ...base, files: ['Content/Data/Story/Scenes.csv'], statuses: [...base.statuses, ok('factory/originality')] }).ready, true);
+  assert.match(readyPlan({ ...base, pr: { ...pr, head: { ...pr.head, ref: 'feat/mine' } } }).reason, /not a factory branch/);
+  assert.match(readyPlan({ ...base, pr: { ...pr, draft: true } }).reason, /draft/);
+  assert.match(readyPlan({ ...base, pr: { ...pr, labels: [{ name: 'factory:halted' }] } }).reason, /halted/);
+  assert.match(readyPlan({ ...base, reviewers: [] }).reason, /FACTORY_REVIEWERS/);
+  assert.deepEqual(reviewersFrom({ FACTORY_REVIEWERS: '@Cadacious, bob  bad;name' }), ['Cadacious', 'bob']);
+});

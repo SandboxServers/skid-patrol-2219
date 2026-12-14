@@ -125,6 +125,10 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: `${e.body}\n\n${folded}` });
         }
         break;
+      case 'requestReviewers':
+        try { await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/requested_reviewers`, { reviewers: e.reviewers }); }
+        catch (err) { if (!/422/.test(err.message)) throw err; } // e.g. already reviewed or not a collaborator: the mention still notifies
+        break;
       case 'status':
         await gh.req('POST', `/repos/{repo}/statuses/${e.sha}`, { state: e.state, context: e.context, description: e.description.slice(0, 140), target_url: e.targetUrl }); break;
       case 'draftRelease':

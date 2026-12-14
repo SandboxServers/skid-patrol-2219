@@ -23,6 +23,7 @@ concurrency:
 
 env:
   FACTORY_BOT_LOGIN: ${{ vars.FACTORY_BOT_LOGIN || 'skid-factory[bot]' }}
+  FACTORY_REVIEWERS: ${{ vars.FACTORY_REVIEWERS }}
 
 jobs:
   route:
