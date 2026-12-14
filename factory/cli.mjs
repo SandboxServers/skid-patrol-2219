@@ -135,12 +135,17 @@ function cmdRun(a) {
   }
   const outFile = a.out ?? 'result.json';
   mkdirSync(dirname(outFile) || '.', { recursive: true });
-  writeFileSync(join(dirname(outFile) || '.', 'claude-output.json'), r.stdout); // kept in the run artifact for diagnosis
-  const output = JSON.parse(r.stdout);
-  const final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
-  const result = extractStructured(output);
+  // The raw transcript can quote issue text and tool output, and artifacts on this public repo
+  // are readable, so keep it only when the run fails and it is needed for diagnosis.
+  const keepTranscript = () => writeFileSync(join(dirname(outFile) || '.', 'claude-output.json'), r.stdout);
+  let output, final, result;
+  try {
+    output = JSON.parse(r.stdout);
+    final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
+    result = extractStructured(output);
+  } catch (e) { keepTranscript(); throw e; }
   const errors = validate(readJson(schemaPath), result);
-  if (errors.length) throw new Error(`agent output failed its schema:\n${errors.join('\n')}`);
+  if (errors.length) { keepTranscript(); throw new Error(`agent output failed its schema:\n${errors.join('\n')}`); }
   writeFileSync(outFile, JSON.stringify(result, null, 2));
   summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
 }

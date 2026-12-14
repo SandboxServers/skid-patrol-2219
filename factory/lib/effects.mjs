@@ -34,7 +34,7 @@ export function loreAssetsNote(out, ctx = {}) {
   const assets = out.lore_assets ?? [];
   if (!assets.length) return '';
   const where = ctx.runUrl ? `the \`assets/\` folder of the [run artifact](${ctx.runUrl})` : 'the `assets/` folder of the run artifact';
-  return `\n\n### Binary assets for Lore\n\nThese are not in this PR (git does not hold binaries). They are in ${where}. After review, copy them into your Lore workspace and submit them from the editor (Revision Control > Submit Content) before merging.\n\n${assets.map((a) => `- \`${a}\``).join('\n')}`;
+  return `\n\n### Binary assets for Lore\n\nThese are not in this PR (git does not hold binaries). They are in ${where}. After review, copy them into your Lore workspace and submit them from the editor (Revision Control > Submit Content) before merging. The artifact's \`assets/manifest.txt\` lists every asset saved during the run; if it differs from this list, ask why before submitting.\n\n${assets.map((a) => `- \`${a}\``).join('\n')}`;
 }
 
 /**
@@ -117,9 +117,13 @@ export function planEffects(agent, out, ctx) {
       break;
     }
     case 'perf-sentinel': {
-      const desc = out.frame_ms == null ? 'No measurement' : `${out.frame_ms.toFixed(2)} ms / ${out.budget_ms} ms budget`;
+      // No number: either nothing to measure yet (within_budget true) or the capture could not run,
+      // which is an infrastructure error, not a perf regression.
+      const measured = out.frame_ms != null;
+      const desc = measured ? `${out.frame_ms.toFixed(2)} ms / ${out.budget_ms} ms budget` : out.within_budget ? 'Nothing to measure yet' : 'Not measured: capture did not run';
+      const state = measured ? (out.within_budget ? 'success' : 'failure') : (out.within_budget ? 'success' : 'error');
       if (subject.type === 'pr') fx.push({ op: 'comment', issue: n, body: say(`## Performance\n\n${out.report_markdown}`) });
-      fx.push({ op: 'status', sha: subject.headSha, context: STATUS.perf, state: out.within_budget ? 'success' : 'failure', description: desc, targetUrl: ctx.runUrl });
+      fx.push({ op: 'status', sha: subject.headSha, context: STATUS.perf, state, description: desc, targetUrl: ctx.runUrl });
       break;
     }
     case 'build-doctor':

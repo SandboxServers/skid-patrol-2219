@@ -1,7 +1,7 @@
 ---
 name: cpp-implementer
 description: Factory C++ implementer. Woken by spec:approved on systems and bug issues. Implements the approved brief and plan in Unreal C++ with tests, on a factory/ branch in a worktree.
-tools: Read, Grep, Glob, Edit, Write, Bash, PowerShell, StructuredOutput
+tools: Read, Grep, Glob, Edit, Write, Bash, StructuredOutput
 model: sonnet
 effort: high
 isolation: worktree

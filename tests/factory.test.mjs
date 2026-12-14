@@ -177,10 +177,22 @@ test('content-builder lists Lore assets in the PR, and only Content/ binaries va
   assert.equal(loreAssetsNote({}), '');
   const note = loreAssetsNote({ lore_assets: ['Content/Maps/E1M01.umap'] }, { runUrl: 'https://example.test/run' });
   assert.match(note, /Binary assets for Lore/);
+  assert.match(note, /manifest\.txt/);
   assert.match(note, /`Content\/Maps\/E1M01\.umap`/);
   const schema = JSON.parse(readFileSync(new URL('../factory/schemas/content-builder.json', import.meta.url)));
   const base = { status: 'ready', branch: 'factory/issue-1', title: 't', body_markdown: 'b' };
   assert.equal(validate(schema, { ...base, lore_assets: ['Content/Maps/E1M01.umap'] }).length, 0);
   assert.ok(validate(schema, { ...base, lore_assets: ['Source/evil.cpp'] }).length > 0);
   assert.ok(validate(schema, { ...base, lore_assets: ['Content/../x.uasset'] }).length > 0);
+});
+
+test('perf-sentinel: a capture that could not run is an error, not a regression', () => {
+  const subject = { type: 'pr', number: 7, headSha: 'abc' };
+  const perf = (out) => planEffects('perf-sentinel', { budget_ms: 6.5, report_markdown: 'r', ...out }, { hop: 1, subject }).find((f) => f.op === 'status');
+  assert.equal(perf({ within_budget: true, frame_ms: 5.1 }).state, 'success');
+  assert.equal(perf({ within_budget: false, frame_ms: 8.2 }).state, 'failure');
+  assert.equal(perf({ within_budget: true, frame_ms: null }).state, 'success');
+  const notRun = perf({ within_budget: false, frame_ms: null });
+  assert.equal(notRun.state, 'error');
+  assert.match(notRun.description, /Not measured/);
 });
