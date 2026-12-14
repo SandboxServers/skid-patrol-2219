@@ -367,3 +367,21 @@ test('Windows-lane prompts carry only what project members and the factory wrote
   assert.match(p, /do not fetch the comments it leaves out/);
   assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
 });
+
+test('PR #9: cheaper model levels are pinned in the roster', () => {
+  assert.deepEqual({ model: ROSTER['architect'].model, effort: ROSTER['architect'].effort }, { model: 'opus', effort: 'medium' });
+  assert.deepEqual({ model: ROSTER['cpp-implementer'].model, effort: ROSTER['cpp-implementer'].effort }, { model: 'haiku', effort: 'high' });
+  assert.deepEqual({ model: ROSTER['originality-reviewer'].model, effort: ROSTER['originality-reviewer'].effort }, { model: 'sonnet', effort: 'medium' });
+});
+
+test('design doc agent table names the roster model for every agent it lists', () => {
+  const doc = readFileSync(join(ROOT, 'docs/design/README.md'), 'utf8');
+  let checked = 0;
+  for (const [name, r] of Object.entries(ROSTER)) {
+    const row = doc.split(/\r?\n/).find((l) => l.startsWith(`| ${name} |`));
+    if (!row) continue;
+    checked++;
+    assert.ok(row.toLowerCase().includes(`| ${r.model} |`), `${name} row should say ${r.model}: ${row}`);
+  }
+  assert.ok(checked >= 3, 'table rows found');
+});
