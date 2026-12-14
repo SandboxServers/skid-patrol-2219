@@ -16,17 +16,67 @@ export function isFactoryBranch(name) {
   return /^factory\/[A-Za-z0-9._\/-]{1,100}$/.test(name) && !name.includes('..') && !name.endsWith('.lock') && !name.endsWith('/');
 }
 
+export const IMPLEMENTERS = ['cpp-implementer', 'content-builder', 'story-writer'];
+
+/** A plausible git branch name from an event (a human's head ref): no traversal, no odd refs. */
+const isBranchName = (name) => typeof name === 'string' && /^[A-Za-z0-9._\/-]{1,200}$/.test(name) && !name.includes('..') && !name.startsWith('-') && !name.endsWith('.lock') && !name.endsWith('/');
+
 /**
- * The branch an agent's run may push, or null. Implementers push the factory/ branch they made;
- * test-engineer and build-doctor push to the pull request's head only when it is a factory/ branch.
- * Humans' branches are never pushed by the factory; their commits stay in the run's artifact.
+ * What an agent's run may push, or null: `local` is the branch the agent committed on, `remote` the
+ * branch the factory pushes it to. The factory only ever pushes factory/ branches.
+ * - Implementers push the factory/ branch they made, or, fixing review comments, the PR's own head.
+ * - test-engineer and build-doctor push to the PR's head when it is a factory/ branch. On a human's
+ *   branch they push factory/pr-<n>-tests (or -fix) instead, and the factory opens a PR into it
+ *   (`newPrInto`), so the human decides whether to take the commits.
  */
-export function pushTarget(agent, out, subject = {}) {
-  let branch = null;
-  if (['cpp-implementer', 'content-builder', 'story-writer'].includes(agent) && out.status === 'ready') branch = out.branch;
-  else if (agent === 'test-engineer' && out.committed) branch = subject.headRef;
-  else if (agent === 'build-doctor' && out.fixed) branch = subject.headRef;
-  return branch && isFactoryBranch(branch) ? branch : null;
+export function pushPlan(agent, out, subject = {}) {
+  let local = null;
+  let remote = null;
+  if (IMPLEMENTERS.includes(agent) && out.status === 'ready') {
+    local = remote = subject.type === 'pr' ? subject.headRef : out.branch;
+  } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
+    if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
+    local = subject.headRef;
+    remote = isFactoryBranch(local) ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
+  }
+  if (!local || !remote || !isFactoryBranch(remote)) return null;
+  return { local, remote, newPrInto: remote !== local ? local : null };
+}
+
+/** The branch an agent's run pushes to, or null. */
+export const pushTarget = (agent, out, subject) => pushPlan(agent, out, subject)?.remote ?? null;
+
+/**
+ * A blocking review on a factory/ branch wakes the agent that wrote it to fix the comments.
+ * Human branches are never touched; MAX_HOPS bounds the rounds.
+ */
+function reviewChanges(ctx, reviewer, comments) {
+  const s = ctx.subject;
+  if (s.type !== 'pr' || !isFactoryBranch(s.headRef ?? '')) return [];
+  const cap = (t, n) => String(t ?? '').slice(0, n);
+  return [{
+    op: 'dispatch', type: 'review.changes',
+    payload: {
+      pr: s.number, head_ref: s.headRef, head_sha: s.headSha, hop: ctx.hop, reviewer,
+      comments: comments.slice(0, 25).map((c) => ({ path: cap(c.path, 300), line: c.line ?? null, body: cap(c.body, 1500) })),
+    },
+  }];
+}
+
+/** perf.json, written by the factory (not the agent) before perf-sentinel runs, decides the status. */
+export function perfStatus(out, perf) {
+  const budget = perf?.budget_ms ?? out.budget_ms;
+  if (perf?.status === 'ok' && perf.frame?.p95 != null) {
+    const p95 = Number(perf.frame.p95);
+    return { state: p95 <= budget ? 'success' : 'failure', description: `p95 ${p95.toFixed(2)} ms / ${budget} ms budget`, measured: true, regressed: p95 > budget };
+  }
+  if (perf?.status === 'no-project' || perf?.status === 'no-scene') {
+    return { state: 'success', description: perf.status === 'no-project' ? 'Nothing to measure yet: no Unreal project' : 'Nothing to measure yet: no reference scene', measured: false, regressed: false };
+  }
+  if (perf) return { state: 'error', description: `Not measured: ${perf.reason ?? `capture ${perf.status ?? 'failed'}`}`, measured: false, regressed: false };
+  // No factory capture (older run or dry run): a number from the agent can stand, its word alone cannot.
+  if (out.frame_ms != null) return { state: out.within_budget ? 'success' : 'failure', description: `${out.frame_ms.toFixed(2)} ms / ${out.budget_ms} ms budget (agent-reported)`, measured: true, regressed: !out.within_budget };
+  return { state: 'error', description: 'Not measured: no factory capture', measured: false, regressed: false };
 }
 
 /** Binary assets live in Lore, not git: a human submits them from the editor after review. */
@@ -40,7 +90,7 @@ export function loreAssetsNote(out, ctx = {}) {
 /**
  * @param {string} agent
  * @param {object} out  validated agent output
- * @param {{ hop: number, subject: object, runUrl?: string, defaultBranch?: string }} ctx
+ * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string }} ctx
  */
 export function planEffects(agent, out, ctx) {
   const { hop, subject } = ctx;
@@ -80,6 +130,17 @@ export function planEffects(agent, out, ctx) {
     case 'cpp-implementer':
     case 'content-builder':
     case 'story-writer': {
+      // Woken by review.changes: the PR exists; report on it instead of opening another.
+      if (subject.type === 'pr') {
+        if (out.status === 'blocked') {
+          fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`) });
+          fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
+        } else {
+          if (!pushPlan(agent, out, subject)) throw new Error(`branch "${subject.headRef}" is not a factory/ branch`);
+          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}`) });
+        }
+        break;
+      }
       if (out.status === 'blocked') {
         fx.push({ op: 'comment', issue: n, body: say(`**Blocked:**\n\n${out.body_markdown}`) });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
@@ -90,9 +151,16 @@ export function planEffects(agent, out, ctx) {
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
     }
-    case 'test-engineer':
-      fx.push({ op: 'comment', issue: n, body: say(`## Tests${out.committed && !pushTarget(agent, out, subject) ? ' (committed in the run artifact; this branch is not a factory branch, so apply them by hand)' : ''}\n\n${out.summary_markdown}${out.tests_added.length ? `\n\n${out.tests_added.map((t) => `- \`${t}\``).join('\n')}` : ''}`) });
+    case 'test-engineer': {
+      const plan = pushPlan(agent, out, subject);
+      const list = out.tests_added.length ? `\n\n${out.tests_added.map((t) => `- \`${t}\``).join('\n')}` : '';
+      if (plan?.newPrInto) {
+        fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Tests for #${n}`, body: signed(`Tests for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch. Merge it into your branch to take them.\n\n${out.summary_markdown}${list}`, hop, agent), issue: n });
+      } else {
+        fx.push({ op: 'comment', issue: n, body: say(`## Tests\n\n${out.summary_markdown}${list}`) });
+      }
       break;
+    }
     case 'code-reviewer': {
       const blocking = out.comments.some((c) => c.blocking);
       const pass = out.verdict === 'pass' && !blocking;
@@ -103,6 +171,7 @@ export function planEffects(agent, out, ctx) {
         comments: out.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: `${c.blocking ? '**Blocking:** ' : ''}${c.body}` })),
       });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking comments' : 'Blocking review comments open', targetUrl: ctx.runUrl });
+      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.comments.filter((c) => c.blocking)]));
       break;
     }
     case 'originality-reviewer': {
@@ -114,22 +183,27 @@ export function planEffects(agent, out, ctx) {
         comments: out.findings.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}` })),
       });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.originality, state: pass ? 'success' : 'failure', description: pass ? 'Original' : 'A beat reads as a copy', targetUrl: ctx.runUrl });
+      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.findings.map((f) => ({ path: f.path, line: f.line, body: `Too close to: ${f.too_close_to}. ${f.why} Try instead: ${f.suggestion}` }))]));
       break;
     }
     case 'perf-sentinel': {
-      // No number: either nothing to measure yet (within_budget true) or the capture could not run,
-      // which is an infrastructure error, not a perf regression.
-      const measured = out.frame_ms != null;
-      const desc = measured ? `${out.frame_ms.toFixed(2)} ms / ${out.budget_ms} ms budget` : out.within_budget ? 'Nothing to measure yet' : 'Not measured: capture did not run';
-      const state = measured ? (out.within_budget ? 'success' : 'failure') : (out.within_budget ? 'success' : 'error');
+      // The factory's own capture (ctx.perf) decides the status; the agent explains the numbers.
+      const st = perfStatus(out, ctx.perf);
       if (subject.type === 'pr') fx.push({ op: 'comment', issue: n, body: say(`## Performance\n\n${out.report_markdown}`) });
-      fx.push({ op: 'status', sha: subject.headSha, context: STATUS.perf, state, description: desc, targetUrl: ctx.runUrl });
+      fx.push({ op: 'status', sha: subject.headSha, context: STATUS.perf, state: st.state, description: st.description, targetUrl: ctx.runUrl });
+      if (st.regressed) fx.push(...reviewChanges(ctx, agent, [{ path: '(perf)', body: `${st.description}\n\n${out.report_markdown}` }]));
       break;
     }
-    case 'build-doctor':
-      fx.push({ op: 'comment', issue: n, body: say(`## Build doctor: ${!out.fixed ? 'needs a human' : pushTarget(agent, out, subject) ? 'fix pushed' : 'fix in the run artifact (not a factory branch; apply by hand)'}\n\n${out.diagnosis_markdown}`) });
+    case 'build-doctor': {
+      const plan = pushPlan(agent, out, subject);
+      if (plan?.newPrInto) {
+        fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Build fix for #${n}`, body: signed(`A build fix for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch.\n\n${out.diagnosis_markdown}`, hop, agent), issue: n });
+      } else {
+        fx.push({ op: 'comment', issue: n, body: say(`## Build doctor: ${out.fixed ? 'fix pushed' : 'needs a human'}\n\n${out.diagnosis_markdown}`) });
+      }
       if (!out.fixed) fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
       break;
+    }
     case 'playtest-analyst': {
       const build = ctx.data?.build ? `\n\nFound in build \`${ctx.data.build}\`${ctx.data.report_url ? ` ([report](${ctx.data.report_url}))` : ''}.` : '';
       for (const f of out.findings) {

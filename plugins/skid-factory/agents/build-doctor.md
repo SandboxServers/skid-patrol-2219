@@ -13,3 +13,5 @@ CI failed on a Skid Patrol 2219 pull request. You are on its branch. The prompt 
 3. Re-run the failing stage until it passes. Commit with a message naming the cause. Do not push.
 
 If the failure is environmental (runner disk, engine install, license, flaky infra) or needs a design call, set `fixed: false` and explain what a human must do.
+
+Write and change files with the Edit and Write tools, never shell redirection (`cat >`, `>>`, `tee`, heredocs): those Bash commands are denied in factory runs. Run `npm test` and the Unreal scripts with Bash as written.

@@ -2,6 +2,7 @@
 // Workflows call `factory route`; nothing else decides who runs.
 
 import { LABELS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
+import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -37,7 +38,8 @@ const wake = (agent, subject, extra = {}) => ({ agent, ...ROSTER[agent], subject
  * Route one event.
  * @param {string} event  GitHub event name (issues, pull_request, repository_dispatch, workflow_run, push)
  * @param {object} payload GitHub event payload
- * @param {{ files?: string[], env?: object, repo?: string }} ctx  extra facts the workflow fetched
+ * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean } }} ctx
+ *   extra facts the workflow fetched; `pr` is the pull request a review.changes dispatch names
  * @returns {{ wake: object[], ignore?: string, gateViolation?: string }}
  */
 export function route(event, payload, ctx = {}) {
@@ -77,7 +79,9 @@ export function route(event, payload, ctx = {}) {
     if (pr.draft) return { wake: [], ignore: 'draft pull request' };
     const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha };
     const out = [];
-    if (payload.action === 'opened' || payload.action === 'ready_for_review') out.push(wake('test-engineer', subject));
+    // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
+    const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
+    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject));
     if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
       out.push(wake('code-reviewer', subject));
       const files = ctx.files ?? [];
@@ -92,6 +96,21 @@ export function route(event, payload, ctx = {}) {
     if (payload.action === 'build.failed') {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       return { wake: [wake('build-doctor', subject, { data: p })] };
+    }
+    if (payload.action === 'review.changes') {
+      // A blocking review wakes the implementer that opened the PR, on its own factory/ branch only.
+      if (!p.pr || !isFactoryBranch(String(p.head_ref ?? ''))) return { wake: [], ignore: 'review.changes is only acted on for factory/ branches' };
+      const info = ctx.pr;
+      if (!info) return { wake: [], ignore: `pull request #${p.pr} could not be read` };
+      // A repository_dispatch skips the workflow's fork check, so route repeats it: never fork code on the Windows box.
+      if (info.fork !== false) return { wake: [], ignore: `pull request #${p.pr} is from a fork` };
+      if (!info.open) return { wake: [], ignore: `pull request #${p.pr} is closed` };
+      if (info.halted) return { wake: [], ignore: `pull request #${p.pr} is halted` };
+      if (info.headRef !== p.head_ref) return { wake: [], ignore: `pull request #${p.pr} no longer has head ${p.head_ref}` };
+      // Several reviewers can block the same push; once a fix lands, the others' feedback is stale.
+      if (!p.head_sha || info.headSha !== p.head_sha) return { wake: [], ignore: `pull request #${p.pr} has moved past ${String(p.head_sha ?? '?').slice(0, 12)}; the review is stale` };
+      if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
+      return { wake: [wake(info.agent, subject, { data: p })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };
