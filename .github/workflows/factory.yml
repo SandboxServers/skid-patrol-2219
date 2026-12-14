@@ -100,6 +100,7 @@ jobs:
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
           path: out/

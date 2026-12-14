@@ -133,6 +133,11 @@ test('extractStructured prefers structured_output, falls back to a JSON block', 
   assert.deepEqual(extractStructured({ structured_output: { a: 1 } }), { a: 1 });
   assert.deepEqual(extractStructured({ result: 'Done.\n```json\n{"b":2}\n```' }), { b: 2 });
   assert.throws(() => extractStructured({ result: 'no json here' }));
+  // current CLI: an array of events, the answer on the last result event
+  const events = [{ type: 'system', subtype: 'init' }, { type: 'assistant' }, { type: 'result', subtype: 'success', structured_output: { c: 3 }, result: '{"c":3}' }];
+  assert.deepEqual(extractStructured(events), { c: 3 });
+  // a failed run is reported as such, not parsed from prose
+  assert.throws(() => extractStructured([{ type: 'result', subtype: 'error_max_turns', num_turns: 60, result: '{"summary":"x"}' }]), /error_max_turns after 60 turns/);
 });
 
 test('repoFromRemote parses https and ssh remotes', () => {
