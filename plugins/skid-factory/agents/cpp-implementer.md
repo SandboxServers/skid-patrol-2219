@@ -21,3 +21,5 @@ Hooks format and compile each edited Source file and refuse completion while tes
 Never edit `.uasset`/`.umap` files or `Content/Data/Story/**` directly.
 If the brief is wrong or blocked, return `status: blocked` with what a human must decide.
 Return the structured result: branch, PR title, PR body (what changed, how it was tested, anything a reviewer should look at).
+
+Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.

@@ -75,7 +75,19 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
       case 'createIssue':
         e.result = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: e.labels }); break;
       case 'createPr': {
-        e.result = await gh.req('POST', `/repos/{repo}/pulls`, { head: e.head, base: e.base, title: e.title, body: e.body });
+        try {
+          e.result = await gh.req('POST', `/repos/{repo}/pulls`, { head: e.head, base: e.base, title: e.title, body: e.body });
+        } catch (err) {
+          // A second run (new tests for the same PR) pushes to the branch of a PR that is already open.
+          if (!/422/.test(err.message) || !/already exists/i.test(err.message)) throw err;
+          const owner = gh.repo.split('/')[0];
+          const [open] = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
+          if (!open) throw err;
+          e.result = open;
+          await gh.req('POST', `/repos/{repo}/issues/${open.number}/comments`, { body: e.body });
+          await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${open.number} updated.` });
+          break;
+        }
         await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
         break;
       }

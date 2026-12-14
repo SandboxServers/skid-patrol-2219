@@ -32,13 +32,29 @@ The design ([docs/design/README.md](design/README.md), "Event-driven software fa
 | `needs-spec` added | spec-writer | hosted |
 | `needs-plan` added | architect | hosted |
 | `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), else cpp-implementer (Windows) | |
-| PR opened / ready | test-engineer (Windows) + code-reviewer (hosted) | |
+| PR opened / ready | test-engineer (Windows; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
 | PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
+| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR | its lane |
 | `build.failed` dispatch on a PR | build-doctor | Windows |
 | Factory CI succeeded | perf-sentinel | Windows |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+
+## Acting on reviews
+
+A blocking result never just sits on a pull request:
+
+- **Factory PRs** (`factory/` head branch). When code-reviewer blocks, originality-reviewer finds a beat too close, or perf-sentinel measures a regression, `apply` posts the review and status and then sends a `review.changes` dispatch carrying the blocking points. `route` reads the PR's first hop marker to find which implementer opened it, and wakes that agent on the PR's branch. It fixes the points, commits, and the factory pushes to the same PR (fast-forward only). The push wakes the reviewers again. Each round costs two hops (fix and re-review), so `MAX_HOPS` allows two fix rounds before the PR halts for a human. A perf capture that could not run is an infrastructure error and does not wake anyone.
+- **Human PRs**. The factory never pushes a human's branch. When test-engineer adds tests or build-doctor commits a fix, the factory pushes it to `factory/pr-<n>-tests` or `factory/pr-<n>-fix` and opens a pull request into the human's branch; merge it to take the commits. Review comments on a human PR are for the human.
+
+## Perf truth
+
+perf-sentinel's status comes from the factory, not the agent. `cli.mjs run` runs `scripts/unreal/perf.ps1` before the agent starts and saves its report as `out/perf.json`; `apply` reads that file. `ok` is judged on p95 against the budget. `no-project` and `no-scene` (the reference map in `perf-budget.json` isn't built yet) pass as nothing to measure. Anything else, or a missing report, sets the status to `error`. The agent only explains the numbers.
+
+## Run transcripts
+
+The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json` and Lore assets. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or a tool is denied, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
 
 Models and reasoning effort per agent are in `ROSTER` and in each agent's frontmatter; a test fails if they disagree.
 
@@ -50,6 +66,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
 - **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
 - **One chain per thread**: `concurrency` is keyed on the issue or PR.
+- **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is open, not halted, still has the dispatched head, its head is a `factory/` branch, and it was opened by an implementer.
 
 ## Deviations from the design
 

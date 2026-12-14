@@ -10,14 +10,14 @@
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs labels                        sync factory labels to the repository
 
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, copyFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { route, classifySender, ROSTER } from './lib/routes.mjs';
-import { incomingHop, nextHop, marker, latestHop } from './lib/hop.mjs';
+import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop.mjs';
 import { validate } from './lib/validate.mjs';
-import { planEffects, isFactoryBranch, pushTarget } from './lib/effects.mjs';
+import { planEffects, pushPlan } from './lib/effects.mjs';
 import { buildPrompt, TOOLS } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute } from './lib/github.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
@@ -60,7 +60,9 @@ async function cmdRoute(a) {
 
   const prNumber = payload.pull_request?.number;
   const files = event === 'pull_request' && gh ? await prFiles(gh, prNumber) : (a.files ? String(a.files).split(',') : []);
-  const decision = route(event, payload, { files });
+  const pr = event === 'repository_dispatch' && payload.action === 'review.changes' && gh && Number.isInteger(payload.client_payload?.pr)
+    ? await prInfo(gh, payload.client_payload.pr) : undefined;
+  const decision = route(event, payload, { files, pr });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -109,6 +111,33 @@ async function cmdRoute(a) {
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
 }
 
+/** Who opened a PR (the first hop marker in its body names the agent), and its state. */
+async function prInfo(gh, number) {
+  try {
+    const p = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
+    return {
+      agent: parseMarkers(p.body ?? '')[0]?.agent ?? null,
+      open: p.state === 'open',
+      halted: (p.labels ?? []).some((l) => l.name === LABELS.halted),
+      headRef: p.head?.ref,
+    };
+  } catch { return undefined; }
+}
+
+/**
+ * perf-sentinel's numbers come from the factory, not the agent: run the capture first and keep its
+ * report as out/perf.json, which apply reads to set the status.
+ */
+function perfPreflight(outDir) {
+  const latest = join(ROOT, 'Saved', 'Perf', 'latest.json');
+  rmSync(latest, { force: true });
+  const r = spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', 'perf.ps1')], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'inherit', 'inherit'] });
+  const dest = join(outDir, 'perf.json');
+  if (existsSync(latest)) copyFileSync(latest, dest);
+  else writeFileSync(dest, JSON.stringify({ status: 'failed', reason: r.error ? `perf.ps1 did not start: ${r.error.message}` : `perf.ps1 exited ${r.status} without a report` }));
+  return readJson(dest);
+}
+
 function cmdRun(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -127,30 +156,58 @@ function cmdRun(a) {
     '--max-turns', String(a['max-turns'] ?? 60),
   ];
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
+  const outFile = String(a.out ?? 'result.json');
+  const outDir = dirname(outFile) || '.';
+  mkdirSync(outDir, { recursive: true });
+  if (agent === 'perf-sentinel') {
+    const perf = perfPreflight(outDir);
+    summary(`perf capture: ${perf.status}${perf.frame?.p95 != null ? ` (p95 ${perf.frame.p95} ms / ${perf.budget_ms} ms)` : ''}`);
+  }
   const r = spawnSync(process.env.CLAUDE_BIN ?? 'claude', claudeArgs, { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
   if (r.error) throw r.error;
-  if (r.status !== 0) {
-    console.error(r.stderr);
-    throw new Error(`claude exited ${r.status}`);
-  }
-  const outFile = a.out ?? 'result.json';
-  mkdirSync(dirname(outFile) || '.', { recursive: true });
-  // The raw transcript can quote issue text and tool output, and artifacts on this public repo
-  // are readable, so keep it only when the run fails and it is needed for diagnosis.
-  const keepTranscript = () => writeFileSync(join(dirname(outFile) || '.', 'claude-output.json'), r.stdout);
-  let output, final, result;
-  try {
-    output = JSON.parse(r.stdout);
-    final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
-    result = extractStructured(output);
-  } catch (e) { keepTranscript(); throw e; }
-  const errors = validate(readJson(schemaPath), result);
-  if (errors.length) { keepTranscript(); throw new Error(`agent output failed its schema:\n${errors.join('\n')}`); }
-  writeFileSync(outFile, JSON.stringify(result, null, 2));
+  const { final } = finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') });
   summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
 }
 
-/** claude -p --output-format json puts schema output in structured_output; fall back to a JSON block in result. */
+/**
+ * Turn a finished `claude -p` process into result.json, or throw. Kept apart from the spawn so it
+ * can be tested. The raw transcript can quote issue text and tool output, so it never goes in the
+ * result artifact (kept 14 days on this public repo): on failure it is written to `transcriptDir`,
+ * which the workflow uploads as its own artifact kept for 3 days. Permission denials go there too,
+ * and their tool names to the log, so a denied tool is easy to spot.
+ */
+export function finishRun(r, { schema, outFile, transcriptDir }) {
+  const keep = (extra = {}) => {
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(join(transcriptDir, 'claude-output.json'), r.stdout ?? '');
+    if (r.stderr) writeFileSync(join(transcriptDir, 'claude-stderr.txt'), r.stderr);
+    for (const [name, value] of Object.entries(extra)) writeFileSync(join(transcriptDir, name), JSON.stringify(value, null, 2));
+  };
+  let output, final = {};
+  try {
+    output = JSON.parse(r.stdout);
+    final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
+  } catch { /* reported below */ }
+  const denials = (final.permission_denials ?? []).map((d) => ({ tool: d.tool_name, input: JSON.stringify(d.tool_input ?? {}).slice(0, 300) }));
+  if (denials.length) console.error(`permission denied: ${[...new Set(denials.map((d) => d.tool))].join(', ')}`);
+  const extra = denials.length ? { 'denials.json': denials } : {};
+  if (r.status !== 0) {
+    keep(extra);
+    throw new Error(`claude exited ${r.status}${r.stderr ? `: ${String(r.stderr).trim().slice(-500)}` : ''}`);
+  }
+  let result;
+  try {
+    if (output === undefined) throw new Error('claude printed no JSON');
+    result = extractStructured(output);
+  } catch (e) { keep(extra); throw e; }
+  const errors = validate(schema, result);
+  if (errors.length) { keep(extra); throw new Error(`agent output failed its schema:\n${errors.join('\n')}`); }
+  if (denials.length) keep(extra);
+  mkdirSync(dirname(outFile) || '.', { recursive: true });
+  writeFileSync(outFile, JSON.stringify(result, null, 2));
+  return { result, final, denials };
+}
+
 /**
  * Pull the schema-checked result out of `claude -p --output-format json`.
  * Newer CLIs print an array of events (the last `type: "result"` one carries the answer); older
@@ -174,7 +231,10 @@ async function cmdApply(a) {
   const errors = validate(readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`)), result);
   if (errors.length) throw new Error(`refusing to apply invalid output:\n${errors.join('\n')}`);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
-  const effects = planEffects(agent, result, { hop: w.hop, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' });
+  // perf.json is written by the factory before perf-sentinel runs; the agent cannot write it.
+  const perfFile = join(dirname(String(a.result ?? 'result.json')) || '.', 'perf.json');
+  const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
+  const effects = planEffects(agent, result, { hop: w.hop, subject: w.subject, data: w.data, perf, runUrl, defaultBranch: a.base ?? 'main' });
   if (a['dry-run']) { console.log(JSON.stringify(effects, null, 2)); return; }
   await execute(client(), effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
@@ -191,13 +251,13 @@ function cmdBundle(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
   const result = readJson(a.result ?? 'result.json');
-  const branch = pushTarget(agent, result, w.subject);
+  const plan = pushPlan(agent, result, w.subject);
   const out = String(a.out ?? 'branch.bundle');
-  if (!branch) { summary(`${agent}: nothing to push`); return; }
-  const ahead = git(['rev-list', '--count', `refs/heads/${branch}`, '--not', '--remotes=origin']);
-  if (ahead === '0') { summary(`${agent}: ${branch} has no new commits`); return; }
-  git(['bundle', 'create', out, `refs/heads/${branch}`, '--not', '--remotes=origin']);
-  summary(`${agent}: bundled ${ahead} commit(s) on ${branch}`);
+  if (!plan) { summary(`${agent}: nothing to push`); return; }
+  const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
+  if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
+  summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
 }
 
 /**
@@ -210,13 +270,15 @@ function cmdPush(a) {
   const result = readJson(a.result ?? 'result.json');
   const errors = validate(readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`)), result);
   if (errors.length) throw new Error(`refusing to push for invalid output:\n${errors.join('\n')}`);
-  const branch = pushTarget(agent, result, w.subject);
-  if (!branch) { summary(`${agent}: no branch to push`); return; }
+  const plan = pushPlan(agent, result, w.subject);
+  if (!plan) { summary(`${agent}: no branch to push`); return; }
   const bundle = String(a.bundle ?? 'branch.bundle');
   git(['bundle', 'verify', bundle]);
-  git(['fetch', '--no-tags', bundle, `refs/heads/${branch}:refs/factory-incoming/${branch}`]);
-  git(['push', '--force-with-lease', 'origin', `refs/factory-incoming/${branch}:refs/heads/${branch}`]);
-  summary(`${agent}: pushed ${branch}`);
+  git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
+  const fastForwardOnly = plan.local === plan.remote && w.subject?.type === 'pr';
+  git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
+  summary(`${agent}: pushed ${plan.remote}`);
 }
 
 async function cmdDispatch(a) {

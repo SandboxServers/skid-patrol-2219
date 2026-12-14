@@ -20,12 +20,22 @@ $limit = if ($env:SKID_PERF_BUDGET_MS) { [double]$env:SKID_PERF_BUDGET_MS } else
 $outDir = Join-Path $root 'Saved\Perf'
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $latest = Join-Path $outDir 'latest.json'
+Remove-Item $latest -Force -ErrorAction SilentlyContinue   # never leave an old report to be read as this run's
 
 $uproject = Find-Uproject
 if (-not $uproject) {
     @{ status = 'no-project'; budget_ms = $limit } | ConvertTo-Json | Set-Content $latest
     Write-Host 'skid-patrol: no .uproject yet; wrote a no-project perf report.'
     exit 0
+}
+# /Game/... maps live under Content/; with no reference scene there is nothing to measure yet.
+if ($Map -like '/Game/*') {
+    $mapFile = Join-Path (Split-Path $uproject.FullName) ('Content' + $Map.Substring(5) + '.umap')
+    if (-not (Test-Path $mapFile)) {
+        [ordered]@{ status = 'no-scene'; map = $Map; budget_ms = $limit } | ConvertTo-Json | Set-Content $latest
+        Write-Host "skid-patrol: reference map $Map is not built yet; wrote a no-scene perf report."
+        exit 0
+    }
 }
 $engine = Find-Engine $uproject
 $csvDir = Join-Path $root 'Saved\Profiling\CSV'
@@ -39,7 +49,11 @@ $code = Invoke-Native (Get-EditorCmd $engine) @(
 )
 
 $csv = Get-ChildItem $csvDir -Filter *.csv -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.FullName } | Sort-Object LastWriteTime | Select-Object -Last 1
-if (-not $csv) { Write-Error "No CSV profile produced (exit $code)." -ErrorAction Continue; exit 1 }
+if (-not $csv) {
+    [ordered]@{ status = 'failed'; reason = "no CSV profile produced (editor exit $code)"; map = $Map; budget_ms = $limit } | ConvertTo-Json | Set-Content $latest
+    Write-Error "No CSV profile produced (exit $code)." -ErrorAction Continue
+    exit 1
+}
 
 # CSV profiles end with metadata rows; keep numeric FrameTime rows only.
 $rows = Import-Csv $csv.FullName | Where-Object { $_.FrameTime -as [double] }

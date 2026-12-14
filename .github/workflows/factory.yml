@@ -8,7 +8,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   repository_dispatch:
-    types: [build.failed, playtest.reported, session.summary]
+    types: [build.failed, playtest.reported, review.changes, session.summary]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]
@@ -105,6 +105,15 @@ jobs:
           name: factory-${{ matrix.wake.agent }}
           path: out/
           retention-days: 14
+      # Only written when a run fails or a tool is denied. It can quote issue text and tool output,
+      # and this repository is public, so it is kept apart from the result and only briefly.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-${{ matrix.wake.agent }}-transcript
+          path: transcript/
+          retention-days: 3
+          if-no-files-found: ignore
 
   agent-windows:
     needs: route
@@ -163,6 +172,15 @@ jobs:
           name: factory-${{ matrix.wake.agent }}
           path: out/
           retention-days: 14
+      # Only written when a run fails or a tool is denied. It can quote issue text and tool output,
+      # and this repository is public, so it is kept apart from the result and only briefly.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-${{ matrix.wake.agent }}-transcript
+          path: transcript/
+          retention-days: 3
+          if-no-files-found: ignore
 
   apply:
     needs: [route, agent-hosted, agent-windows]
