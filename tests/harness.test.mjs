@@ -96,3 +96,17 @@ test('every factory agent may return structured output', async () => {
     if (tools) assert.match(tools, /\bStructuredOutput\b/, `${f} lacks StructuredOutput`);
   }
 });
+
+test('Windows-lane agents run Unreal scripts through Bash: no PowerShell tool', async () => {
+  // Under --permission-mode dontAsk no PowerShell(...) allow rule matches, so a PowerShell
+  // tool call is always denied; the allowed path is Bash(pwsh -NoProfile -File scripts/unreal/*).
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const { TOOLS } = await import('../factory/lib/prompts.mjs');
+  const dir = new URL('../plugins/skid-factory/agents/', import.meta.url);
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.md'))) {
+    const tools = readFileSync(new URL(f, dir), 'utf8').match(/^tools:(.*)$/m)?.[1] ?? '';
+    assert.doesNotMatch(tools, /\bPowerShell\b/, `${f} lists PowerShell`);
+  }
+  for (const [agent, list] of Object.entries(TOOLS)) assert.ok(!list.some((t) => /^PowerShell\b/.test(t)), `${agent} allows PowerShell`);
+  assert.ok(TOOLS['perf-sentinel'].includes('Bash(pwsh -NoProfile -File scripts/unreal/*)'));
+});
