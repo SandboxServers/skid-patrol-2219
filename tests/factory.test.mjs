@@ -684,3 +684,105 @@ test('a passing re-review dismisses that agent\'s earlier changes-requested, and
   await execute(gh, [d]);
   assert.deepEqual(calls, ['PUT /repos/{repo}/pulls/8/reviews/1/dismissals']);
 });
+
+test('autofix is on by default for authorized authors and off with factory:no-autofix', async () => {
+  const { autofixOn, autofixUsers } = await import('../factory/lib/config.mjs');
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  assert.deepEqual(autofixUsers(env), ['cadacious']);
+  assert.deepEqual(autofixUsers({ FACTORY_AUTOFIX_USERS: '', FACTORY_REVIEWERS: 'Cadacious' }), ['cadacious'], 'an unset repo variable reaches the job as an empty string');
+  assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, env), true);
+  assert.equal(autofixOn({ labels: [], author: 'stranger' }, env), false);
+  assert.equal(autofixOn({ labels: ['factory:autofix'], author: 'stranger' }, env), true, 'an explicit label still opts in');
+  assert.equal(autofixOn({ labels: ['factory:no-autofix', 'factory:autofix'], author: 'Cadacious' }, env), false, 'opt-out wins');
+  assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, { FACTORY_AUTOFIX_USERS: 'someone', FACTORY_REVIEWERS: 'Cadacious' }), false, 'the autofix list overrides the reviewers');
+  assert.equal(autofixOn({ labels: [], author: undefined }, env), false);
+});
+
+test('review.changes: an authorized author\'s PR gets a fixer with no label; the opt-out label stops it', () => {
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = (pr) => ({ action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } });
+  const info = (over) => ({ agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true, ...over });
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info(), files: ['a.md'] }).wake[0]?.agent, 'review-fixer');
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ noAutofix: true }), files: [] }).wake.length, 0);
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ autofix: false }), files: [] }).wake.length, 0);
+});
+
+test('build.failed: the opt-out label keeps build-doctor off the branch, even a factory/ one', () => {
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = { action: 'build.failed', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 5, head_ref: 'factory/x', head_sha: 's', hop: 1, stage: 'compile', log_tail: '' } };
+  const info = { agent: null, open: true, halted: false, headRef: 'factory/x', headSha: 's', fork: false, noAutofix: true };
+  const w = route('repository_dispatch', payload, { env, pr: info }).wake[0];
+  assert.equal(w.agent, 'build-doctor');
+  assert.equal(w.subject.noAutofix, true);
+  const plan = pushPlan('build-doctor', { fixed: true }, w.subject);
+  assert.equal(plan.remote, 'factory/pr-5-fix');
+  assert.equal(plan.newPrInto, 'factory/x');
+  assert.equal(pushPlan('build-doctor', { fixed: true }, { ...w.subject, noAutofix: false }).remote, 'factory/x');
+});
+
+test('pull_request: subject carries autofix for an authorized author and noAutofix for the opt-out label', () => {
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  const repo = { full_name: 'o/r' };
+  const ev = (labels) => ({ action: 'opened', sender: { login: 'Cadacious', type: 'User' }, repository: repo, pull_request: { number: 3, draft: false, user: { login: 'Cadacious' }, labels: labels.map((name) => ({ name })), head: { ref: 'feat/x', sha: 'a', repo } } });
+  assert.equal(route('pull_request', ev([]), { env }).wake[0].subject.autofix, true);
+  const off = route('pull_request', ev(['factory:no-autofix']), { env }).wake[0].subject;
+  assert.equal(off.noAutofix, true);
+  assert.equal(off.autofix, undefined);
+});
+
+test('scorecard: a run is counted once, rolls up per agent, and survives the comment round trip', async () => {
+  const { runEntry, addRun, parseLedger, summarize, render, aggregate: agg } = await import('../factory/lib/scorecard.mjs');
+  const t = (agent, cost, hop = 1, run_id = '1') => ({ agent, model: 'sonnet', effort: 'high', hop, run_id, outcome: 'result', started_at: '2026-12-14T00:00:00Z', wall_ms: 12000, model_calls: 1, num_turns: 4, cost_usd: cost, usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 700, cache_creation_input_tokens: 200 } });
+  let ledger = { v: 1, runs: [] };
+  ledger = addRun(ledger, runEntry(t('code-reviewer', 0.5)));
+  ledger = addRun(ledger, runEntry(t('code-reviewer', 0.5)));            // the same run delivered twice
+  ledger = addRun(ledger, runEntry(t('test-engineer', 0.25, 2, '2')));
+  assert.equal(ledger.runs.length, 2);
+  const s = summarize(ledger.runs);
+  assert.equal(s.total.cost, 0.75);
+  assert.equal(s.total.cache_hit, 70);
+  assert.equal(s.byAgent[0].agent, 'code-reviewer (sonnet/high)');
+  const body = render({ ledger, subject: { type: 'pr', number: 9 }, facts: { kind: 'pr', created_at: '2026-12-14T00:00:00Z', merged_at: '2026-12-14T06:00:00Z', commits: [{ bot: true }, { bot: false }], reviews: 2, files: 3, additions: 10, deletions: 1 } });
+  assert.match(body, /est\. \$0\.75/);
+  assert.match(body, /Commits \(human\) \| 2 \(1\)/);
+  assert.deepEqual(parseLedger(body).runs, ledger.runs);
+  assert.deepEqual(parseLedger('no card here').runs, []);
+  const a = agg([{ number: 9, kind: 'pr', ledger, facts: { merged_at: 'x', commits: [{ bot: false }] } }]);
+  assert.equal(a.cost_per_merged_pr, 0.75);
+  assert.equal(a.human_commits_per_merged_pr, 1);
+});
+
+test('start comment: the first comment on the subject becomes an edit; no comment still closes it out', async () => {
+  const { useStartComment } = await import('../factory/lib/progress.mjs');
+  const fx = [{ op: 'comment', issue: 7, body: 'result' }, { op: 'comment', issue: 7, body: 'second' }, { op: 'addLabels', issue: 7, labels: ['x'] }];
+  const a = useStartComment(fx, 99, 7, 'triage', 'u');
+  assert.deepEqual(a[0], { op: 'updateComment', id: 99, body: 'result' });
+  assert.equal(a.filter((e) => e.op === 'comment').length, 1);
+  const b = useStartComment([{ op: 'review', pr: 7 }], 99, 7, 'code-reviewer', 'u');
+  assert.equal(b[0].op, 'updateComment');
+  assert.match(b[0].body, /done \(review\)/);
+  assert.deepEqual(useStartComment(fx, undefined, 7, 'triage'), fx);
+});
+
+test('start comment names the agent, model, reasoning, lane, trigger and hop', async () => {
+  const { startBody } = await import('../factory/lib/progress.mjs');
+  const b = startBody({ agent: 'architect', model: 'opus', effort: 'medium', lane: 'hosted', event: 'issues.labeled', hop: 2 }, 'https://x/run');
+  for (const t of ['architect', '| Model | opus |', '| Reasoning | medium |', '| Lane | hosted |', 'issues.labeled', '| Hop | 2 |', 'https://x/run']) assert.ok(b.includes(t), t);
+});
+
+test('comments end with next steps: what is automatic and what needs a person', async () => {
+  const { planEffects } = await import('../factory/lib/effects.mjs');
+  const text = (fx) => fx.filter((e) => e.op === 'comment' || e.op === 'review').map((e) => e.body).join('\n');
+  const subj = { type: 'issue', number: 5 };
+  const spec = (kind) => text(planEffects('spec-writer', { kind, brief_markdown: 'b', open_questions: [] }, { hop: 1, subject: subj }));
+  assert.match(spec('systems'), /Automatic:\*\* architect/);
+  assert.match(spec('systems'), /spec:approved/);
+  assert.match(spec('story'), /Needs you:\*\* review the brief, then add `spec:approved` to start story-writer/);
+  assert.match(text(planEffects('architect', { module_plan_markdown: 'm', test_plan_markdown: 't' }, { hop: 2, subject: subj })), /Needs you:\*\* review the brief and this plan/);
+  const pr = { type: 'pr', number: 9, headRef: 'factory/issue-5', headSha: 'abc' };
+  const bad = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 5, subject: pr }));
+  assert.match(bad, /implementer is woken/);
+  assert.match(bad, /halt the chain/);
+  const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
+  assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
