@@ -3,6 +3,7 @@
 #include "Engine/GameInstance.h"
 #include "Engine/Level.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/BillboardComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerStart.h"
 #include "Misc/ConfigCacheIni.h"
@@ -46,10 +47,24 @@ namespace SkidPatrolCourseTest
 		TInlineComponentArray<UPrimitiveComponent*> Prims(&Actor);
 		for (const UPrimitiveComponent* Comp : Prims)
 		{
+			// Editor billboards sit at the actor origin in world space while geometry is unregistered and
+			// local, so mixing them in inflates the box. They are not course geometry.
+			if (Comp->IsA<UBillboardComponent>())
+			{
+				continue;
+			}
 			Box += Comp->CalcBounds(Comp->GetComponentTransform()).GetBox();
 		}
 		OutSize = Box.IsValid ? Box.GetSize() : FVector::ZeroVector;
 		return Box.IsValid != 0;
+	}
+
+	/** Size-only form of BoundsSize; zero when the actor has no primitives. */
+	static FVector BoundsSize(const AActor& Actor)
+	{
+		FVector Size = FVector::ZeroVector;
+		BoundsSize(Actor, Size);
+		return Size;
 	}
 }
 

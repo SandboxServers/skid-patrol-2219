@@ -1,0 +1,220 @@
+// Skid Patrol 2219
+
+#include "SkidHoverMovementComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SphereComponent.h"
+#include "Engine/World.h"
+#include "CollisionQueryParams.h"
+#include "Engine/EngineTypes.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogSkidHover, Log, All);
+
+namespace
+{
+	// A surface whose XY normal is this short is a floor or a ground marking, not a wall.
+	constexpr float FlatNormalLimit = 0.3f;
+	// Normals with a projected length under this are treated as zero (unit normals are 1).
+	constexpr float IntoSurfaceTolerance = 0.01f;
+}
+
+USkidHoverMovementComponent::USkidHoverMovementComponent()
+{
+	PrimaryComponentTick.bCanEverTick = true;
+}
+
+void USkidHoverMovementComponent::BeginPlay()
+{
+	Super::BeginPlay();
+	CaptureHoverPlane();
+}
+
+void USkidHoverMovementComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+{
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	StepSkid(DeltaTime);
+}
+
+void USkidHoverMovementComponent::SetSkidInput(float Throttle, float Steer, bool bBoostDrift)
+{
+	HeldInput.Throttle = FMath::Clamp(Throttle, -1.f, 1.f);
+	HeldInput.Steer = FMath::Clamp(Steer, -1.f, 1.f);
+	HeldInput.bBoostDrift = bBoostDrift;
+}
+
+void USkidHoverMovementComponent::ResetInPlace()
+{
+	SkidState.Velocity = FVector2D::ZeroVector;
+	HeldInput = FSkidMovementInput();
+}
+
+void USkidHoverMovementComponent::SetSkidVelocity(FVector2D NewVelocity)
+{
+	SkidState.Velocity = NewVelocity;
+}
+
+void USkidHoverMovementComponent::CaptureHoverPlane()
+{
+	USceneComponent* Root = UpdatedComponent;
+	if (!Root || bHoverPlaneCaptured)
+	{
+		return;
+	}
+
+	float Radius = 100.f;
+	if (const USphereComponent* Sphere = Cast<USphereComponent>(Root))
+	{
+		Radius = Sphere->GetScaledSphereRadius();
+	}
+
+	const FVector Start = Root->GetComponentLocation();
+	float Z = Start.Z;
+
+	if (const UWorld* World = GetWorld())
+	{
+		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(SkidHoverFloor), false, GetOwner());
+		FHitResult Hit;
+		const FVector End = Start - FVector(0.f, 0.f, 100000.f);
+		if (World->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, QueryParams))
+		{
+			const float Needed = Radius + MinGroundClearance;
+			const float Clearance = Start.Z - Hit.Location.Z;
+			if (Clearance < Needed)
+			{
+				Z = Hit.Location.Z + Needed;
+				UE_LOG(LogSkidHover, Warning, TEXT("Hover Z lifted from %.1f to %.1f: the ground was %.1f cm under the sphere, need %.1f."), Start.Z, Z, Clearance, Needed);
+			}
+		}
+	}
+
+	HoverZ = Z;
+	bHoverPlaneCaptured = true;
+
+	// Plane constraint documents the hover plane for any engine code that reads it.
+	bConstrainToPlane = true;
+	SetPlaneConstraintNormal(FVector::UpVector);
+	SetPlaneConstraintOrigin(FVector(0.f, 0.f, HoverZ));
+
+	if (!FMath::IsNearlyEqual(Start.Z, HoverZ))
+	{
+		Root->SetWorldLocation(FVector(Start.X, Start.Y, HoverZ), false, nullptr, ETeleportType::TeleportPhysics);
+	}
+}
+
+FVector2D USkidHoverMovementComponent::RemoveIntoSurfaceComponents(FVector2D V, const TArray<FVector2D>& Normals)
+{
+	// Two passes: removing one surface's into-component can push V back into another.
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		for (const FVector2D& N : Normals)
+		{
+			const float Into = FVector2D::DotProduct(V, N);
+			if (Into < 0.f)
+			{
+				V -= Into * N;
+			}
+		}
+	}
+	for (const FVector2D& N : Normals)
+	{
+		if (FVector2D::DotProduct(V, N) < -IntoSurfaceTolerance)
+		{
+			// Still pressed into a surface after resolving: a corner. No bounce, so stop.
+			return FVector2D::ZeroVector;
+		}
+	}
+	return V;
+}
+
+void USkidHoverMovementComponent::StepSkid(float DeltaSeconds)
+{
+	LastHitCount = 0;
+	LastContactNormals.Reset();
+
+	USceneComponent* Root = UpdatedComponent;
+	if (!Root || !(DeltaSeconds > 0.f))
+	{
+		return;
+	}
+	if (!bHoverPlaneCaptured)
+	{
+		CaptureHoverPlane();
+	}
+
+	SkidState = FSkidMovementModel::Step(SkidState, HeldInput, Params, DeltaSeconds);
+
+	// Heading never sweeps: the sphere is rotation-invariant, so turning cannot push into a wall.
+	const FQuat Rotation = FRotator(0.f, SkidState.HeadingDeg, 0.f).Quaternion();
+	Root->SetWorldRotation(Rotation, false, nullptr, ETeleportType::TeleportPhysics);
+
+	UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Root);
+	TArray<UPrimitiveComponent*> Ignored;
+
+	FVector Remaining(SkidState.Velocity.X * DeltaSeconds, SkidState.Velocity.Y * DeltaSeconds, 0.f);
+	const int32 MaxPasses = FMath::Clamp(MaxSlideIterations, 1, 8);
+
+	for (int32 Pass = 0; Pass < MaxPasses; ++Pass)
+	{
+		if (FMath::Square(Remaining.X) + FMath::Square(Remaining.Y) < KINDA_SMALL_NUMBER)
+		{
+			break;
+		}
+
+		FHitResult Hit;
+		SafeMoveUpdatedComponent(Remaining, Rotation, /*bSweep*/ true, Hit);
+		if (!Hit.bBlockingHit)
+		{
+			Remaining = FVector::ZeroVector;
+			break;
+		}
+
+		++LastHitCount;
+		const float Time = FMath::Clamp(Hit.Time, 0.f, 1.f);
+		const FVector Left = Remaining * (1.f - Time);
+
+		FVector2D N2(Hit.Normal.X, Hit.Normal.Y);
+		const float FlatLength = N2.Size();
+		if (FlatLength < FlatNormalLimit)
+		{
+			// Floor or ground marking: never a wall. Let the move pass over it for the rest of this step.
+			if (!bWarnedFlatHit)
+			{
+				bWarnedFlatHit = true;
+				UE_LOG(LogSkidHover, Warning, TEXT("Skid hit a flat surface (%s); ignoring it for the move. Check the course collision."), *GetNameSafe(Hit.GetComponent()));
+			}
+			if (Prim && Hit.GetComponent())
+			{
+				Prim->IgnoreComponentWhenMoving(Hit.GetComponent(), true);
+				Ignored.AddUnique(Hit.GetComponent());
+			}
+			Remaining = Left;
+			continue;
+		}
+
+		const FVector2D N = N2 / FlatLength;
+		LastContactNormals.AddUnique(N);
+
+		// Slide: remove the into-surface part of what is left of the move.
+		FVector2D Rest2(Left.X, Left.Y);
+		const float Into = FVector2D::DotProduct(Rest2, N);
+		if (Into < 0.f)
+		{
+			Rest2 -= Into * N;
+		}
+		Remaining = FVector(Rest2.X, Rest2.Y, 0.f);
+	}
+
+	for (UPrimitiveComponent* Comp : Ignored)
+	{
+		Prim->IgnoreComponentWhenMoving(Comp, false);
+	}
+
+	// Write back: no velocity may point into any surface touched this step.
+	SkidState.Velocity = RemoveIntoSurfaceComponents(SkidState.Velocity, LastContactNormals);
+
+	// Z guard: penetration resolution could nudge Z. Set it back with a teleport.
+	const FVector Loc = Root->GetComponentLocation();
+	if (!FMath::IsNearlyEqual(Loc.Z, HoverZ, 0.001f))
+	{
+		Root->SetWorldLocation(FVector(Loc.X, Loc.Y, HoverZ), false, nullptr, ETeleportType::TeleportPhysics);
+	}
+}
