@@ -25,6 +25,7 @@ import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, PERF_PATHS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
+import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -121,6 +122,14 @@ async function cmdRoute(a) {
     const contract = { brief: { id: spec.brief.id, sha256: spec.brief.sha256 }, plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null };
     if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinComment(spec, payload.sender?.login) }]);
     wake = wake.map((w) => ({ ...w, contract }));
+  }
+  // Say so on the thread now; apply edits this same comment with the outcome. Not for steps that call no model.
+  if (gh) {
+    const url = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+    for (const w of wake) {
+      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true) continue;
+      try { w.start = (await gh.req('POST', `/repos/{repo}/issues/${w.subject.number}/comments`, { body: startBody({ ...w, model: w.model ?? ROSTER[w.agent]?.model, effort: w.effort ?? ROSTER[w.agent]?.effort, lane: w.lane ?? ROSTER[w.agent]?.lane }, url) })).id; } catch (e) { console.error(`start comment not posted: ${e.message}`); }
+    }
   }
   summary(`Waking: ${wake.map((w) => `${w.agent} (${w.lane}, hop ${hop})`).join(', ')}`);
   setOutput('wake', wake);
@@ -401,6 +410,14 @@ export async function staleReason(gh, subject, ownPush) {
   return null;
 }
 
+/** Apply job, when the agent left no result: say so on the start comment instead of leaving it `started`. */
+async function cmdFinish(a) {
+  const w = parseWake(a);
+  if (!w.start) return;
+  const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+  await execute(client(), [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
+}
+
 async function cmdApply(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -412,7 +429,7 @@ async function cmdApply(a) {
 
   const stopFile = join(outDir, 'stop.json');
   if (!existsSync(resultPath) && existsSync(stopFile)) {
-    const effects = stopEffects(agent, readJson(stopFile), ctxBase);
+    const effects = useStartComment(stopEffects(agent, readJson(stopFile), ctxBase), w.start, w.subject?.number, agent, runUrl);
     if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
     await execute(client(), effects);
     summary(`${agent} was stopped before starting; said why on the thread`);
@@ -426,11 +443,16 @@ async function cmdApply(a) {
   // pushed.json is written by `push` in this job when it pushed the agent's commits.
   const pushedFile = join(outDir, 'pushed.json');
   const pushed = existsSync(pushedFile) ? readJson(pushedFile) : null;
-  const effects = planEffects(agent, result, { ...ctxBase, perf, pushed: dry ? undefined : Boolean(pushed) });
+  const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: dry ? undefined : Boolean(pushed) });
+  const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
   const gh = client();
   const stale = await staleReason(gh, w.subject, pushed?.sha);
-  if (stale) { summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`); return; }
+  if (stale) {
+    summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
+    if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(agent, `result dropped: ${stale}`, runUrl) }]);
+    return;
+  }
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
@@ -528,7 +550,7 @@ async function cmdLabels() {
   }
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope };
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, finish: cmdFinish };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

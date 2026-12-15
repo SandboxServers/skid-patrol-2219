@@ -97,6 +97,8 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
     switch (e.op) {
       case 'comment':
         await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
+      case 'updateComment':
+        await gh.req('PATCH', `/repos/{repo}/issues/comments/${e.id}`, { body: e.body }); break;
       case 'addLabels':
         if (e.labels.length) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/labels`, { labels: e.labels }); break;
       case 'removeLabel':
