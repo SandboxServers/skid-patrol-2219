@@ -17,13 +17,15 @@ $uproject = Exit-IfNoProject 'tests'
 $engine = Find-Engine $uproject
 $report = Join-Path (Get-RepoRoot) 'Saved\Automation\Latest'
 if (Test-Path $report) { Remove-Item $report -Recurse -Force }
+$port = Get-McpPort
 
 $editorArgs = @(
     $uproject.FullName,
     "-ExecCmds=Automation RunTests $Filter;Quit",
     '-TestExit=Automation Test Queue Empty',
     "-ReportExportPath=$report",
-    '-unattended', '-nopause', '-nosplash', '-NoSound', '-stdout', '-FullStdOutLogOutput'
+    '-unattended', '-nopause', '-nosplash', '-NoSound', '-stdout', '-FullStdOutLogOutput',
+    "-ModelContextProtocolPort=$port"
 )
 if (-not $WithRHI) { $editorArgs += '-nullrhi' }
 

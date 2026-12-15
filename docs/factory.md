@@ -128,6 +128,14 @@ The `factory/perf` status comes from evidence, never from an agent. After Factor
 - **Not measured** (`no-project`, or `no-scene` because the reference map isn't built yet): a success reading "Not measured: …" while `require_capture` in `factory/perf-budget.json` is `false` (bootstrap), a failure once it is `true`. Flip it when the reference scene becomes mandatory (M1's Harborline course).
 - **Anything else**, or no report at all: an error. An agent's number is never a fallback.
 
+**Load, warm-up and gameplay frames.** A CSV capture starts with shader, PSO and streaming work that is not play, so `perf.ps1` classifies each frame (in `scripts/unreal/perf-frames.mjs`, thresholds in `factory/perf-budget.json`) before it computes anything:
+
+- **Load:** any frame at or above `load_frame_ms` (250 ms), anywhere in the capture.
+- **Warm-up:** the leading run of frames above `warmup_median_factor` (3) times the median of the whole capture. The run is bounded by `warmup_min_seconds` (0.5 s) of frame time, counted from the start or the last load frame; a clean capture has none.
+- **Gameplay:** every other frame. The report's frame, game, render and GPU stats, the hitch count (frames at or above `hitch_ms`, 33.3 ms) and the p95 gate use gameplay frames only.
+
+The report keeps the counts (`frames_total`, `frames_load`, `frames_warmup`, `load_ms`, `load_max_ms`) and a `gameplay` block. A capture with fewer than `min_gameplay_frames` (120) gameplay frames is **failed**, not passed. The PR report's Max column is the gameplay max, followed by an `Excluded:` line when any frames were excluded. The budgets (`budget_ms`, `workstation_budget_ms`) are unchanged; excluding warm-up can only move the p95 a little, and it never relaxes the gate.
+
 **Routine results call no model.** Within budget or not measured, the factory writes the report itself (`perfReport` in `effects.mjs`; `run.json` shows `model_calls: 0`). perf-sentinel is called only on a regression, to name the top costs and the likely cause in the change.
 
 ## Verify
@@ -296,6 +304,7 @@ Lore is pre-1.0. Pin the server, client and engine plugin versions together, and
 
 The engine's **Unreal MCP** plugin (`ModelContextProtocol`, experimental, on by default) serves Streamable HTTP on `http://127.0.0.1:8000/mcp`, loopback only, no auth. The committed [`.mcp.json`](../.mcp.json) points Claude Code at it and `.claude/settings.json` pre-approves it (`enabledMcpjsonServers`), so any session started in the repo while the editor runs gets the editor's tools. Sessions without an editor (GitHub-hosted agents) just see the server as unavailable.
 
+- **Ports.** One helper, `Get-McpPort` in `scripts/unreal/UnrealCommon.psm1`, reads the port for `test.ps1`, `perf.ps1` and `ensure-mcp.ps1`: `SKID_MCP_PORT` when set (1024–65535, else an error), otherwise 8000. Each passes `-ModelContextProtocolPort` explicitly, so the editor they start listens where they look. `.mcp.json` reads the same variable.
 - **Start the server.** In this build `bAutoStartServer` defaults to off: launch the editor with `-ModelContextProtocolStartServer`, or turn on *Editor Preferences > Agentic Workflows > Model Context Protocol > Auto Start Server*, or run `ModelContextProtocol.StartServer` in the console. `-ModelContextProtocolPort=N` changes the port (then regenerate `.mcp.json` with `ModelContextProtocol.GenerateClientConfig ClaudeCode`).
 - **Toolsets.** Enable the **All Toolsets** plugin in the project for rendering, profiling, testing and level-building tools. With tool search on (default) the client sees four meta-tools: `list_toolsets`, `describe_toolsets`, `describe_tools`, `call_tool`. After changing toolsets run `ModelContextProtocol.RefreshTools` and reconnect.
 - **Limits.** Calls run one at a time on the game thread, so editor work runs one agent at a time: only the `unreal` runner (one machine) takes it. Claude Code times out a call after about 120 s; long builds go through `scripts/unreal/`, not MCP. Debug with `Log LogModelContextProtocol Verbose`.
