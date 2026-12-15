@@ -2,14 +2,14 @@
 //
 // A factory PR is ready when, on its current head commit:
 //   - factory/code-review is success,
-//   - factory/perf is success (perf-sentinel only runs after Factory CI succeeds on that commit, so this
-//     also means CI is green),
+//   - the latest Factory CI run for that exact commit succeeded (checked directly, not inferred),
+//   - factory/perf is success (a "Not measured" success during bootstrap is named as such),
 //   - factory/originality is success if the PR touches story or art-brief paths (absent otherwise is fine,
 //     but a failure or pending one is not).
 // The signal is a review request plus a comment that @mentions the reviewers, so GitHub notifies them
 // (GitHub Mobile pushes both). A marker per head commit keeps it to one signal per commit.
 
-import { STATUS, ORIGINALITY_PATHS } from './config.mjs';
+import { STATUS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
 
 export const readyMarker = (sha) => `<!-- skid-factory:ready sha=${sha} -->`;
@@ -26,9 +26,10 @@ export function reviewersFrom(env = process.env) {
  * @param {string[]} files paths the PR changes
  * @param {string[]} comments bodies of the PR's comments
  * @param {string[]} reviewers logins to notify
+ * @param {{ conclusion: string|null, status?: string, html_url?: string }|null} ci the latest Factory CI run for the head commit
  * @returns {{ ready: false, reason: string } | { ready: true, effects: object[] }}
  */
-export function readyPlan({ pr, statuses, files, comments, reviewers }) {
+export function readyPlan({ pr, statuses, files, comments, reviewers, ci }) {
   const no = (reason) => ({ ready: false, reason });
   if (!pr || pr.state !== 'open') return no('pull request is not open');
   if (pr.draft) return no('draft pull request');
@@ -43,18 +44,26 @@ export function readyPlan({ pr, statuses, files, comments, reviewers }) {
   else if (by.has(STATUS.originality)) need.push(STATUS.originality);
   const waiting = need.filter((c) => by.get(c)?.state !== 'success');
   if (waiting.length) return no(`waiting on ${waiting.map((c) => `${c} (${by.get(c)?.state ?? 'not set'})`).join(', ')}`);
+  if (!ci) return no(`no ${CI_WORKFLOW_NAME} run for ${sha.slice(0, 12)}`);
+  if (ci.conclusion !== 'success') return no(`${CI_WORKFLOW_NAME} on ${sha.slice(0, 12)} is ${ci.conclusion ?? ci.status ?? 'not finished'}`);
+  const unmeasured = /^Not measured/.test(by.get(STATUS.perf)?.description ?? '');
 
   const lines = need.map((c) => { const s = by.get(c); return `- **${c}**: ${s.description ?? 'success'}${s.target_url ? ` ([run](${s.target_url}))` : ''}`; });
   const body = [
     `${reviewers.map((r) => `@${r}`).join(' ')} **Ready for your review.** The factory has finished with this pull request at \`${sha.slice(0, 12)}\`:`,
     lines.join('\n'),
-    'Factory CI passed on this commit. Review, then merge or request changes; the factory never merges.',
+    `${CI_WORKFLOW_NAME} passed on this commit${ci.html_url ? ` ([run](${ci.html_url}))` : ''}.${unmeasured ? ' **Performance was not measured**, so this says nothing about frame time.' : ''} Review, then merge or request changes; the factory never merges.`,
     readyMarker(sha),
   ].join('\n\n');
   return { ready: true, effects: [
     { op: 'requestReviewers', pr: pr.number, reviewers },
     { op: 'comment', issue: pr.number, body },
   ] };
+}
+
+/** The newest run of one workflow among runs for a commit (a re-run counts as newer). */
+export function latestRun(runs, name) {
+  return runs.filter((r) => r.name === name).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || (b.run_attempt ?? 0) - (a.run_attempt ?? 0))[0] ?? null;
 }
 
 /** Fetch what readyPlan needs and announce if ready. Never throws: a missed signal must not fail apply. */
@@ -64,7 +73,9 @@ export async function announceIfReady(gh, number, { env = process.env, execute }
     const combined = await gh.req('GET', `/repos/{repo}/commits/${pr.head.sha}/status`);
     const files = (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
     const comments = (await gh.paged(`/repos/{repo}/issues/${number}/comments`)).map((c) => c.body ?? '');
-    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env) });
+    const runs = await gh.req('GET', `/repos/{repo}/actions/runs?head_sha=${pr.head.sha}&per_page=50`);
+    const ci = latestRun(runs?.workflow_runs ?? [], CI_WORKFLOW_NAME);
+    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci });
     if (plan.ready) await execute(gh, plan.effects);
     return plan;
   } catch (e) {

@@ -76,9 +76,10 @@ jobs:
       matrix:
         wake: ${{ fromJSON(needs.route.outputs.hosted) }}
     steps:
+      # The exact commit the event named, never whatever the branch points at by now.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.wake.subject.headRef || github.event.repository.default_branch }}
+          ref: ${{ matrix.wake.subject.headSha || matrix.wake.subject.headRef || github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -89,6 +90,11 @@ jobs:
         run: |
           git config user.name "skid-factory"
           git config user.email "skid-factory@users.noreply.github.com"
+      - name: Branch at the pinned commit
+        if: matrix.wake.subject.headRef != ''
+        run: git switch -C "$HEAD_REF"
+        env:
+          HEAD_REF: ${{ matrix.wake.subject.headRef }}
       - name: Run agent (read-only token)
         run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json
         env:
@@ -137,15 +143,21 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # The exact commit the event named, never whatever the branch points at by now.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.wake.subject.headRef || github.event.repository.default_branch }}
+          ref: ${{ matrix.wake.subject.headSha || matrix.wake.subject.headRef || github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
       - name: Configure git identity
         run: |
           git config user.name "skid-factory"
           git config user.email "skid-factory@users.noreply.github.com"
+      - name: Branch at the pinned commit
+        if: matrix.wake.subject.headRef != ''
+        run: git switch -C "$env:HEAD_REF"
+        env:
+          HEAD_REF: ${{ matrix.wake.subject.headRef }}
       - name: Lore content
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
       - name: Mark start
@@ -215,7 +227,8 @@ jobs:
       - name: Check result
         id: has
         run: |
-          if [ -f out/result.json ]; then echo "result=true" >> "$GITHUB_OUTPUT"; else echo "::warning::${AGENT} produced no result"; fi
+          # stop.json: the factory stopped the run before any model call (apply says why on the thread).
+          if [ -f out/result.json ] || [ -f out/stop.json ]; then echo "result=true" >> "$GITHUB_OUTPUT"; else echo "::warning::${AGENT} produced no result"; fi
         env:
           AGENT: ${{ matrix.wake.agent }}
       - id: app
@@ -225,7 +238,7 @@ jobs:
           app-id: ${{ vars.FACTORY_APP_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
       - name: Push agent branch
-        if: steps.has.outputs.result == 'true' && hashFiles('out/branch.bundle') != ''
+        if: steps.has.outputs.result == 'true' && hashFiles('out/branch.bundle') != '' && hashFiles('out/result.json') != ''
         run: |
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           node factory/cli.mjs push --wake "$WAKE" --result out/result.json --bundle out/branch.bundle

@@ -24,6 +24,9 @@ export const AGENT_LABEL_ALLOW = [/^kind:/, /^area:/, /^priority:/, /^severity:/
 /** Paths whose changes wake the originality reviewer. */
 export const ORIGINALITY_PATHS = [/^Content\/Data\/Story\//, /^docs\/art-briefs\//, /^docs\/story\//];
 
+/** Paths whose tests are node:test (npm test), not Unreal: a PR touching only these is tested on a hosted runner. */
+export const HARNESS_PATHS = [/^factory\//, /^plugins\//, /^scripts\/(?!unreal\/)/, /^tests\//, /^docs\//, /^\.github\//, /^\.claude\//, /^[^/]+\.(md|json)$/];
+
 /** Name of the CI workflow whose success wakes perf-sentinel. */
 export const CI_WORKFLOW_NAME = 'Factory CI';
 

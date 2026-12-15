@@ -1,7 +1,7 @@
 // Turn an agent's validated structured output into GitHub effects.
 // Pure: returns a list of effects; github.mjs executes them. Agents never hold write tokens.
 
-import { LABELS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS } from './config.mjs';
+import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS } from './config.mjs';
 import { marker } from './hop.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
@@ -63,20 +63,39 @@ function reviewChanges(ctx, reviewer, comments) {
   }];
 }
 
-/** perf.json, written by the factory (not the agent) before perf-sentinel runs, decides the status. */
-export function perfStatus(out, perf) {
-  const budget = perf?.budget_ms ?? out.budget_ms;
-  if (perf?.status === 'ok' && perf.frame?.p95 != null) {
+/**
+ * The perf status comes only from perf.json, the capture the factory ran and stamped with the commit it
+ * built. Nothing the agent says can set it.
+ * - A capture of a different commit than the subject is an error, never a pass.
+ * - With no project or no reference scene, it says "Not measured". That passes while the budget file's
+ *   `require_capture` is false (bootstrap) and fails once it is true (the scene is mandatory).
+ */
+export function perfStatus(perf, subject = {}) {
+  const no = (state, why) => ({ state, description: `Not measured: ${why}`.slice(0, 140), measured: false, regressed: false });
+  if (!perf) return no('error', 'no factory capture');
+  if (!perf.sha) return no('error', 'the capture does not say which commit it measured');
+  if (subject.headSha && perf.sha !== subject.headSha) return no('error', `the capture measured ${String(perf.sha).slice(0, 12)}, not ${subject.headSha.slice(0, 12)}`);
+  const budget = Number(perf.budget_ms);
+  if (perf.status === 'ok' && perf.frame?.p95 != null && Number.isFinite(budget)) {
     const p95 = Number(perf.frame.p95);
     return { state: p95 <= budget ? 'success' : 'failure', description: `p95 ${p95.toFixed(2)} ms / ${budget} ms budget`, measured: true, regressed: p95 > budget };
   }
-  if (perf?.status === 'no-project' || perf?.status === 'no-scene') {
-    return { state: 'success', description: perf.status === 'no-project' ? 'Nothing to measure yet: no Unreal project' : 'Nothing to measure yet: no reference scene', measured: false, regressed: false };
+  if (perf.status === 'no-project' || perf.status === 'no-scene') {
+    const what = perf.status === 'no-project' ? 'no Unreal project' : `no reference scene${perf.map ? ` (${perf.map})` : ''}`;
+    return perf.required ? no('failure', `${what}, and a capture is required`) : no('success', `${what} yet; not required during bootstrap`);
   }
-  if (perf) return { state: 'error', description: `Not measured: ${perf.reason ?? `capture ${perf.status ?? 'failed'}`}`, measured: false, regressed: false };
-  // No factory capture (older run or dry run): a number from the agent can stand, its word alone cannot.
-  if (out.frame_ms != null) return { state: out.within_budget ? 'success' : 'failure', description: `${out.frame_ms.toFixed(2)} ms / ${out.budget_ms} ms budget (agent-reported)`, measured: true, regressed: !out.within_budget };
-  return { state: 'error', description: 'Not measured: no factory capture', measured: false, regressed: false };
+  return no('error', perf.reason ?? `capture ${perf.status ?? 'failed'}`);
+}
+
+/** The report perf-sentinel would write, from the capture alone: routine results cost no model call. */
+export function perfReport(perf, subject = {}) {
+  const st = perfStatus(perf, subject);
+  const row = (name, s) => (s ? `| ${name} | ${s.avg} | ${s.p95} | ${s.max} |` : '');
+  const table = perf?.status === 'ok' && perf.frame
+    ? ['| Thread | avg ms | p95 ms | max ms |', '|---|---|---|---|', row('Frame', perf.frame), row('Game', perf.game), row('Render', perf.render), row('GPU', perf.gpu)].filter((l) => l !== '').join('\n')
+    : '';
+  const where = perf?.sha ? ` Commit \`${String(perf.sha).slice(0, 12)}\`${perf.map ? `, map \`${perf.map}\`` : ''}${perf.resolution ? ` at ${perf.resolution}` : ''}${perf.frames ? `, ${perf.frames} frames` : ''}.` : '';
+  return { within_budget: st.state === 'success' && st.measured, frame_ms: st.measured ? Number(perf.frame.p95) : null, budget_ms: Number(perf?.budget_ms ?? 0), report_markdown: `**${st.description}.**${where}${table ? `\n\n${table}` : ''}\n\n<sub>Written by the factory from the capture; no model was called.</sub>` };
 }
 
 /** Binary assets live in Lore, not git: a human submits them from the editor after review. */
@@ -87,11 +106,6 @@ export function loreAssetsNote(out, ctx = {}) {
   return `\n\n### Binary assets for Lore\n\nThese are not in this PR (git does not hold binaries). They are in ${where}. After review, copy them into your Lore workspace and submit them from the editor (Revision Control > Submit Content) before merging. The artifact's \`assets/manifest.txt\` lists every asset saved during the run; if it differs from this list, ask why before submitting.\n\n${assets.map((a) => `- \`${a}\``).join('\n')}`;
 }
 
-/**
- * @param {string} agent
- * @param {object} out  validated agent output
- * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string }} ctx
- */
 const LENS_NAMES = { contract: 'contract', 'entry-points': 'entry points', bugs: 'bug checklist', rules: 'repo rules' };
 
 /**
@@ -118,6 +132,28 @@ function contractNote(contract) {
   return `\n\n<details><summary>Contract checked (${contract.length})</summary>\n\n${contract.map((c) => `- ${c.rule} <sub>(${c.source})</sub>`).join('\n')}\n\n</details>`;
 }
 
+/** An issue has one kind: setting one removes the others (removing an absent label is a no-op). */
+const replaceKind = (n, kind) => KINDS.filter((k) => k !== kind).map((k) => ({ op: 'removeLabel', issue: n, label: `kind:${k}` }));
+
+/**
+ * A run the factory stopped before calling a model (an unverifiable contract, say): say why on the
+ * thread and flag it for a human.
+ */
+export function stopEffects(agent, stop, ctx) {
+  const n = ctx.subject?.number;
+  if (!Number.isInteger(n)) return [];
+  return [
+    { op: 'comment', issue: n, body: signed(`**Stopped before starting:** ${stop.reason}`, ctx.hop, agent) },
+    { op: 'addLabels', issue: n, labels: [LABELS.blocker] },
+  ];
+}
+
+/**
+ * @param {string} agent
+ * @param {object} out  validated agent output
+ * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean }} ctx
+ *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent)
+ */
 export function planEffects(agent, out, ctx) {
   const { hop, subject } = ctx;
   const n = subject.number;
@@ -133,8 +169,9 @@ export function planEffects(agent, out, ctx) {
         break;
       }
       fx.push({ op: 'comment', issue: n, body: say(`**Triage:** ${out.kind}\n\n${out.summary}`) });
-      const labels = allowedLabels([`kind:${out.kind}`, ...out.labels]);
+      const labels = allowedLabels([`kind:${out.kind}`, ...out.labels.filter((l) => !String(l).trim().startsWith('kind:'))]);
       if (out.needs_spec) labels.push(LABELS.needsSpec);
+      fx.push(...replaceKind(n, out.kind));
       fx.push({ op: 'addLabels', issue: n, labels });
       break;
     }
@@ -142,6 +179,7 @@ export function planEffects(agent, out, ctx) {
       const qs = out.open_questions.length ? `\n\n### Open questions\n${out.open_questions.map((q) => `- ${q}`).join('\n')}` : '';
       fx.push({ op: 'comment', issue: n, body: say(`## Design brief\n\n${out.brief_markdown}${qs}`) });
       fx.push({ op: 'removeLabel', issue: n, label: LABELS.needsSpec });
+      fx.push(...replaceKind(n, out.kind));
       fx.push({ op: 'addLabels', issue: n, labels: allowedLabels([`kind:${out.kind}`]) });
       if (out.kind === 'systems') fx.push({ op: 'addLabels', issue: n, labels: [LABELS.needsPlan] });
       else fx.push({ op: 'addLabels', issue: n, labels: [LABELS.specReady] });
@@ -173,6 +211,12 @@ export function planEffects(agent, out, ctx) {
         break;
       }
       if (!isFactoryBranch(out.branch)) throw new Error(`branch "${out.branch}" is not a factory/ branch`);
+      // Ready with no commits (a content run that only saved binaries, say) is not a pull request.
+      if (ctx.pushed === false) {
+        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:** the run reported ready, but \`${out.branch}\` has no new commits, so there is nothing to open a pull request from.${loreAssetsNote(out, ctx)}\n\n${out.body_markdown}`) });
+        fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
+        break;
+      }
       fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent), issue: n });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
@@ -214,8 +258,8 @@ export function planEffects(agent, out, ctx) {
       break;
     }
     case 'perf-sentinel': {
-      // The factory's own capture (ctx.perf) decides the status; the agent explains the numbers.
-      const st = perfStatus(out, ctx.perf);
+      // The factory's own capture (ctx.perf) decides the status; the agent (or the factory) explains it.
+      const st = perfStatus(ctx.perf, subject);
       if (subject.type === 'pr') fx.push({ op: 'comment', issue: n, body: say(`## Performance\n\n${out.report_markdown}`) });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.perf, state: st.state, description: st.description, targetUrl: ctx.runUrl });
       if (st.regressed) fx.push(...reviewChanges(ctx, agent, [{ path: '(perf)', body: `${st.description}\n\n${out.report_markdown}` }]));

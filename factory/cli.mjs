@@ -14,12 +14,14 @@ import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, cop
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { route, classifySender, ROSTER } from './lib/routes.mjs';
+import { createHash } from 'node:crypto';
+import { route, classifySender, ROSTER, kindsOf } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop.mjs';
-import { validate } from './lib/validate.mjs';
-import { planEffects, pushPlan } from './lib/effects.mjs';
+import { validate, stripUnknown } from './lib/validate.mjs';
+import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
+import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
@@ -61,9 +63,13 @@ async function cmdRoute(a) {
 
   const prNumber = payload.pull_request?.number;
   const files = event === 'pull_request' && gh ? await prFiles(gh, prNumber) : (a.files ? String(a.files).split(',') : []);
-  const pr = event === 'repository_dispatch' && payload.action === 'review.changes' && gh && Number.isInteger(payload.client_payload?.pr)
+  // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
+  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
-  const decision = route(event, payload, { files, pr });
+  // Approval needs the contract it approves: find the brief and plan now, pin them below.
+  const approving = event === 'issues' && payload.action === 'labeled' && payload.label?.name === LABELS.specApproved && classifySender(payload.sender) === 'human';
+  const spec = approving && gh ? findSpec(await issueContext(gh, payload.issue.number)) : undefined;
+  const decision = route(event, payload, { files, pr, spec });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -83,6 +89,8 @@ async function cmdRoute(a) {
 
   if (!decision.wake.length) {
     summary(`No agent woken: ${decision.ignore}`);
+    // A refusal a human caused and needs to fix (an approval the factory cannot act on) is said on the thread.
+    if (decision.notice && gh && threadNumber) await execute(gh, [{ op: 'comment', issue: threadNumber, body: decision.notice }]);
     setOutput('wake', []);
     setOutput('count', '0');
     return;
@@ -105,7 +113,13 @@ async function cmdRoute(a) {
     return;
   }
 
-  const wake = decision.wake.map((w) => ({ ...w, hop, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
+  let wake = decision.wake.map((w) => ({ ...w, hop, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
+  if (approving && spec?.brief) {
+    // Pin what the human approved. Later runs on this issue and its PRs verify against this comment.
+    const contract = { brief: { id: spec.brief.id, sha256: spec.brief.sha256 }, plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null };
+    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinComment(spec, payload.sender?.login) }]);
+    wake = wake.map((w) => ({ ...w, contract }));
+  }
   summary(`Waking: ${wake.map((w) => `${w.agent} (${w.lane}, hop ${hop})`).join(', ')}`);
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
@@ -129,59 +143,127 @@ async function prInfo(gh, number) {
 }
 
 /**
- * perf-sentinel's numbers come from the factory, not the agent: run the capture first and keep its
- * report as out/perf.json, which apply reads to set the status.
+ * perf-sentinel's numbers come from the factory, not the agent: build the checked-out commit, run the
+ * capture on that build, and keep the report as out/perf.json, stamped with the commit it measured and
+ * this run. apply reads it to set the status and rejects a capture of any other commit.
  */
 function perfPreflight(outDir) {
   const latest = join(ROOT, 'Saved', 'Perf', 'latest.json');
-  rmSync(latest, { force: true });
-  const r = spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', 'perf.ps1')], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'inherit', 'inherit'] });
   const dest = join(outDir, 'perf.json');
-  if (existsSync(latest)) copyFileSync(latest, dest);
-  else writeFileSync(dest, JSON.stringify({ status: 'failed', reason: r.error ? `perf.ps1 did not start: ${r.error.message}` : `perf.ps1 exited ${r.status} without a report` }));
-  return readJson(dest);
+  rmSync(latest, { force: true });
+  const pwsh = (script) => spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', script)], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'inherit', 'inherit'] });
+  const budget = readJson(join(ROOT, 'factory', 'perf-budget.json'));
+  const b = pwsh('build.ps1');
+  let report;
+  if (b.error || b.status !== 0) report = { status: 'failed', reason: b.error ? `build.ps1 did not start: ${b.error.message}` : `build of this commit failed (exit ${b.status})` };
+  else {
+    const r = pwsh('perf.ps1');
+    report = existsSync(latest) ? readJson(latest) : { status: 'failed', reason: r.error ? `perf.ps1 did not start: ${r.error.message}` : `perf.ps1 exited ${r.status} without a report` };
+  }
+  report = { ...report, sha: gitHead(), run_id: process.env.GITHUB_RUN_ID ?? null, required: budget.require_capture === true };
+  writeFileSync(dest, JSON.stringify(report, null, 2));
+  return report;
+}
+
+const gitHead = () => { const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim() : null; };
+const fileSha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+
+/** Agents that work against the issue a pull request implements. */
+const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', ...IMPLEMENTERS]);
+
+/**
+ * What one run cost and did, written to out/run.json beside the result (and summarised in the job log),
+ * so model and effort choices can be judged on evidence.
+ */
+export function telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha }) {
+  let final = {};
+  try { const o = JSON.parse(stdout ?? ''); final = (Array.isArray(o) ? o.findLast((e) => e?.type === 'result') : o) ?? {}; } catch { /* no model output */ }
+  const u = final.usage ?? {};
+  return {
+    agent, model, effort, lane: w.lane ?? ROSTER[agent]?.lane, hop: w.hop, event: w.event,
+    subject: { type: w.subject?.type, number: w.subject?.number ?? null, head_sha: w.subject?.headSha ?? null },
+    checkout_sha: gitHead(), run_id: process.env.GITHUB_RUN_ID ?? null, schema_sha: schemaSha,
+    started_at: new Date(started).toISOString(), wall_ms: Date.now() - started, outcome, model_calls: modelCalls,
+    num_turns: final.num_turns ?? null, duration_ms: final.duration_ms ?? null, cost_usd: final.total_cost_usd ?? null,
+    usage: { input_tokens: u.input_tokens ?? null, output_tokens: u.output_tokens ?? null, cache_read_input_tokens: u.cache_read_input_tokens ?? null, cache_creation_input_tokens: u.cache_creation_input_tokens ?? null },
+  };
 }
 
 async function cmdRun(a) {
+  const started = Date.now();
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
   const schemaPath = join(ROOT, 'factory', 'schemas', `${agent}.json`);
-  // Agents woken on an issue get it in the prompt, so reading their subject never hinges on a tool call.
-  let context;
-  if (w.subject?.type === 'issue' && a.offline !== true) {
-    try { context = await issueContext(client(), w.subject.number, { related: agent === 'triage' }); }
-    catch (e) { console.error(`could not fetch issue #${w.subject.number}; the agent will read it itself: ${e.message}`); }
-  }
-  // The code reviewer reviews against the spec: the brief and plan on the issue the PR implements,
-  // as written by project members and the factory.
-  let contextRole = 'subject';
-  if (agent === 'code-reviewer' && w.subject?.type === 'pr' && a.offline !== true) {
-    try {
-      const gh = client();
-      const pr = await gh.req('GET', `/repos/{repo}/pulls/${w.subject.number}`);
-      const n = linkedIssueNumber(pr.body, pr.head?.ref);
-      if (n) { context = await issueContext(gh, n); contextRole = 'spec'; }
-    } catch (e) { console.error(`could not fetch the spec for PR #${w.subject.number}: ${e.message}`); }
-  }
-  // Windows-lane agents run on the workstation, and spec context is the project's word: only what
-  // project members and the factory wrote.
-  const projectOnly = ROSTER[agent]?.lane === 'windows' || contextRole === 'spec';
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, projectOnly, contextRole });
-  const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
-  const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   const outFile = String(a.out ?? 'result.json');
   const outDir = dirname(outFile) || '.';
   mkdirSync(outDir, { recursive: true });
+  const model = a.model ?? w.model ?? ROSTER[agent].model;
+  const effort = a.effort ?? w.effort ?? ROSTER[agent].effort;
+  const record = (outcome, modelCalls, stdout) => {
+    const t = telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) });
+    writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
+    summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
+  };
+  const stop = (reason) => {
+    writeFileSync(join(outDir, 'stop.json'), JSON.stringify({ reason }, null, 2));
+    summary(`${agent} stopped before starting: ${reason}`);
+    record('stopped', 0);
+  };
+
+  // Agents woken on an issue get it in the prompt, so reading their subject never hinges on a tool call.
+  // Agents working on a PR get the issue it implements: the brief and plan are their spec.
+  let context;
+  let contextRole = 'subject';
+  if (a.offline !== true) {
+    const gh = client();
+    if (w.subject?.type === 'issue') {
+      try { context = await issueContext(gh, w.subject.number, { related: agent === 'triage' }); }
+      catch (e) {
+        if (IMPLEMENTERS.includes(agent)) return stop(`could not read issue #${w.subject.number} to check its contract: ${e.message}`);
+        console.error(`could not fetch issue #${w.subject.number}; the agent will read it itself: ${e.message}`);
+      }
+    } else if (w.subject?.type === 'pr' && SPEC_READERS.has(agent)) {
+      try {
+        const pr = await gh.req('GET', `/repos/{repo}/pulls/${w.subject.number}`);
+        const n = linkedIssueNumber(pr.body, pr.head?.ref);
+        if (n) { context = await issueContext(gh, n); contextRole = 'spec'; }
+      } catch (e) { console.error(`could not fetch the spec for PR #${w.subject.number}: ${e.message}`); }
+    }
+  }
+  // The brief and plan go in whole, verified against the pin taken at approval. An implementer on an
+  // issue cannot start without them.
+  let contract;
+  if (context && agent !== 'triage') {
+    const implementing = IMPLEMENTERS.includes(agent) && w.subject?.type === 'issue';
+    const r = resolveContract(context, { pin: w.contract, requireBrief: implementing, requirePlan: implementing && kindsOf(context.labels ?? []).includes('systems') });
+    if (!r.ok) return stop(r.reason);
+    contract = r;
+  }
+
   if (agent === 'perf-sentinel') {
     const perf = perfPreflight(outDir);
-    summary(`perf capture: ${perf.status}${perf.frame?.p95 != null ? ` (p95 ${perf.frame.p95} ms / ${perf.budget_ms} ms)` : ''}`);
+    const st = perfStatus(perf, w.subject);
+    summary(`perf capture of ${String(perf.sha).slice(0, 12)}: ${perf.status}; ${st.description}`);
+    // Routine results are published from the capture alone. The model is woken only to explain a regression.
+    if (!st.regressed) {
+      writeFileSync(outFile, JSON.stringify(perfReport(perf, w.subject), null, 2));
+      return record('result', 0);
+    }
   }
+
+  // Windows-lane agents run on the workstation, and spec context is the project's word: only what
+  // project members and the factory wrote.
+  const projectOnly = (w.lane ?? ROSTER[agent]?.lane) === 'windows' || contextRole === 'spec';
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, projectOnly, contextRole });
+  const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
+  const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
   // Windows command line (~32 K characters).
   const r = spawnSync(process.env.CLAUDE_BIN ?? 'claude', claudeArgs, { cwd: ROOT, env, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
-  if (r.error) throw r.error;
-  const { final } = finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') });
-  summary(`${agent} finished (hop ${w.hop}); est. cost $${final.total_cost_usd ?? '?'}`);
+  if (r.error) { record('failed', 0); throw r.error; }
+  try { finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') }); }
+  catch (e) { record('failed', 1, r.stdout); throw e; }
+  record('result', 1, r.stdout);
 }
 
 /**
@@ -270,19 +352,64 @@ export function extractStructured(output) {
   try { return JSON.parse(fenced ? fenced[1] : text); } catch { throw new Error('agent returned no structured output'); }
 }
 
+/**
+ * The result as the trusted (default-branch) schema accepts it. Fields the default branch does not know
+ * yet are dropped with a warning rather than failing the run: consumers roll out before producers.
+ */
+function acceptResult(agent, result, verb) {
+  const schema = readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`));
+  const { value, stripped } = stripUnknown(schema, result);
+  if (stripped.length) console.error(`::warning::${agent} emitted fields this schema does not know; ignored: ${stripped.join(', ')}`);
+  const errors = validate(schema, value);
+  if (errors.length) throw new Error(`refusing to ${verb} invalid output:\n${errors.join('\n')}`);
+  return value;
+}
+
+/**
+ * A result is for the commit its agent checked out. If the PR has moved on (or closed) since, the result
+ * describes code that is no longer there: do not act on it. `ownPush` is the commit this apply job just
+ * pushed for the same run, which moves the head legitimately.
+ */
+export async function staleReason(gh, subject, ownPush) {
+  if (subject?.type !== 'pr') return null;
+  const live = await gh.req('GET', `/repos/{repo}/pulls/${subject.number}`);
+  if (live.state !== 'open') return `pull request #${subject.number} is ${live.state}`;
+  if (!subject.headSha) return null;   // a wake from before commits were pinned: nothing to compare
+  const heads = [subject.headSha, ownPush].filter(Boolean);
+  if (!heads.includes(live.head?.sha)) return `pull request #${subject.number} moved from ${String(subject.headSha).slice(0, 12)} to ${String(live.head?.sha).slice(0, 12)} while the agent ran`;
+  return null;
+}
+
 async function cmdApply(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
-  const result = readJson(a.result ?? 'result.json');
-  const errors = validate(readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`)), result);
-  if (errors.length) throw new Error(`refusing to apply invalid output:\n${errors.join('\n')}`);
+  const resultPath = String(a.result ?? 'result.json');
+  const outDir = dirname(resultPath) || '.';
+  const dry = Boolean(a['dry-run']);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+  const ctxBase = { hop: w.hop, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
+
+  const stopFile = join(outDir, 'stop.json');
+  if (!existsSync(resultPath) && existsSync(stopFile)) {
+    const effects = stopEffects(agent, readJson(stopFile), ctxBase);
+    if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
+    await execute(client(), effects);
+    summary(`${agent} was stopped before starting; said why on the thread`);
+    return;
+  }
+
+  const result = acceptResult(agent, readJson(resultPath), 'apply');
   // perf.json is written by the factory before perf-sentinel runs; the agent cannot write it.
-  const perfFile = join(dirname(String(a.result ?? 'result.json')) || '.', 'perf.json');
+  const perfFile = join(outDir, 'perf.json');
   const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
-  const effects = planEffects(agent, result, { hop: w.hop, subject: w.subject, data: w.data, perf, runUrl, defaultBranch: a.base ?? 'main' });
-  if (a['dry-run']) { console.log(JSON.stringify(effects, null, 2)); return; }
+  // pushed.json is written by `push` in this job when it pushed the agent's commits.
+  const pushedFile = join(outDir, 'pushed.json');
+  const pushed = existsSync(pushedFile) ? readJson(pushedFile) : null;
+  const effects = planEffects(agent, result, { ...ctxBase, perf, pushed: dry ? undefined : Boolean(pushed) });
+  if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
   const gh = client();
+  const stale = await staleReason(gh, w.subject, pushed?.sha);
+  if (stale) { summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`); return; }
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
@@ -302,7 +429,9 @@ const git = (args, opts = {}) => {
 function cmdBundle(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
-  const result = readJson(a.result ?? 'result.json');
+  const resultPath = String(a.result ?? 'result.json');
+  if (!existsSync(resultPath)) { summary(`${agent}: no result, nothing to bundle`); return; }
+  const result = readJson(resultPath);
   const plan = pushPlan(agent, result, w.subject);
   const out = String(a.out ?? 'branch.bundle');
   if (!plan) { summary(`${agent}: nothing to push`); return; }
@@ -316,21 +445,25 @@ function cmdBundle(a) {
  * Apply job (trusted checkout): push an agent's branch. The branch is recomputed here from the
  * agent's validated result, never taken from the agent's workspace.
  */
-function cmdPush(a) {
+async function cmdPush(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
-  const result = readJson(a.result ?? 'result.json');
-  const errors = validate(readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`)), result);
-  if (errors.length) throw new Error(`refusing to push for invalid output:\n${errors.join('\n')}`);
+  const resultPath = String(a.result ?? 'result.json');
+  const result = acceptResult(agent, readJson(resultPath), 'push for');
   const plan = pushPlan(agent, result, w.subject);
   if (!plan) { summary(`${agent}: no branch to push`); return; }
+  // Commits made on a PR's head only go out if that head is still the one the agent started from.
+  const stale = await staleReason(client(), w.subject);
+  if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
   const bundle = String(a.bundle ?? 'branch.bundle');
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
   // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
   const fastForwardOnly = plan.local === plan.remote && w.subject?.type === 'pr';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
-  summary(`${agent}: pushed ${plan.remote}`);
+  const sha = git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
+  writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
+  summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
 
 async function cmdDispatch(a) {
