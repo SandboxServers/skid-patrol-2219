@@ -1,13 +1,20 @@
 {
-  "id": "M0",
-  "name": "Research and rights",
-  "gate": "Story bible and names locked.",
+  "id": "M1",
+  "name": "Cockpit prototype",
+  "gate": "A blind five-person playtest of the packaged E1M01 build: four understand the objective without coaching, three finish within three attempts, three take another run unprompted, and everyone can retry without restarting the game.",
   "focus": [
-    "Play all 60 TD2192 missions; log weapons, enemies and objectives as feel reference (docs/research/)",
-    "Write the series bible: world, cast, episode outlines (docs/story/)",
-    "Grow docs/originality/denylist.json as research turns up names and phrases",
-    "Harness and factory: plugin skeleton, CLAUDE.md, triage, spec-writer and code-reviewer agents live",
-    "Workstation: UE 5.9, VS, clang-format, Linux toolchain"
+    "One packaged Win64 Development build: E1M01 Right of Way, a 60-90 s Harborline intercept that boots straight into play, can be won and lost, and retries with one input",
+    "Make one patrol skid feel good on a dock before anything else: heading, momentum, wall slides, boost-drift, reset",
+    "Compare Classic and Modern controls on the same course; pick the default from observation",
+    "Frame-rate independent simulation: movement and weapon cadence agree at 30/60/120/144 FPS",
+    "Work the issues in docs/milestones/M1.md in order; open the next only when the previous merges"
   ],
-  "next": { "id": "M1", "name": "Cockpit prototype", "gate": "A blind playtest says it feels like TD2192." }
+  "defer": ["hangar hub", "persistent campaign", "wingmen", "enemy roles beyond the practice drone and the courier", "PCG districts", "Classic video filter", "adaptive score", "platforms other than Win64"],
+  "playtest_question": "Does a first-time player try the other route, or deliberately improve a turn, on their second attempt?",
+  "m0_outstanding": [
+    "Play TD2192's missions and log weapons, enemies and objectives as feel reference (docs/research/)",
+    "Series bible: world, cast, episode outlines (docs/story/)",
+    "Grow docs/originality/denylist.json as research turns up names and phrases"
+  ],
+  "next": { "id": "M2", "name": "Episode 1 vertical slice" }
 }
