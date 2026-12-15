@@ -4,6 +4,7 @@
 #include "SkidPatrolCameraManager.h"
 #include "SkidPatrolGameMode.h"
 #include "SkidPawn.h"
+#include "SkidHoverMovementComponent.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "EnhancedActionKeyMapping.h"
@@ -15,6 +16,7 @@
 #include "InputCoreTypes.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
+#include "Camera/PlayerCameraManager.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSkidControls, Log, All);
 
@@ -29,6 +31,11 @@ namespace
 		Action->AccumulationBehavior = EInputActionAccumulationBehavior::Cumulative;
 		return Action;
 	}
+
+	const TCHAR* SchemeName(ESkidControlScheme Scheme)
+	{
+		return Scheme == ESkidControlScheme::Classic ? TEXT("Classic") : TEXT("Modern");
+	}
 }
 
 ASkidPatrolPlayerController::ASkidPatrolPlayerController()
@@ -37,7 +44,7 @@ ASkidPatrolPlayerController::ASkidPatrolPlayerController()
 	bShowMouseCursor = true;
 }
 
-void ASkidPatrolPlayerController::BuildClassicInput()
+void ASkidPatrolPlayerController::BuildInput()
 {
 	if (bInputBuilt)
 	{
@@ -47,10 +54,14 @@ void ASkidPatrolPlayerController::BuildClassicInput()
 
 	ThrottleAction = NewInputAction(this, EInputActionValueType::Axis1D);
 	SteerAction = NewInputAction(this, EInputActionValueType::Axis1D);
+	MoveAction = NewInputAction(this, EInputActionValueType::Axis2D);
+	AimStickAction = NewInputAction(this, EInputActionValueType::Axis2D);
 	BoostAction = NewInputAction(this, EInputActionValueType::Boolean);
 	ResetAction = NewInputAction(this, EInputActionValueType::Boolean);
 	QuitAction = NewInputAction(this, EInputActionValueType::Boolean);
+	ToggleSchemeAction = NewInputAction(this, EInputActionValueType::Boolean);
 
+	// Classic: rotate-and-thrust.
 	ClassicContext = NewObject<UInputMappingContext>(this);
 
 	// Throttle: W forward, S reverse. Holding both sums to zero.
@@ -63,9 +74,32 @@ void ASkidPatrolPlayerController::BuildClassicInput()
 
 	ClassicContext->MapKey(BoostAction, EKeys::LeftShift);
 
-	// Reset and quit fire once per press, never while held.
+	// Reset, quit and scheme fire once per press, never while held.
 	ClassicContext->MapKey(ResetAction, EKeys::R).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+
+	// Modern: WASD or left stick gives camera-relative intent. The right stick aims. The mouse aims by cursor ray.
+	// The dead zone is applied in code (FSkidModernControls::ShapeMoveIntent), so the stick has no modifier.
+	ModernContext = NewObject<UInputMappingContext>(this);
+
+	// W is +Y in camera space: the 1D key value is swizzled onto Y. S negates it. D is +X; A negates it.
+	ModernContext->MapKey(MoveAction, EKeys::W).Modifiers.Add(NewObject<UInputModifierSwizzleAxis>(ModernContext));
+	// MapKey appends a new mapping on every call, so S keeps one reference and gets both modifiers, swizzle first, then negate: (0,-1).
+	FEnhancedActionKeyMapping& BackMapping = ModernContext->MapKey(MoveAction, EKeys::S);
+	BackMapping.Modifiers.Add(NewObject<UInputModifierSwizzleAxis>(ModernContext));
+	BackMapping.Modifiers.Add(NewObject<UInputModifierNegate>(ModernContext));
+	ModernContext->MapKey(MoveAction, EKeys::D);
+	ModernContext->MapKey(MoveAction, EKeys::A).Modifiers.Add(NewObject<UInputModifierNegate>(ModernContext));
+	ModernContext->MapKey(MoveAction, EKeys::Gamepad_Left2D);
+	ModernContext->MapKey(AimStickAction, EKeys::Gamepad_Right2D);
+
+	ModernContext->MapKey(BoostAction, EKeys::LeftShift);
+	ModernContext->MapKey(ResetAction, EKeys::R).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 }
 
 void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* EnhancedInput)
@@ -74,15 +108,18 @@ void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* Enhan
 	{
 		return;
 	}
-	BuildClassicInput();
+	BuildInput();
 	BoundInputComponent = EnhancedInput;
 
-	// Polled values: BindActionValue is idempotent per action, so each action keeps one binding.
+	// Polled values: each action is bound once, whatever the scheme, so the contexts never stack bindings.
 	EnhancedInput->BindActionValue(ThrottleAction);
 	EnhancedInput->BindActionValue(SteerAction);
+	EnhancedInput->BindActionValue(MoveAction);
+	EnhancedInput->BindActionValue(AimStickAction);
 	EnhancedInput->BindActionValue(BoostAction);
 	EnhancedInput->BindAction(ResetAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnResetPressed);
 	EnhancedInput->BindAction(QuitAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnQuitPressed);
+	EnhancedInput->BindAction(ToggleSchemeAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnToggleSchemePressed);
 }
 
 void ASkidPatrolPlayerController::SetupInputComponent()
@@ -94,41 +131,217 @@ void ASkidPatrolPlayerController::SetupInputComponent()
 void ASkidPatrolPlayerController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
-	BuildClassicInput();
+	BuildInput();
 	BindSkidActions(Cast<UEnhancedInputComponent>(InputComponent));
 
-	if (GetActiveScheme() != ESkidControlScheme::Classic)
+	if (!bSettingsBound)
 	{
-		UE_LOG(LogSkidControls, Log, TEXT("Modern bindings arrive in issue 3; no mapping context added."));
+		GetMutableDefault<USkidPatrolSettings>()->OnControlSchemeChanged.AddUObject(this, &ASkidPatrolPlayerController::OnSettingsSchemeChanged);
+		bSettingsBound = true;
+	}
+
+	// Input is sampled in PlayerTick; the movement component must run after that, so the frame's input is current.
+	if (ASkidPawn* Skid = Cast<ASkidPawn>(InPawn))
+	{
+		Skid->GetSkidMovement()->AddTickPrerequisiteActor(this);
+	}
+
+	// Remove first, inside ApplyContextFor, so re-possession never stacks a context.
+	ApplyContextFor(GetActiveScheme());
+}
+
+void ASkidPatrolPlayerController::OnUnPossess()
+{
+	if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
+	{
+		Skid->GetSkidMovement()->RemoveTickPrerequisiteActor(this);
+	}
+	Super::OnUnPossess();
+}
+
+void ASkidPatrolPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (bSettingsBound)
+	{
+		GetMutableDefault<USkidPatrolSettings>()->OnControlSchemeChanged.RemoveAll(this);
+		bSettingsBound = false;
+	}
+	Super::EndPlay(EndPlayReason);
+}
+
+void ASkidPatrolPlayerController::ApplyContextFor(ESkidControlScheme Scheme)
+{
+	AppliedScheme = Scheme;
+	bContextApplied = false;
+	if (!ClassicContext || !ModernContext)
+	{
+		return;
+	}
+	const ULocalPlayer* LocalPlayer = GetLocalPlayer();
+	UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer ? LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>() : nullptr;
+	if (!Subsystem)
+	{
 		return;
 	}
 
-	if (!ClassicContext)
+	// Both contexts out, one in. Forced immediately, and held keys are rebuilt from device state, so a key held
+	// across the switch acts on its new meaning straight away.
+	FModifyContextOptions Options;
+	Options.bForceImmediately = true;
+	Options.bIgnoreAllPressedKeysUntilRelease = false;
+	Subsystem->RemoveMappingContext(ClassicContext, Options);
+	Subsystem->RemoveMappingContext(ModernContext, Options);
+	Subsystem->AddMappingContext(Scheme == ESkidControlScheme::Classic ? ClassicContext : ModernContext, 0, Options);
+	bContextApplied = true;
+}
+
+void ASkidPatrolPlayerController::SetControlScheme(ESkidControlScheme NewScheme)
+{
+	// The choice is always stored, so it applies at possession even when stored before the input exists.
+	RuntimeScheme = NewScheme;
+	if (!bInputBuilt || (bContextApplied && NewScheme == AppliedScheme))
 	{
 		return;
 	}
 
-	if (const ULocalPlayer* LocalPlayer = GetLocalPlayer())
+	ApplyContextFor(NewScheme);
+
+	// Velocity, heading, position and the boost cap stay. Only the held input is cleared; the next frame samples the new scheme.
+	if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
 	{
-		if (UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
-		{
-			// Remove first so re-possession never stacks the context.
-			Subsystem->RemoveMappingContext(ClassicContext);
-			Subsystem->AddMappingContext(ClassicContext, 0);
-		}
+		Skid->GetSkidMovement()->ClearHeldInput();
 	}
+	Aim.Hold();
+	++SchemeSwitchCount;
+	UE_LOG(LogSkidControls, Log, TEXT("Control scheme: %s (switch %d)"), SchemeName(NewScheme), SchemeSwitchCount);
+}
+
+void ASkidPatrolPlayerController::ToggleControlScheme()
+{
+	SetControlScheme(GetActiveScheme() == ESkidControlScheme::Classic ? ESkidControlScheme::Modern : ESkidControlScheme::Classic);
+}
+
+void ASkidPatrolPlayerController::OnToggleSchemePressed()
+{
+	ToggleControlScheme();
+}
+
+void ASkidPatrolPlayerController::OnSettingsSchemeChanged(ESkidControlScheme NewScheme)
+{
+	SetControlScheme(NewScheme);
+}
+
+ESkidControlScheme ASkidPatrolPlayerController::GetActiveScheme() const
+{
+	if (RuntimeScheme.IsSet())
+	{
+		return RuntimeScheme.GetValue();
+	}
+	const ASkidPatrolGameMode* Mode = GetSkidGameMode();
+	return Mode ? Mode->GetEffectiveControlScheme() : USkidPatrolSettings::Get().ControlScheme;
+}
+
+bool ASkidPatrolPlayerController::IsCourseOverrideActive() const
+{
+	const ASkidPatrolGameMode* Mode = GetSkidGameMode();
+	return !RuntimeScheme.IsSet() && Mode && Mode->bOverrideControlScheme;
+}
+
+const ASkidPatrolGameMode* ASkidPatrolPlayerController::GetSkidGameMode() const
+{
+	const ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr;
+	return Mode ? Mode : GetDefault<ASkidPatrolGameMode>();
+}
+
+const UInputMappingContext* ASkidPatrolPlayerController::GetActiveContext() const
+{
+	if (!bContextApplied)
+	{
+		return nullptr;
+	}
+	return AppliedScheme == ESkidControlScheme::Classic ? ClassicContext.Get() : ModernContext.Get();
+}
+
+FSkidFrameInput ASkidPatrolPlayerController::SampleFrameInput() const
+{
+	FSkidFrameInput In;
+	In.Throttle = ReadAxis(ThrottleAction);
+	In.Steer = ReadAxis(SteerAction);
+	In.Move = ReadAxis2D(MoveAction);
+	In.AimStick = ReadAxis2D(AimStickAction);
+	In.bBoost = ReadButton(BoostAction);
+	In.CameraYawDeg = PlayerCameraManager ? PlayerCameraManager->GetCameraRotation().Yaw : 0.f;
+
+	FVector Origin = FVector::ZeroVector;
+	FVector Dir = FVector(1.f, 0.f, 0.f);
+	In.bCursorValid = DeprojectMousePositionToWorld(Origin, Dir);
+	In.CursorOrigin = Origin;
+	In.CursorDir = Dir;
+	float MouseX = 0.f;
+	float MouseY = 0.f;
+	if (GetMousePosition(MouseX, MouseY))
+	{
+		In.CursorScreen = FVector2D(MouseX, MouseY);
+	}
+	return In;
 }
 
 void ASkidPatrolPlayerController::PlayerTick(float DeltaTime)
 {
 	Super::PlayerTick(DeltaTime);
+	ApplyFrameInput(SampleFrameInput());
+}
 
+void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& In)
+{
 	ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn());
 	if (!Skid)
 	{
 		return;
 	}
-	Skid->SetSkidInput(ReadAxis(ThrottleAction), ReadAxis(SteerAction), ReadButton(BoostAction));
+
+	if (GetActiveScheme() == ESkidControlScheme::Modern)
+	{
+		// Camera-relative intent. Aim never enters this call.
+		const FVector2D Intent = FSkidModernControls::CameraToWorld(FSkidModernControls::ShapeMoveIntent(In.Move), In.CameraYawDeg);
+		Skid->SetModernInput(Intent, In.bBoost);
+	}
+	else
+	{
+		Skid->SetSkidInput(In.Throttle, In.Steer, In.bBoost);
+	}
+
+	// The last device to move wins. A stick outside its dead zone takes aim and the mouse stops being the source. A
+	// cursor that moved takes aim back. While the mouse is the source its ray is re-evaluated every frame, because the
+	// camera moves under a fixed cursor. A resting cursor never overwrites a held stick aim, so a stick returning to
+	// centre holds its last value even with the mouse inside the window.
+	USkidHoverMovementComponent* Move = Skid->GetSkidMovement();
+	const FVector SkidLocation = Skid->GetActorLocation();
+	const FVector2D SkidXY(SkidLocation.X, SkidLocation.Y);
+
+	bool bCursorMoved = false;
+	if (In.bCursorValid)
+	{
+		bCursorMoved = !LastCursorScreen.IsSet() || !LastCursorScreen.GetValue().Equals(In.CursorScreen, 0.5);
+		LastCursorScreen = In.CursorScreen;
+	}
+
+	if (In.AimStick.Size() > FSkidModernControls::StickDeadZone)
+	{
+		bMouseAimActive = false;
+		Aim.UpdateFromStick(In.AimStick, SkidXY);
+	}
+	else
+	{
+		if (bCursorMoved)
+		{
+			bMouseAimActive = true;
+		}
+		if (bMouseAimActive)
+		{
+			Aim.UpdateFromCursor(In.bCursorValid, In.CursorOrigin, In.CursorDir, Move->GetHoverZ(), SkidXY);
+		}
+	}
 }
 
 void ASkidPatrolPlayerController::OnResetPressed()
@@ -146,7 +359,7 @@ void ASkidPatrolPlayerController::OnQuitPressed()
 
 TArray<UInputAction*> ASkidPatrolPlayerController::GetSkidActions() const
 {
-	return { ThrottleAction, SteerAction, BoostAction, ResetAction, QuitAction };
+	return {ThrottleAction, SteerAction, MoveAction, AimStickAction, BoostAction, ResetAction, QuitAction, ToggleSchemeAction};
 }
 
 int32 ASkidPatrolPlayerController::CountBindingsFor(const UInputAction* Action) const
@@ -171,28 +384,16 @@ int32 ASkidPatrolPlayerController::CountBindingsFor(const UInputAction* Action) 
 
 int32 ASkidPatrolPlayerController::CountActiveMappingContexts() const
 {
-	if (!ClassicContext)
+	const ULocalPlayer* LocalPlayer = GetLocalPlayer();
+	const UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer ? LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>() : nullptr;
+	if (!Subsystem)
 	{
 		return 0;
 	}
-	if (const ULocalPlayer* LocalPlayer = GetLocalPlayer())
-	{
-		if (const UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
-		{
-			return Subsystem->HasMappingContext(ClassicContext) ? 1 : 0;
-		}
-	}
-	return 0;
-}
-
-ESkidControlScheme ASkidPatrolPlayerController::GetActiveScheme() const
-{
-	const ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr;
-	if (!Mode)
-	{
-		Mode = GetDefault<ASkidPatrolGameMode>();
-	}
-	return Mode->GetEffectiveControlScheme();
+	int32 Count = 0;
+	Count += (ClassicContext && Subsystem->HasMappingContext(ClassicContext)) ? 1 : 0;
+	Count += (ModernContext && Subsystem->HasMappingContext(ModernContext)) ? 1 : 0;
+	return Count;
 }
 
 float ASkidPatrolPlayerController::ReadAxis(const UInputAction* Action) const
@@ -210,6 +411,23 @@ float ASkidPatrolPlayerController::ReadAxis(const UInputAction* Action) const
 		}
 	}
 	return 0.f;
+}
+
+FVector2D ASkidPatrolPlayerController::ReadAxis2D(const UInputAction* Action) const
+{
+	const UEnhancedInputComponent* EnhancedInput = BoundInputComponent.Get();
+	if (!EnhancedInput || !Action)
+	{
+		return FVector2D::ZeroVector;
+	}
+	for (const FEnhancedInputActionValueBinding& Binding : EnhancedInput->GetActionValueBindings())
+	{
+		if (Binding.GetAction() == Action)
+		{
+			return Binding.GetValue().Get<FVector2D>();
+		}
+	}
+	return FVector2D::ZeroVector;
 }
 
 bool ASkidPatrolPlayerController::ReadButton(const UInputAction* Action) const
