@@ -214,7 +214,8 @@ namespace SkidPatrolCourseTest
 			TInlineComponentArray<UStaticMeshComponent*> CopyComps(Copy);
 			for (const UStaticMeshComponent* Comp : MeshComps)
 			{
-				const bool bPresent = CopyComps.ContainsByPredicate([Comp](const UStaticMeshComponent* C) { return C->GetFName() == Comp->GetFName(); });
+				const bool bPresent = CopyComps.ContainsByPredicate([Comp](const UStaticMeshComponent* C)
+					{ return C->GetFName() == Comp->GetFName(); });
 				if (bPresent || !Copy->GetRootComponent())
 				{
 					continue;
@@ -291,9 +292,9 @@ bool FCourseMapPossession::RunTest(const FString& Parameters)
 
 	TestTrue(TEXT("skid spawns at the PlayerStart"), FVector2D::Distance(FVector2D(Skid->GetActorLocation()), FVector2D(StartLocation)) < 1.f);
 	TestTrue(TEXT("skid sits on the hover plane"), FMath::IsNearlyEqual(Skid->GetActorLocation().Z, HoverZ, 0.01f));
-	if (HoverZ - StartLocation.Z > 0.5f)
+	if (FMath::Abs(HoverZ - StartLocation.Z) > 0.5f)
 	{
-		AddWarning(FString::Printf(TEXT("Map note: PlayerStart Z %.1f is too low for a 100 cm sphere; hover Z was lifted to %.1f."), StartLocation.Z, HoverZ));
+		AddError(FString::Printf(TEXT("MAP DEFECT: PlayerStart Z %.1f is below the hover Z %.1f the movement component expects; it would be lifted at spawn."), StartLocation.Z, HoverZ));
 	}
 
 	FCollisionQueryParams IgnoreSkid(NAME_None, false, Skid);
@@ -325,11 +326,11 @@ bool FCourseMapPossession::RunTest(const FString& Parameters)
 		float DistToContact = 0.f;
 		if (!FindApproach(*W.World, *Target, HoverZ, Start, Dir, DistToContact))
 		{
-			// The brief says to report map collision defects, never patch the map in this issue, so this is
-			// a loud warning with the numbers a content fix needs, not a failure of the skid code.
+			// A barrier that does not stop a skid is a map defect and fails the test; the message keeps
+			// the numbers a content fix needs.
 			FVector Origin, Extent;
 			Target->GetActorBounds(false, Origin, Extent);
-			AddWarning(FString::Printf(TEXT("MAP DEFECT: %s does not stop a skid. It spans Z %.0f to %.0f cm; the skid's sphere spans Z %.0f to %.0f cm at hover Z %.0f."),
+			AddError(FString::Printf(TEXT("MAP DEFECT: %s does not stop a skid. It spans Z %.0f to %.0f cm; the skid's sphere spans Z %.0f to %.0f cm at hover Z %.0f."),
 				*Label, Origin.Z - Extent.Z, Origin.Z + Extent.Z, HoverZ - SkidRadius, HoverZ + SkidRadius, HoverZ));
 			return;
 		}
