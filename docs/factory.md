@@ -103,7 +103,13 @@ An implementer that reports `ready` but pushed no commits gets a "Blocked" comme
 
 ## Run telemetry
 
-Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (`result`, `stopped` or `failed`), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. Summing it per merged issue is not automated yet.
+Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (`result`, `stopped` or `failed`), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. The apply job folds each `run.json` into a scorecard (below).
+
+### Scorecards
+
+While an issue or PR is open the apply job only adds each run (stopped ones too) to a ledger kept in one hidden comment: nothing to read, no notification noise. When the issue closes or the PR merges or closes, the route job rewrites that comment as the final "## Scorecard" roll-up. It holds a table per agent and model/effort (runs, model calls, estimated cost, agent time, turns, cache hit, failures) and process facts GitHub already knows: open time, wait for approval, commits and how many were human, factory reviews, fix runs and diff size. The comment also carries the raw ledger as a hidden JSON block, so the record outlives artifact retention and each run is counted once.
+
+For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
 ## Fix rounds escalate
 
@@ -227,4 +233,4 @@ Tests: `npm test` covers routing, hops, gates, effects, push targets, schemas, g
 
 ## The review-fix loop for human branches
 
-Label a pull request `factory:autofix` and the factory treats its branch like its own: when a reviewer blocks it, the **review-fixer** (sonnet, medium, Windows lane) fixes the blocking points, the factory pushes to that branch, and the reviewers look again. The human is pinged (the ready ping) only once every lens status and Factory CI pass on the same commit. Without the label, human branches are untouched. The factory never pushes `main`, forks, or unlabelled branches; five agent hops halt the thread (`factory:halted`) and ping you. The label is read live on each wake, so removing it stops the loop.
+The factory fixes human pull requests too, by default for authorized authors: the logins in `FACTORY_AUTOFIX_USERS`, or, when that is unset, `FACTORY_REVIEWERS` (today, you). When a reviewer blocks such a PR, the **review-fixer** (sonnet, medium, Windows lane) fixes the blocking points, the factory pushes to that branch, and the reviewers look again. The human is pinged (the ready ping) only once every lens status and Factory CI pass on the same commit. **Opt out** by labelling the PR `factory:no-autofix`: nothing is pushed to its branch and a blocking review waits for you (this also stops fixes on `factory/` branches). Anyone else's PR is untouched unless someone with triage rights adds `factory:autofix`. The factory never pushes `main` or forks; five agent hops halt the thread (`factory:halted`) and ping you. Labels and author are read live on each wake, so changing them stops or starts the loop. The same switch lets test-engineer and build-doctor commit to the branch itself instead of opening a `factory/pr-<n>-*` PR.

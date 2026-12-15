@@ -1,7 +1,7 @@
 // Turn an agent's validated structured output into GitHub effects.
 // Pure: returns a list of effects; github.mjs executes them. Agents never hold write tokens.
 
-import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS } from './config.mjs';
+import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
 import { marker } from './hop.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
@@ -54,7 +54,7 @@ export function pushPlan(agent, out, subject = {}) {
   } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
     if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
     local = subject.headRef;
-    remote = isFactoryBranch(local) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
+    remote = (isFactoryBranch(local) && subject.noAutofix !== true) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
   }
   if (!local || !remote) return null;
   const optedIn = subject.autofix === true && local === remote && isBranchName(remote) && !PROTECTED_BRANCHES.has(remote);
@@ -77,7 +77,7 @@ const afterReview = (ok, autoFix) => ok
 
 function reviewChanges(ctx, reviewer, comments) {
   const s = ctx.subject;
-  if (s.type !== 'pr' || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
+  if (s.type !== 'pr' || s.noAutofix === true || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
   const cap = (t, n) => String(t ?? '').slice(0, n);
   return [{
     op: 'dispatch', type: 'review.changes',
@@ -280,6 +280,7 @@ export function planEffects(agent, out, ctx) {
         body: say(`${out.summary_markdown}${contractNote(out.contract)}`, ...afterReview(pass, reviewFix(ctx))),
         comments: out.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: `${c.blocking ? '**Blocking:** ' : ''}${c.body}${c.lenses?.length ? `\n\n<sub>Found by: ${c.lenses.map((l) => LENS_NAMES[l] ?? l).join(', ')}</sub>` : ''}` })),
       });
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking comments.' });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking comments' : 'Blocking review comments open', targetUrl: ctx.runUrl });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.comments.filter((c) => c.blocking)]));
       break;
@@ -292,6 +293,7 @@ export function planEffects(agent, out, ctx) {
         body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}`, ...afterReview(pass, reviewFix(ctx))),
         comments: out.findings.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}` })),
       });
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest originality review passes.' });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.originality, state: pass ? 'success' : 'failure', description: pass ? 'Original' : 'A beat reads as a copy', targetUrl: ctx.runUrl });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.findings.map((f) => ({ path: f.path, line: f.line, body: `Too close to: ${f.too_close_to}. ${f.why} Try instead: ${f.suggestion}` }))]));
       break;

@@ -22,9 +22,11 @@ import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTER
 import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, PERF_PATHS } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, PERF_PATHS, autofixOn } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
+import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { renderReport } from './lib/scorecard.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -72,6 +74,8 @@ async function cmdRoute(a) {
   // Approval needs the contract it approves: find the brief and plan now, pin them below.
   const approving = event === 'issues' && payload.action === 'labeled' && payload.label?.name === LABELS.specApproved && classifySender(payload.sender) === 'human';
   const spec = approving && gh ? findSpec(await issueContext(gh, payload.issue.number)) : undefined;
+  // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
+  if (gh) await finalizeOnClose(gh, event, payload);
   const decision = route(event, payload, { files, pr, spec });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
@@ -145,7 +149,8 @@ async function prInfo(gh, number) {
       agent: parseMarkers(p.body ?? '')[0]?.agent ?? null,
       open: p.state === 'open',
       halted: (p.labels ?? []).some((l) => l.name === LABELS.halted),
-      autofix: (p.labels ?? []).some((l) => l.name === LABELS.autofix),
+      autofix: autofixOn({ labels: (p.labels ?? []).map((l) => l.name), author: p.user?.login }),
+      noAutofix: (p.labels ?? []).some((l) => l.name === LABELS.noAutofix),
       headRef: p.head?.ref,
       headSha: p.head?.sha,
       // Hop markers in a PR body can be forged; the head repository cannot.
@@ -199,7 +204,7 @@ export function telemetry({ agent, w, model, effort, started, stdout, outcome, m
   return {
     agent, model, effort, lane: w.lane ?? ROSTER[agent]?.lane, hop: w.hop, event: w.event,
     subject: { type: w.subject?.type, number: w.subject?.number ?? null, head_sha: w.subject?.headSha ?? null },
-    checkout_sha: gitHead(), run_id: process.env.GITHUB_RUN_ID ?? null, schema_sha: schemaSha,
+    checkout_sha: gitHead(), run_id: process.env.GITHUB_RUN_ID ?? null, run_attempt: Number(process.env.GITHUB_RUN_ATTEMPT) || null, schema_sha: schemaSha,
     started_at: new Date(started).toISOString(), wall_ms: Date.now() - started, outcome, model_calls: modelCalls,
     num_turns: final.num_turns ?? null, duration_ms: final.duration_ms ?? null, cost_usd: final.total_cost_usd ?? null,
     usage: { input_tokens: u.input_tokens ?? null, output_tokens: u.output_tokens ?? null, cache_read_input_tokens: u.cache_read_input_tokens ?? null, cache_creation_input_tokens: u.cache_creation_input_tokens ?? null },
@@ -410,12 +415,35 @@ export async function staleReason(gh, subject, ownPush) {
   return null;
 }
 
+/** Fold this run's telemetry into the subject's scorecard. Measuring must never fail the job. */
+async function scorecard(gh, subject, outDir) {
+  const f = join(outDir, 'run.json');
+  if (!subject?.number || !existsSync(f)) return;
+  try { await recordRun(gh, subject, readJson(f)); } catch (e) { console.error(`scorecard not updated: ${e.message}`); }
+}
+
+/** `scorecard --pr N | --issue N` publishes one card's roll-up now (it happens on close anyway); `scorecard report [--limit N] [--json]` adds them up for a retro. */
+async function cmdScorecard(a) {
+  const gh = client();
+  if (a._[1] === 'report') {
+    const agg = aggregate(await collect(gh, { limit: a.limit === undefined ? 100 : Number(a.limit) }));
+    console.log(a.json ? JSON.stringify(agg, null, 2) : renderReport(agg));
+    return;
+  }
+  const n = Number(a.pr ?? a.issue);
+  if (!n) throw new Error('usage: scorecard --pr <n> | --issue <n> | report');
+  const body = await finalizeCard(gh, { type: a.pr ? 'pr' : 'issue', number: n });
+  console.log(body ?? `#${n} has no scorecard yet`);
+}
+
 /** Apply job, when the agent left no result: say so on the start comment instead of leaving it `started`. */
 async function cmdFinish(a) {
   const w = parseWake(a);
+  const gh = client();
+  await scorecard(gh, w.subject, String(a.out ?? 'out'));   // a failed run still cost something
   if (!w.start) return;
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
-  await execute(client(), [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
+  await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
 }
 
 async function cmdApply(a) {
@@ -431,7 +459,9 @@ async function cmdApply(a) {
   if (!existsSync(resultPath) && existsSync(stopFile)) {
     const effects = useStartComment(stopEffects(agent, readJson(stopFile), ctxBase), w.start, w.subject?.number, agent, runUrl);
     if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-    await execute(client(), effects);
+    const gh0 = client();
+    await execute(gh0, effects);
+    await scorecard(gh0, w.subject, outDir);
     summary(`${agent} was stopped before starting; said why on the thread`);
     return;
   }
@@ -451,10 +481,12 @@ async function cmdApply(a) {
   if (stale) {
     summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
     if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(agent, `result dropped: ${stale}`, runUrl) }]);
+    await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
   }
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
+  await scorecard(gh, w.subject, outDir);
   // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
   if (w.subject?.type === 'pr' && ['code-reviewer', 'originality-reviewer', 'perf-sentinel'].includes(agent)) {
     const ready = await announceIfReady(gh, w.subject.number, { execute });
@@ -550,7 +582,7 @@ async function cmdLabels() {
   }
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, finish: cmdFinish };
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
