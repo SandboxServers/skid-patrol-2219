@@ -103,7 +103,13 @@ An implementer that reports `ready` but pushed no commits gets a "Blocked" comme
 
 ## Run telemetry
 
-Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (`result`, `stopped` or `failed`), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. Summing it per merged issue is not automated yet.
+Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (`result`, `stopped` or `failed`), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. The apply job folds each `run.json` into a scorecard (below).
+
+### Scorecards
+
+While an issue or PR is open the apply job only adds each run (stopped ones too) to a ledger kept in one hidden comment: nothing to read, no notification noise. When the issue closes or the PR merges or closes, the route job rewrites that comment as the final "## Scorecard" roll-up. It holds a table per agent and model/effort (runs, model calls, estimated cost, agent time, turns, cache hit, failures) and process facts GitHub already knows: open time, wait for approval, commits and how many were human, factory reviews, fix runs and diff size. The comment also carries the raw ledger as a hidden JSON block, so the record outlives artifact retention and each run is counted once.
+
+For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
 ## Fix rounds escalate
 

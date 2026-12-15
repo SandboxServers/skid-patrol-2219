@@ -684,6 +684,28 @@ test('review.changes: an authorized author\'s PR gets a fixer with no label; the
   assert.equal(route('repository_dispatch', payload(5), { pr: info({ autofix: false }), files: [] }).wake.length, 0);
 });
 
+test('scorecard: a run is counted once, rolls up per agent, and survives the comment round trip', async () => {
+  const { runEntry, addRun, parseLedger, summarize, render, aggregate: agg } = await import('../factory/lib/scorecard.mjs');
+  const t = (agent, cost, hop = 1, run_id = '1') => ({ agent, model: 'sonnet', effort: 'high', hop, run_id, outcome: 'result', started_at: '2026-12-14T00:00:00Z', wall_ms: 12000, model_calls: 1, num_turns: 4, cost_usd: cost, usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 700, cache_creation_input_tokens: 200 } });
+  let ledger = { v: 1, runs: [] };
+  ledger = addRun(ledger, runEntry(t('code-reviewer', 0.5)));
+  ledger = addRun(ledger, runEntry(t('code-reviewer', 0.5)));            // the same run delivered twice
+  ledger = addRun(ledger, runEntry(t('test-engineer', 0.25, 2, '2')));
+  assert.equal(ledger.runs.length, 2);
+  const s = summarize(ledger.runs);
+  assert.equal(s.total.cost, 0.75);
+  assert.equal(s.total.cache_hit, 70);
+  assert.equal(s.byAgent[0].agent, 'code-reviewer (sonnet/high)');
+  const body = render({ ledger, subject: { type: 'pr', number: 9 }, facts: { kind: 'pr', created_at: '2026-12-14T00:00:00Z', merged_at: '2026-12-14T06:00:00Z', commits: [{ bot: true }, { bot: false }], reviews: 2, files: 3, additions: 10, deletions: 1 } });
+  assert.match(body, /est\. \$0\.75/);
+  assert.match(body, /Commits \(human\) \| 2 \(1\)/);
+  assert.deepEqual(parseLedger(body).runs, ledger.runs);
+  assert.deepEqual(parseLedger('no card here').runs, []);
+  const a = agg([{ number: 9, kind: 'pr', ledger, facts: { merged_at: 'x', commits: [{ bot: false }] } }]);
+  assert.equal(a.cost_per_merged_pr, 0.75);
+  assert.equal(a.human_commits_per_merged_pr, 1);
+});
+
 test('start comment: the first comment on the subject becomes an edit; no comment still closes it out', async () => {
   const { useStartComment } = await import('../factory/lib/progress.mjs');
   const fx = [{ op: 'comment', issue: 7, body: 'result' }, { op: 'comment', issue: 7, body: 'second' }, { op: 'addLabels', issue: 7, labels: ['x'] }];
