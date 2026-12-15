@@ -11,7 +11,10 @@ import { amendNotice, amendMarker } from '../factory/lib/routes.mjs';
 import { planEffects, stopEffects } from '../factory/lib/effects.mjs';
 import { buildPrompt } from '../factory/lib/prompts.mjs';
 import { canAmendLive, resolveAmendPermissions } from '../factory/lib/github.mjs';
-import { SPEC_READERS } from '../factory/cli.mjs';
+import { SPEC_READERS, amendmentsFor, routeComment } from '../factory/cli.mjs';
+import { issueContext } from '../factory/lib/github.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import {
   findAmendments, findSpec, pinComment, pinMarker, parsePin, resolveContract, sha256,
   AMEND_MAX_CHARS, AMEND_MAX_COUNT,
@@ -33,6 +36,99 @@ const everyone = () => true;
 
 // ---------------------------------------------------------------- Amend: who may amend, and what counts
 
+/** A fake GitHub: the issue, its raw comments, one live permission answer (an object, or an Error to throw). */
+function fakeGh(rawComments, permission) {
+  const calls = [];
+  return {
+    calls,
+    req: async (method, path) => {
+      calls.push(`${method} ${path}`);
+      if (path.includes('/collaborators/')) {
+        if (permission instanceof Error) throw permission;
+        return permission;
+      }
+      if (method === 'POST') return { id: 999 };
+      if (path === '/repos/{repo}/issues/9') return { number: 9, title: 'Intercept', user: { login: 'Cadacious' }, labels: [], body: '', state: 'open' };
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+    paged: async (path) => { calls.push(`PAGED ${path}`); return rawComments; },
+  };
+}
+const raw = (id, login, association, body) => ({ id, body, user: { login, type: 'User' }, author_association: association, created_at: '2026-01-02T00:00:00Z' });
+const lookups = (gh) => gh.calls.filter((c) => c.includes('/collaborators/')).length;
+
+test('SkidPatrol.Factory.Amend.LiveAuthority.Accepted: an owner shown as NONE is accepted when the live permission is admin', async () => {
+  const gh = fakeGh([raw(41, 'Cadacious', 'NONE', '/amend keep the drone slow')], { role_name: 'admin', permission: 'admin' });
+  const found = await amendmentsFor(gh, await issueContext(gh, 9));
+  assert.equal(found.amendments.length, 1);
+  assert.equal(found.amendments[0].id, 41);
+  assert.equal(found.amendments[0].sha256, sha256('/amend keep the drone slow'));
+  assert.equal(lookups(gh), 1, 'one live lookup for the author');
+});
+
+test('SkidPatrol.Factory.Amend.LiveAuthority.Denied: a read, none or failed lookup is ignored with the permission named', async () => {
+  const body = '/amend keep the drone slow';
+  for (const [permission, reason] of [
+    [{ role_name: 'read', permission: 'read' }, 'below triage (permission: read)'],
+    [{ role_name: 'none', permission: 'none' }, 'below triage (permission: none)'],
+    [new Error('rate limited'), 'below triage (permission: unknown)'],
+  ]) {
+    const gh = fakeGh([raw(42, 'rhea-dev', 'NONE', body)], permission);
+    const found = await amendmentsFor(gh, await issueContext(gh, 9));
+    assert.deepEqual(found.amendments, [], reason);
+    assert.equal(found.ignored[0].reason, reason);
+    assert.equal(found.ignored[0].association, 'NONE', 'the association the App saw is recorded');
+    assert.equal(amendNotice({ issue: 9, commentId: 42, allowed: false, reason: found.ignored[0].reason, association: 'NONE' }) !== null, true, 'the notice is posted');
+  }
+});
+
+test('SkidPatrol.Factory.Amend.LiveAuthority.Outsiders: a clear outsider is ignored as not a project member, with no lookup', async () => {
+  const gh = fakeGh([
+    raw(51, 'newcomer', 'CONTRIBUTOR', '/amend a'),
+    raw(52, 'first-timer', 'FIRST_TIMER', '/amend b'),
+    raw(53, 'first-contrib', 'FIRST_TIME_CONTRIBUTOR', '/amend c'),
+    raw(54, 'newcomer', 'CONTRIBUTOR', '/withdraw d'),
+  ], { role_name: 'admin' });
+  const found = await amendmentsFor(gh, await issueContext(gh, 9));
+  assert.deepEqual(found.ignored.map((i) => i.reason), ['not a project member', 'not a project member', 'not a project member']);
+  assert.deepEqual(found.withdrawn, []);
+  assert.equal(lookups(gh), 0, 'zero permission lookups for clear outsiders');
+});
+
+test('SkidPatrol.Factory.Amend.LiveAuthority.Withdraw: a /withdraw from NONE counts only with live triage or higher', async () => {
+  const admin = fakeGh([raw(61, 'Cadacious', 'NONE', '/withdraw the lint rule')], { role_name: 'admin' });
+  assert.deepEqual((await amendmentsFor(admin, await issueContext(admin, 9))).withdrawn, [{ id: 61, author: 'Cadacious' }]);
+  const read = fakeGh([raw(62, 'rhea-dev', 'NONE', '/withdraw the lint rule')], { role_name: 'read', permission: 'read' });
+  assert.deepEqual((await amendmentsFor(read, await issueContext(read, 9))).withdrawn, []);
+});
+
+test('SkidPatrol.Factory.Amend.Notices.PermissionReason: a permission-naming reason still notifies, and names the association', () => {
+  const note = amendNotice({ issue: 9, commentId: 42, allowed: false, reason: 'below triage (permission: read)', association: 'NONE' });
+  assert.ok(note, 'not suppressed by the prefix rule');
+  assert.match(note.body, /was not added to this issue's contract: below triage \(permission: read\) \(App token saw author_association: NONE\)\./);
+  assert.match(note.body, new RegExp(amendMarker('ignored', 42).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(amendNotice({ issue: 9, commentId: 42, allowed: false, reason: 'below triage (permission: unknown)', association: 'NONE', alreadyPosted: true }), null, 'once per comment');
+});
+
+test('SkidPatrol.Factory.Amend.Summary.BothAssociations: the route summary shows the REST-list and the payload association', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'amend-summary-'));
+  const file = join(dir, 'summary.md');
+  const previous = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = file;
+  try {
+    // The REST list says NONE, the webhook payload says OWNER: the two views differ, and the summary shows both.
+    const gh = fakeGh([raw(71, 'Cadacious', 'NONE', '/amend keep it short')], { role_name: 'admin' });
+    const payload = { action: 'created', sender: human, comment: { id: 71, body: '/amend keep it short', user: { login: 'Cadacious' }, author_association: 'OWNER' }, issue: issue(9) };
+    await routeComment(gh, payload, route('issue_comment', payload, { env }));
+    const text = readFileSync(file, 'utf8');
+    assert.match(text, /REST-list association: NONE; payload association: OWNER/);
+    assert.match(text, /accepted/);
+  } finally {
+    if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY; else process.env.GITHUB_STEP_SUMMARY = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('SkidPatrol.Factory.Amend.Authorization: only triage-or-higher project members amend; everyone else is ignored', () => {
   const rows = [
     // [association, canAmend, accepted?, reason when not]
@@ -41,8 +137,10 @@ test('SkidPatrol.Factory.Amend.Authorization: only triage-or-higher project memb
     ['COLLABORATOR', true, true],
     ['MEMBER', false, false, 'below triage'],
     ['CONTRIBUTOR', true, false, 'not a project member'],
-    ['NONE', true, false, 'not a project member'],
+    ['NONE', true, true],
+    ['NONE', false, false, 'below triage'],
     ['FIRST_TIMER', true, false, 'not a project member'],
+    ['FIRST_TIME_CONTRIBUTOR', true, false, 'not a project member'],
   ];
   for (const [association, canAmend, accepted, reason] of rows) {
     const r = findAmendments({ comments: [comment(5, 'someone', association, '/amend keep it short')] }, { canAmend: () => canAmend, bot: BOT });
@@ -90,19 +188,20 @@ test('SkidPatrol.Factory.Amend.PermissionFailsClosed: a lookup error or an unkno
     comment(1, 'rhea-dev', 'MEMBER', '/amend a'),
     comment(2, 'rhea-dev', 'MEMBER', '/amend b'),
     comment(3, 'Cadacious', 'OWNER', '/amend c'),
-    comment(4, 'drive-by', 'NONE', '/amend d'),
+    comment(4, 'newcomer', 'CONTRIBUTOR', '/amend d'),
+    comment(5, 'shown-as-none', 'NONE', '/amend e'),
   ]);
-  assert.equal(calls.length, 2, 'drive-by is not a candidate, and rhea-dev is looked up once');
-  assert.equal(map.get('rhea-dev'), true);
-  assert.equal(map.has('drive-by'), false);
+  assert.equal(calls.length, 3, 'a clear outsider costs no lookup; each other author is looked up once');
+  assert.deepEqual(map.get('rhea-dev'), { allowed: true, permission: 'maintain', role: 'maintain' });
+  assert.equal(map.has('newcomer'), false);
   const failing = await resolveAmendPermissions(throwing, [comment(1, 'rhea-dev', 'MEMBER', '/amend a')]);
-  assert.equal(failing.get('rhea-dev'), false);
+  assert.deepEqual(failing.get('rhea-dev'), { allowed: false, permission: 'unknown', role: null });
 });
 
-test('SkidPatrol.Factory.Amend.Withdraw: a /withdraw comment counts only from a member', () => {
+test('SkidPatrol.Factory.Amend.Withdraw: a /withdraw comment counts only from a clear-outsider-free author with live triage or higher', () => {
   const r = findAmendments({ comments: [
     comment(9, 'Cadacious', 'OWNER', '/withdraw the lint rule'),
-    comment(10, 'drive-by', 'NONE', '/withdraw everything'),
+    comment(10, 'drive-by', 'CONTRIBUTOR', '/withdraw everything'),
   ] }, { canAmend: everyone, bot: BOT });
   assert.deepEqual(r.withdrawn, [{ id: 9, author: 'Cadacious' }]);
   assert.equal(r.amendments.length, 0);

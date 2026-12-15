@@ -164,7 +164,7 @@ Verify is the screenshot and GIF proof on a factory PR, posted before a human is
 
 ## Approved contract
 
-**Amendments.** After a brief and plan are written, a project member with triage or higher can steer the issue with a comment whose first line starts `/amend`. The first line is the command; the text after it, and the rest of the comment, is the amendment. The route job checks the author's association and live collaborator permission (fail closed: any lookup error means not authorised). Comments from bots, outsiders, forks and pull requests are ignored. Amendments are required work only when they are pinned.
+**Amendments.** After a brief and plan are written, a project member with triage or higher can steer the issue with a comment whose first line starts `/amend`. The first line is the command; the text after it, and the rest of the comment, is the amendment. Live collaborator permission decides: the route job looks up the author's permission with the factory App token and accepts only triage or higher (fail closed: any lookup error means not authorised). The comment's `author_association` is not the test, because the App token can see an owner as `NONE`. Association only drops clear outsiders (`CONTRIBUTOR`, `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`) before the lookup. Every ignored comment records the association the App token saw, and the route job summary logs both the REST-list and payload associations. Comments from bots, forks and pull requests are ignored. Amendments are required work only when they are pinned.
 
 - **Pinned at approval.** Adding `spec:approved` pins each accepted amendment by comment id and SHA-256, next to the brief and plan. Later runs get them whole under `## Required amendments (pinned)`. The code-reviewer checks each one as a contract rule with `source: "amendment <id>"`, and an unmet one blocks.
 - **Limits.** At most 10 amendments per issue and 8,000 characters each. Approval is refused, with a comment saying which limit was passed, rather than truncating anything.
@@ -208,7 +208,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 
 ## Safety rails
 
-- **Amendments are trusted only from project members.** `/amend` and `/withdraw` count only from OWNER, MEMBER or COLLABORATOR associations with live triage-or-higher permission. The route job handles `issue_comment` created events only; edits are not routed. A stale or ignored amendment gets a notice and wakes no agent.
+- **Amendments are trusted only from project members.** `/amend` and `/withdraw` count only with live triage-or-higher permission, read from the collaborator permission endpoint. The `author_association` field only drops clear outsiders (`CONTRIBUTOR`, `FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`) and is logged, not trusted, because an owner can show as `NONE`. The route job handles `issue_comment` created events only; edits are not routed. A stale or ignored amendment gets a notice and wakes no agent.
 - **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges.
 - **Hop limit**: a human acting resets the count to 0; after 5 agent steps the thread gets `factory:halted` and stops until a human removes it.
 - **No write tokens in agents**: writes happen only in `apply`, with code from the default branch, after schema validation.
