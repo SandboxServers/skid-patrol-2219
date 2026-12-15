@@ -125,7 +125,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Windows-lane agents read only project voices.** Agents on the workstation (implementers, test-engineer, build-doctor, perf-sentinel, release-captain) are woken only by humans with write access or by the factory. Their prompt leaves out comments from anyone who isn't an owner, member, collaborator or the factory bot. This narrows, but does not close, the injection path: the agent could still fetch the thread itself. If that isn't enough, the options are to keep an allowlist on that lane or to sandbox the runner.
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
 - **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
-- **One chain per thread**: `concurrency` is keyed on the issue or PR.
+- **One run per thread and agent**: the agent and apply jobs carry `concurrency` keyed on the issue or PR and the agent, so runs of one agent on one thread queue in order. There is no workflow-level group: GitHub keeps only one pending run per group and cancels the others, which dropped the `needs-spec` wake when triage added three labels at once.
 - **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
 
 ## Isolating the Windows lane
