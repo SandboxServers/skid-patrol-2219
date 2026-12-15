@@ -339,25 +339,62 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidCaptureRequestParsesValid, "SkidPatrol.Cor
 bool FSkidCaptureRequestParsesValid::RunTest(const FString& Parameters)
 {
 	using namespace SkidCaptureTests;
-	const FString Json = ValidRequest(TEXT(",\"scheme\":\"modern\",\"inputs\":[{\"frame\":3,\"action\":\"throttle.press\"},{\"frame\":5,\"action\":\"move.x\",\"value\":-0.5}],\"clips\":[{\"name\":\"clip-a\",\"criterion\":\"the chase\",\"from_frame\":100,\"to_frame\":220}]"));
+
+	// No scheme, no value on the first input, an unknown top-level key, 3 at_frame shots and 1 at_event shot, 1 clip.
+	const FString Json = FString::Printf(TEXT("{\"map\":\"%s\",\"seed\":1234,\"fixed_fps\":60,\"resolution\":\"1280x720\",\"future_field\":1,")
+											 TEXT("\"inputs\":[{\"frame\":3,\"action\":\"throttle.press\"},{\"frame\":5,\"action\":\"move.x\",\"value\":-0.5}],")
+												 TEXT("\"shots\":[{\"name\":\"shot-a\",\"criterion\":\"skid on the dock\",\"at_frame\":10},")
+													 TEXT("{\"name\":\"shot-b\",\"criterion\":\"the gate\",\"at_frame\":20},")
+														 TEXT("{\"name\":\"shot-c\",\"criterion\":\"the rain\",\"at_frame\":30},")
+															 TEXT("{\"name\":\"shot-d\",\"criterion\":\"the win\",\"at_event\":\"mission.won\"}],")
+																 TEXT("\"clips\":[{\"name\":\"clip-a\",\"criterion\":\"the chase\",\"from_frame\":100,\"to_frame\":220}]}"),
+		TestMapPath);
 	TArray<FString> Errors;
 	const TOptional<FSkidCaptureRequest> Parsed = FSkidCaptureRequest::Parse(Json, Errors);
 	TestTrue(TEXT("a valid request parses"), Parsed.IsSet());
-	TestEqual(TEXT("no errors for a valid request"), Errors.Num(), 0);
+	TestEqual(TEXT("no errors for a valid request, unknown top-level key ignored"), Errors.Num(), 0);
 	if (!Parsed.IsSet())
 	{
 		return true;
 	}
 	const FSkidCaptureRequest& Request = Parsed.GetValue();
 	TestEqual(TEXT("map"), Request.Map, FString(TestMapPath));
-	TestEqual(TEXT("seed"), Request.Seed, 7);
-	TestTrue(TEXT("scheme is modern"), Request.Scheme == ESkidCaptureScheme::Modern);
+	TestEqual(TEXT("seed"), Request.Seed, 1234);
+	TestTrue(TEXT("scheme defaults to classic when omitted"), Request.Scheme == ESkidCaptureScheme::Classic);
+
 	TestEqual(TEXT("two inputs"), Request.Inputs.Num(), 2);
-	TestTrue(TEXT("second input is move.x"), Request.Inputs.Num() == 2 && Request.Inputs[1].Action == ESkidCaptureAction::MoveX);
-	TestTrue(TEXT("move value kept"), Request.Inputs.Num() == 2 && FMath::IsNearlyEqual(Request.Inputs[1].Value, -0.5f));
+	if (Request.Inputs.Num() == 2)
+	{
+		TestTrue(TEXT("first input is throttle.press, request order kept"), Request.Inputs[0].Action == ESkidCaptureAction::ThrottlePress && Request.Inputs[0].Frame == 3);
+		TestTrue(TEXT("value defaults to 1 when omitted"), FMath::IsNearlyEqual(Request.Inputs[0].Value, 1.f));
+		TestTrue(TEXT("second input is move.x"), Request.Inputs[1].Action == ESkidCaptureAction::MoveX && Request.Inputs[1].Frame == 5);
+		TestTrue(TEXT("move value kept"), FMath::IsNearlyEqual(Request.Inputs[1].Value, -0.5f));
+	}
+
+	TestEqual(TEXT("four shots"), Request.Shots.Num(), 4);
+	if (Request.Shots.Num() == 4)
+	{
+		TestTrue(TEXT("shot-a is at frame 10"), Request.Shots[0].AtFrame.IsSet() && Request.Shots[0].AtFrame.GetValue() == 10);
+		TestTrue(TEXT("shot-b is at frame 20"), Request.Shots[1].AtFrame.IsSet() && Request.Shots[1].AtFrame.GetValue() == 20);
+		TestTrue(TEXT("shot-c is at frame 30"), Request.Shots[2].AtFrame.IsSet() && Request.Shots[2].AtFrame.GetValue() == 30);
+		TestFalse(TEXT("at_frame shots have no event"), Request.Shots[2].AtEvent.IsSet());
+		TestFalse(TEXT("at_event shot has no frame"), Request.Shots[3].AtFrame.IsSet());
+		TestTrue(TEXT("shot-d is at_event mission.won"), Request.Shots[3].AtEvent.IsSet() && Request.Shots[3].AtEvent.GetValue() == ESkidCaptureEvent::MissionWon);
+	}
+
 	TestEqual(TEXT("one clip"), Request.Clips.Num(), 1);
 	TestEqual(TEXT("clip to_frame"), Request.Clips.Num() == 1 ? Request.Clips[0].ToFrame : -1, 220);
-	TestEqual(TEXT("one shot by frame"), Request.Shots.Num(), 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidCaptureRequestParsesModernScheme, "SkidPatrol.Core.Capture.Request.ParsesModernScheme", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidCaptureRequestParsesModernScheme::RunTest(const FString& Parameters)
+{
+	using namespace SkidCaptureTests;
+	TArray<FString> Errors;
+	const TOptional<FSkidCaptureRequest> Parsed = FSkidCaptureRequest::Parse(ValidRequest(TEXT(",\"scheme\":\"modern\"")), Errors);
+	TestEqual(TEXT("no errors for an explicit modern scheme"), Errors.Num(), 0);
+	TestTrue(TEXT("scheme is modern"), Parsed.IsSet() && Parsed.GetValue().Scheme == ESkidCaptureScheme::Modern);
 	return true;
 }
 
