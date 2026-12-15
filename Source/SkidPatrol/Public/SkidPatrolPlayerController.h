@@ -4,16 +4,44 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/PlayerController.h"
+#include "SkidModernControls.h"
 #include "SkidPatrolSettings.h"
 #include "SkidPatrolPlayerController.generated.h"
 
 class UEnhancedInputComponent;
 class UInputAction;
 class UInputMappingContext;
+class ASkidPatrolGameMode;
 
 /**
- * Owns the Classic input set for the skid: one mapping context and five actions, built in C++ at runtime.
- * Modern bindings and scheme switching arrive in a later issue.
+ * One frame's raw input, plus the cursor ray and camera yaw. PlayerTick builds it from devices; tests build it
+ * directly, so the controller's logic runs without a viewport or a keyboard.
+ */
+struct SKIDPATROL_API FSkidFrameInput
+{
+	/** Classic: -1..1. */
+	float Throttle = 0.f;
+	/** Classic: -1..1. */
+	float Steer = 0.f;
+	/** Modern keyboard or left stick, raw (not yet shaped). X right, Y forward in camera space. */
+	FVector2D Move = FVector2D::ZeroVector;
+	/** Modern right stick, raw. */
+	FVector2D AimStick = FVector2D::ZeroVector;
+	bool bBoost = false;
+	/** False when the cursor is outside the window or the ray could not be built. */
+	bool bCursorValid = false;
+	FVector CursorOrigin = FVector::ZeroVector;
+	FVector CursorDir = FVector(1.f, 0.f, 0.f);
+	/** The cursor's screen position in pixels. A change between frames is what marks the mouse as the active aim device. */
+	FVector2D CursorScreen = FVector2D::ZeroVector;
+	/** Camera yaw in degrees. Modern intent is mapped through it. */
+	float CameraYawDeg = 0.f;
+};
+
+/**
+ * Owns the skid's input: eight actions, a Classic and a Modern mapping context, and the scheme switch.
+ * Exactly one context is active. Every action is bound once on the input component, whatever the scheme.
+ * The course override from the game mode sets the starting scheme; a runtime choice (Tab or the setting) wins from then on.
  */
 UCLASS()
 class SKIDPATROL_API ASkidPatrolPlayerController : public APlayerController
@@ -24,46 +52,104 @@ public:
 	ASkidPatrolPlayerController();
 
 	virtual void OnPossess(APawn* InPawn) override;
+	virtual void OnUnPossess() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void PlayerTick(float DeltaTime) override;
 
-	/** Binds the five skid actions to an input component. Idempotent for the same component. */
+	/** Binds the eight skid actions to an input component. Idempotent for the same component. */
 	void BindSkidActions(UEnhancedInputComponent* EnhancedInput);
 
 	void OnResetPressed();
 	void OnQuitPressed();
+	void OnToggleSchemePressed();
+
+	/** Applies one frame of input: the scheme's intent or throttle, then the aim. Called by PlayerTick. */
+	void ApplyFrameInput(const FSkidFrameInput& In);
+
+	/** Switches scheme mid-run. Keeps velocity, heading, position and boost cap; clears held input; holds the aim. */
+	UFUNCTION(BlueprintCallable, Category = "Controls")
+	void SetControlScheme(ESkidControlScheme NewScheme);
+
+	UFUNCTION(BlueprintCallable, Category = "Controls")
+	void ToggleControlScheme();
+
+	/** The runtime scheme when one was chosen, otherwise the game mode's effective scheme. */
+	UFUNCTION(BlueprintPure, Category = "Controls")
+	ESkidControlScheme GetActiveScheme() const;
+
+	/** True while the game-mode override sets the scheme and no runtime choice has been made. */
+	UFUNCTION(BlueprintPure, Category = "Controls")
+	bool IsCourseOverrideActive() const;
+
+	UFUNCTION(BlueprintPure, Category = "Controls")
+	FVector2D GetAimPoint() const { return Aim.AimPoint; }
+
+	UFUNCTION(BlueprintPure, Category = "Controls")
+	bool HasAim() const { return Aim.bHasAim; }
+
+	UFUNCTION(BlueprintPure, Category = "Controls")
+	int32 GetSchemeSwitchCount() const { return SchemeSwitchCount; }
 
 	const UInputMappingContext* GetClassicContext() const { return ClassicContext; }
+	const UInputMappingContext* GetModernContext() const { return ModernContext; }
+	/** The context currently added, or null before possession. */
+	const UInputMappingContext* GetActiveContext() const;
+
 	TArray<UInputAction*> GetSkidActions() const;
 	int32 CountBindingsFor(const UInputAction* Action) const;
+	/** Counts this controller's contexts that are active in the local player's Enhanced Input subsystem. */
 	int32 CountActiveMappingContexts() const;
-	ESkidControlScheme GetActiveScheme() const;
 
 protected:
 	virtual void SetupInputComponent() override;
 
 private:
-	void BuildClassicInput();
+	void BuildInput();
+	/** Removes both contexts and adds the one for Scheme, with held keys rebuilt from device state. */
+	void ApplyContextFor(ESkidControlScheme Scheme);
+	void OnSettingsSchemeChanged(ESkidControlScheme NewScheme);
+	const ASkidPatrolGameMode* GetSkidGameMode() const;
+	FSkidFrameInput SampleFrameInput() const;
+
 	float ReadAxis(const UInputAction* Action) const;
+	FVector2D ReadAxis2D(const UInputAction* Action) const;
 	bool ReadButton(const UInputAction* Action) const;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> ThrottleAction;
-
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> SteerAction;
-
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> MoveAction;
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> AimStickAction;
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> BoostAction;
-
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> ResetAction;
-
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> QuitAction;
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> ToggleSchemeAction;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UInputMappingContext> ClassicContext;
+	UPROPERTY(Transient)
+	TObjectPtr<UInputMappingContext> ModernContext;
 
 	TWeakObjectPtr<UEnhancedInputComponent> BoundInputComponent;
 	bool bInputBuilt = false;
+	bool bSettingsBound = false;
+	bool bContextApplied = false;
+	ESkidControlScheme AppliedScheme = ESkidControlScheme::Classic;
+
+	/** Set by Tab or the settings. Wins over the game mode's override from then on. */
+	TOptional<ESkidControlScheme> RuntimeScheme;
+	int32 SchemeSwitchCount = 0;
+	FSkidAimState Aim;
+
+	/** The cursor position seen on the last frame with a valid cursor, to tell a moved mouse from a resting one. */
+	TOptional<FVector2D> LastCursorScreen;
+	/** True while the mouse is the last device to set aim. The ray is then re-evaluated every frame (the camera moves under it). */
+	bool bMouseAimActive = false;
 };
