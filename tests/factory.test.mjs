@@ -679,3 +679,20 @@ test('start comment names the agent, model, reasoning, lane, trigger and hop', a
   const b = startBody({ agent: 'architect', model: 'opus', effort: 'medium', lane: 'hosted', event: 'issues.labeled', hop: 2 }, 'https://x/run');
   for (const t of ['architect', '| Model | opus |', '| Reasoning | medium |', '| Lane | hosted |', 'issues.labeled', '| Hop | 2 |', 'https://x/run']) assert.ok(b.includes(t), t);
 });
+
+test('comments end with next steps: what is automatic and what needs a person', async () => {
+  const { planEffects } = await import('../factory/lib/effects.mjs');
+  const text = (fx) => fx.filter((e) => e.op === 'comment' || e.op === 'review').map((e) => e.body).join('\n');
+  const subj = { type: 'issue', number: 5 };
+  const spec = (kind) => text(planEffects('spec-writer', { kind, brief_markdown: 'b', open_questions: [] }, { hop: 1, subject: subj }));
+  assert.match(spec('systems'), /Automatic:\*\* architect/);
+  assert.match(spec('systems'), /spec:approved/);
+  assert.match(spec('story'), /Needs you:\*\* review the brief, then add `spec:approved` to start story-writer/);
+  assert.match(text(planEffects('architect', { module_plan_markdown: 'm', test_plan_markdown: 't' }, { hop: 2, subject: subj })), /Needs you:\*\* review the brief and this plan/);
+  const pr = { type: 'pr', number: 9, headRef: 'factory/issue-5', headSha: 'abc' };
+  const bad = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 5, subject: pr }));
+  assert.match(bad, /implementer is woken/);
+  assert.match(bad, /halt the chain/);
+  const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
+  assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
