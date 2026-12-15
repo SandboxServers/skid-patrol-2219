@@ -96,3 +96,76 @@ test('every factory agent may return structured output', async () => {
     if (tools) assert.match(tools, /\bStructuredOutput\b/, `${f} lacks StructuredOutput`);
   }
 });
+
+// ---------- /new-mission flow, run against a temp copy of the tables (never the real CSVs) ----------
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync as mkTemp, copyFileSync, writeFileSync as writeFile, readFileSync as readFile } from 'node:fs';
+import { tmpdir as osTmp } from 'node:os';
+import { join as pjoin, resolve as presolve, dirname as pdirname } from 'node:path';
+import { fileURLToPath as toPath } from 'node:url';
+import { MISSION_RE } from '../plugins/skid-factory/skills/write-scene/scene.mjs';
+
+const HROOT = presolve(pdirname(toPath(import.meta.url)), '..');
+const SCENE_CLI = pjoin(HROOT, 'plugins/skid-factory/skills/write-scene/scene.mjs');
+function storyCopy() {
+  const dir = mkTemp(pjoin(osTmp(), 'skid-story-'));
+  for (const t of ['Factions', 'Characters']) copyFileSync(pjoin(HROOT, 'Content', 'Data', 'Story', `${t}.csv`), pjoin(dir, `${t}.csv`));
+  const scene = (...args) => {
+    const r = spawnSync(process.execPath, [SCENE_CLI, ...args], { env: { ...process.env, SKID_STORY_DIR: dir }, encoding: 'utf8', cwd: dir });
+    return { code: r.status, out: r.stdout + r.stderr };
+  };
+  const json = (name, value) => { const p = pjoin(dir, name); writeFile(p, JSON.stringify(value)); return p; };
+  return { dir, scene, json };
+}
+const mission = (over = {}) => ({ Name: 'E1M04', Episode: '1', Index: '4', Type: 'ConvoyEscort', Title: 'Low Tide', District: 'Harborline', Objective: 'Bring the barge in.', Twist: 'The barge is the bait.', PreScene: 'E1M04_pre', PostScene: 'E1M04_post', ...over });
+const lines = [{ speaker: 'Cantor', line: 'The tide is singing tonight.' }, { speaker: 'CrewChief', line: 'Then keep your head down.' }];
+
+test('new-mission: scenes first, then the mission; a rerun replaces, never duplicates', () => {
+  const { dir, scene, json } = storyCopy();
+  // a mission before its scenes is refused
+  const early = scene('upsert', '--table', 'Missions', '--file', json('m.json', mission()));
+  assert.equal(early.code, 1);
+  assert.match(early.out, /E1M04_pre has no dialogue yet/);
+  for (const s of ['E1M04_pre', 'E1M04_post']) assert.equal(scene('write', '--scene', s, '--file', json('l.json', lines)).code, 0);
+  assert.equal(scene('upsert', '--table', 'Missions', '--file', json('m.json', mission())).code, 0);
+  // rerun both steps: same rows, nothing duplicated
+  assert.equal(scene('write', '--scene', 'E1M04_pre', '--file', json('l.json', lines)).code, 0);
+  assert.equal(scene('upsert', '--table', 'Missions', '--file', json('m.json', mission({ Title: 'Low Tide II' }))).code, 0);
+  const tables = loadAll(dir);
+  assert.deepEqual(tables.Missions.records.map((m) => m.Title), ['Low Tide II']);
+  assert.equal(tables.Dialogue.records.filter((d) => d.Scene === 'E1M04_pre').length, 2);
+  const ok = scene('validate');
+  assert.equal(ok.code, 0, ok.out);
+  assert.match(ok.out, /1 missions, 2 scenes, 4 lines/);
+});
+
+test('new-mission: invalid ids, mismatched episode/index, empty objective and wrong scene names are refused', () => {
+  const { scene, json } = storyCopy();
+  for (const s of ['E1M04_pre', 'E1M04_post']) scene('write', '--scene', s, '--file', json('l.json', lines));
+  for (const [over, why] of [
+    [{ Name: 'E1M16', PreScene: 'E1M16_pre', PostScene: 'E1M16_post' }, /Name must be a mission id/],
+    [{ Episode: '2' }, /Episode must be 1/],
+    [{ Index: '04' }, /Index must be 4/],
+    [{ Objective: ' ' }, /needs an Objective/],
+    [{ PostScene: 'E1M05_post' }, /PostScene must be E1M04_post/],
+    [{ Type: 'Racing' }, /Type must be one of/],
+  ]) {
+    const r = scene('upsert', '--table', 'Missions', '--file', json('m.json', mission(over)));
+    assert.equal(r.code, 1, JSON.stringify(over));
+    assert.match(r.out, why);
+  }
+  assert.equal(scene('write', '--scene', 'E1M00_pre', '--file', json('l.json', lines)).code, 1, 'E1M00 is not a mission');
+  assert.ok(MISSION_RE.test('E3M15') && !MISSION_RE.test('E4M01') && !MISSION_RE.test('E1M1'));
+});
+
+test('a scene must still play with mature content off, and sequence numbers are unique', () => {
+  const { scene, json } = storyCopy();
+  const r = scene('write', '--scene', 'HUB_Bar', '--file', json('l.json', lines.map((l) => ({ ...l, mature: true }))));
+  assert.equal(r.code, 1);
+  assert.match(r.out, /no non-mature line/);
+  const tables = { Factions: { header: TABLES.Factions, records: [] }, Characters: { header: TABLES.Characters, records: [] }, Missions: { header: TABLES.Missions, records: [] }, Dialogue: { header: TABLES.Dialogue, records: [
+    { Name: 'HUB_A_001', Scene: 'HUB_A', Seq: '1', Speaker: 'x', Line: 'a', Mood: '', Mature: 'False' },
+    { Name: 'HUB_A_002', Scene: 'HUB_A', Seq: '1', Speaker: 'x', Line: 'b', Mood: '', Mature: 'False' },
+  ] } };
+  assert.ok(validateAll(tables, []).some((e) => /more than one line with Seq 1/.test(e)));
+});

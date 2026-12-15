@@ -25,7 +25,9 @@ export const TABLES = {
 };
 export const MISSION_TYPES = ['Intercept', 'ConvoyEscort', 'Defend', 'Pursuit', 'HeavySortie', 'Recon', 'Strike', 'AceDuel', 'Boss'];
 export const MAX_LINE = 280;
-const SCENE_RE = /^E[1-3]M\d{2}_(pre|post)$|^HUB_[A-Za-z0-9_]+$/;
+const SCENE_RE = /^E[1-3]M(0[1-9]|1[0-5])_(pre|post)$|^HUB_[A-Za-z0-9_]+$/;
+/** Mission ids match SkidMissionId.h: E1M01..E3M15 (3 episodes of 15). */
+export const MISSION_RE = /^E([1-3])M(0[1-9]|1[0-5])$/;
 
 // ---------- CSV (RFC 4180) ----------
 export function parseCsv(text) {
@@ -97,11 +99,31 @@ export function validateAll(tables, terms) {
     if (!d.Line.trim()) errs.push(`Dialogue.${d.Name}: empty line`);
     if (!['True', 'False'].includes(d.Mature)) errs.push(`Dialogue.${d.Name}: Mature must be True or False`);
   }
-  const scenes = new Set(tables.Dialogue.records.map((d) => d.Scene));
+  // Per scene: sequence numbers are unique, and at least one line is not mature, so the scene still
+  // plays with the mature-content toggle off.
+  const byScene = new Map();
+  for (const d of tables.Dialogue.records) byScene.set(d.Scene, [...(byScene.get(d.Scene) ?? []), d]);
+  for (const [scene, lines] of byScene) {
+    const seqs = lines.map((d) => d.Seq);
+    for (const q of new Set(seqs.filter((x, i) => seqs.indexOf(x) !== i))) errs.push(`Dialogue: scene ${scene} has more than one line with Seq ${q}`);
+    for (const d of lines) if (!/^[1-9]\d*$/.test(d.Seq)) errs.push(`Dialogue.${d.Name}: Seq must be a positive whole number`);
+    if (!lines.some((d) => d.Mature === 'False')) errs.push(`Dialogue: scene ${scene} has no non-mature line; it would be empty with mature content off`);
+  }
   for (const m of tables.Missions.records) {
+    const id = MISSION_RE.exec(m.Name);
+    if (!id) errs.push(`Missions.${m.Name}: Name must be a mission id E1M01..E3M15`);
+    else {
+      if (m.Episode !== id[1]) errs.push(`Missions.${m.Name}: Episode must be ${id[1]} to match the id`);
+      if (m.Index !== String(Number(id[2]))) errs.push(`Missions.${m.Name}: Index must be ${Number(id[2])} to match the id`);
+    }
     if (!MISSION_TYPES.includes(m.Type)) errs.push(`Missions.${m.Name}: Type must be one of ${MISSION_TYPES.join(', ')}`);
+    if (!m.Title.trim()) errs.push(`Missions.${m.Name}: needs a Title`);
+    if (!m.Objective.trim()) errs.push(`Missions.${m.Name}: needs an Objective`);
     if (!m.Twist.trim()) errs.push(`Missions.${m.Name}: every mission needs a distinct objective or twist`);
-    for (const s of [m.PreScene, m.PostScene]) if (s && !scenes.has(s)) errs.push(`Missions.${m.Name}: scene ${s} has no dialogue yet`);
+    for (const [col, want] of [['PreScene', `${m.Name}_pre`], ['PostScene', `${m.Name}_post`]]) {
+      if (m[col] !== want) errs.push(`Missions.${m.Name}: ${col} must be ${want}`);
+      else if (!byScene.has(want)) errs.push(`Missions.${m.Name}: scene ${want} has no dialogue yet; write it first`);
+    }
   }
   return errs;
 }
@@ -137,7 +159,9 @@ const input = (a) => JSON.parse(a.stdin ? readFileSync(0, 'utf8') : readFileSync
 function main() {
   const a = argv();
   const terms = loadDenylist();
-  const tables = loadAll();
+  // SKID_STORY_DIR points the CLI at another copy of the tables (the harness tests use a temp folder).
+  const dir = process.env.SKID_STORY_DIR || STORY;
+  const tables = loadAll(dir);
   const fail = (errs) => { console.error(errs.join('\n')); process.exit(1); };
 
   switch (a._[0]) {
@@ -155,9 +179,9 @@ function main() {
     case 'write': {
       const fresh = sceneRecords(a.scene, input(a));
       const next = { ...tables, Dialogue: { ...tables.Dialogue, records: [...tables.Dialogue.records.filter((r) => r.Scene !== a.scene), ...fresh] } };
-      const errs = validateAll(next, terms).filter((e) => !e.startsWith('Missions.'));
+      const errs = validateAll(next, terms).filter((e) => !e.startsWith('Missions.') && (!e.startsWith('Dialogue') || e.includes(a.scene)));
       if (errs.length) fail(errs);
-      writeTable('Dialogue', next.Dialogue.records.sort((x, y) => x.Name.localeCompare(y.Name)));
+      writeTable('Dialogue', next.Dialogue.records.sort((x, y) => x.Name.localeCompare(y.Name)), dir);
       console.log(`Wrote ${fresh.length} lines to scene ${a.scene}.`);
       break;
     }
@@ -169,7 +193,7 @@ function main() {
       const next = { ...tables, [name]: { ...tables[name], records: [...tables[name].records.filter((r) => r.Name !== rec.Name), rec] } };
       const errs = validateAll(next, terms).filter((e) => e.startsWith(`${name}.${rec.Name}`) || e.startsWith(`${name}:`));
       if (errs.length) fail(errs);
-      writeTable(name, next[name].records.sort((x, y) => x.Name.localeCompare(y.Name)));
+      writeTable(name, next[name].records.sort((x, y) => x.Name.localeCompare(y.Name)), dir);
       console.log(`Upserted ${name}.${rec.Name}.`);
       break;
     }

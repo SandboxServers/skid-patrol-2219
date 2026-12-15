@@ -68,7 +68,7 @@ export async function issueContext(gh, number, { related = false } = {}) {
     association: issue.author_association,
     labels: (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
     body: issue.body ?? '',
-    comments: comments.map((c) => ({ author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
+    comments: comments.map((c) => ({ id: c.id, author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
   };
   if (related) {
     const recent = await gh.req('GET', '/repos/{repo}/issues?state=all&per_page=100&sort=created&direction=desc');

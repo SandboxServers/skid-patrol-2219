@@ -53,9 +53,19 @@ jobs:
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
       - name: Compile Win64
         run: pwsh -NoProfile -File scripts/unreal/build.ps1 *>&1 | Tee-Object -FilePath ci-build-win64.log
+      # LINUX_MULTIARCH_ROOT is the runner machine's variable, which a workflow `if:` cannot see (the env
+      # context holds only what the workflow sets), so the check runs in the shell. Set the repository
+      # variable SKID_REQUIRE_LINUX=1 to make a missing toolchain fail the run instead of skipping.
       - name: Compile Linux
-        if: env.LINUX_MULTIARCH_ROOT != ''
-        run: pwsh -NoProfile -File scripts/unreal/build.ps1 -Platform Linux *>&1 | Tee-Object -FilePath ci-build-linux.log
+        run: |
+          if (-not $env:LINUX_MULTIARCH_ROOT) {
+            if ($env:SKID_REQUIRE_LINUX -eq '1') { Write-Error 'Linux build required (SKID_REQUIRE_LINUX=1), but LINUX_MULTIARCH_ROOT is not set on this runner. Install the UE Linux cross-compile toolchain and restart the runner service.'; exit 1 }
+            "::notice::Linux skipped: LINUX_MULTIARCH_ROOT is not set on this runner."
+            exit 0
+          }
+          pwsh -NoProfile -File scripts/unreal/build.ps1 -Platform Linux *>&1 | Tee-Object -FilePath ci-build-linux.log
+        env:
+          SKID_REQUIRE_LINUX: ${{ vars.SKID_REQUIRE_LINUX }}
       - name: Automation tests
         run: pwsh -NoProfile -File scripts/unreal/test.ps1 *>&1 | Tee-Object -FilePath ci-test.log
       - name: Keep logs

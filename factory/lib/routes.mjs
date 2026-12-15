@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 
 /** Agent roster: lane and model per the design doc. */
@@ -31,15 +31,44 @@ export function classifySender(sender, env = process.env) {
 }
 
 const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
-const kindOf = (labels) => (labels.find((l) => l.startsWith('kind:')) ?? '').slice(5) || null;
+/** The issue's recognized kinds (kind:<k> labels with k in KINDS). */
+export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).map((l) => l.slice(5)).filter((k) => KINDS.includes(k));
 const wake = (agent, subject, extra = {}) => ({ agent, ...ROSTER[agent], subject, ...extra });
+
+/** Who implements an approved issue of each kind. */
+const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
+
+/**
+ * A narrow model gets one attempt. When its work is blocked in review, the fix round runs on Sonnet:
+ * a second Haiku pass at the same problem is the expensive path.
+ */
+export function escalation(agent) {
+  return /haiku/.test(ROSTER[agent]?.model ?? '') ? { model: 'sonnet' } : {};
+}
+
+/**
+ * A dispatch names a pull request by number, head ref and head SHA. repository_dispatch skips the
+ * workflow's fork check, so this repeats it, and refuses a PR that is closed, halted or has moved on
+ * since the event was sent: a stale event must not wake an agent on the Windows box.
+ * @returns {string|null} why the dispatch is refused, or null
+ */
+export function livePrRefusal(p, info) {
+  if (!info) return `pull request #${p.pr} could not be read`;
+  if (info.fork !== false) return `pull request #${p.pr} is from a fork`;
+  if (!info.open) return `pull request #${p.pr} is closed`;
+  if (info.halted) return `pull request #${p.pr} is halted`;
+  if (info.headRef !== p.head_ref) return `pull request #${p.pr} no longer has head ${p.head_ref}`;
+  if (!p.head_sha || info.headSha !== p.head_sha) return `pull request #${p.pr} has moved past ${String(p.head_sha ?? '?').slice(0, 12)}; the event is stale`;
+  return null;
+}
 
 /**
  * Route one event.
  * @param {string} event  GitHub event name (issues, pull_request, repository_dispatch, workflow_run, push)
  * @param {object} payload GitHub event payload
- * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean } }} ctx
- *   extra facts the workflow fetched; `pr` is the pull request a review.changes dispatch names
+ * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null } }} ctx
+ *   extra facts the workflow fetched: `pr` is the pull request a dispatch names, `spec` the brief and
+ *   plan found on an issue being approved (contract.mjs findSpec)
  * @returns {{ wake: object[], ignore?: string, gateViolation?: string }}
  */
 export function route(event, payload, ctx = {}) {
@@ -62,10 +91,15 @@ export function route(event, payload, ctx = {}) {
     if (added === LABELS.needsPlan) return { wake: [wake('architect', subject)] };
     if (added === LABELS.specApproved) {
       if (sender !== 'human') return { wake: [], gateViolation: `${LABELS.specApproved} added by ${payload.sender.login}; only a human may approve a spec` };
-      const kind = kindOf(labels);
-      if (kind === 'story') return { wake: [wake('story-writer', subject)] };
-      if (kind === 'content') return { wake: [wake('content-builder', subject)] };
-      return { wake: [wake('cpp-implementer', subject)] };
+      // Approval starts paid, unattended work: refuse it, and say why on the issue, unless the issue is
+      // unambiguous and its contract exists.
+      const refuse = (why) => ({ wake: [], ignore: why, notice: `Not started: ${why}. Fix that, then remove and re-add \`${LABELS.specApproved}\`.` });
+      const kinds = kindsOf(labels);
+      if (kinds.length !== 1) return refuse(kinds.length ? `the issue has ${kinds.length} kinds (${kinds.map((k) => `kind:${k}`).join(', ')}); it needs exactly one` : `the issue has no kind label (one of ${KINDS.map((k) => `kind:${k}`).join(', ')})`);
+      if (labels.includes(LABELS.blocker)) return refuse(`the issue has an open \`${LABELS.blocker}\``);
+      if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
+      if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
+      return { wake: [wake(IMPLEMENTER_FOR[kinds[0]], subject)] };
     }
     return { wake: [], ignore: `label ${added} wakes no one` };
   }
@@ -81,10 +115,12 @@ export function route(event, payload, ctx = {}) {
     const out = [];
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
-    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject));
+    const files = ctx.files ?? [];
+    // Harness-only changes are tested with npm test, which needs no Unreal: keep them off the Windows box.
+    const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
+    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, harnessOnly ? { lane: 'hosted' } : {}));
     if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
       out.push(wake('code-reviewer', subject));
-      const files = ctx.files ?? [];
       if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) out.push(wake('originality-reviewer', subject));
     }
     return out.length ? { wake: out } : { wake: [], ignore: `pull_request.${payload.action} wakes no one` };
@@ -95,22 +131,19 @@ export function route(event, payload, ctx = {}) {
     const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
     if (payload.action === 'build.failed') {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
       return { wake: [wake('build-doctor', subject, { data: p })] };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened the PR, on its own factory/ branch only.
       if (!p.pr || !isFactoryBranch(String(p.head_ref ?? ''))) return { wake: [], ignore: 'review.changes is only acted on for factory/ branches' };
       const info = ctx.pr;
-      if (!info) return { wake: [], ignore: `pull request #${p.pr} could not be read` };
-      // A repository_dispatch skips the workflow's fork check, so route repeats it: never fork code on the Windows box.
-      if (info.fork !== false) return { wake: [], ignore: `pull request #${p.pr} is from a fork` };
-      if (!info.open) return { wake: [], ignore: `pull request #${p.pr} is closed` };
-      if (info.halted) return { wake: [], ignore: `pull request #${p.pr} is halted` };
-      if (info.headRef !== p.head_ref) return { wake: [], ignore: `pull request #${p.pr} no longer has head ${p.head_ref}` };
       // Several reviewers can block the same push; once a fix lands, the others' feedback is stale.
-      if (!p.head_sha || info.headSha !== p.head_sha) return { wake: [], ignore: `pull request #${p.pr} has moved past ${String(p.head_sha ?? '?').slice(0, 12)}; the review is stale` };
+      const why = livePrRefusal(p, info);
+      if (why) return { wake: [], ignore: why };
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
-      return { wake: [wake(info.agent, subject, { data: p })] };
+      return { wake: [wake(info.agent, subject, { data: p, ...escalation(info.agent) })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };

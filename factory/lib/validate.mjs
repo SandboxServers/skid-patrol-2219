@@ -43,3 +43,27 @@ function is(type, v) {
     default: return false;
   }
 }
+
+/**
+ * A copy of `value` without the properties `schema` does not know (where it sets
+ * additionalProperties: false), and the paths removed. The trusted apply job validates against the
+ * default branch's schema; when a pull request adds a field and its agent starts emitting it, apply
+ * drops the field it cannot use instead of rejecting the whole result. Consumers roll out first, so
+ * nothing apply acts on is ever in a dropped field.
+ */
+export function stripUnknown(schema, value, path = '$') {
+  const stripped = [];
+  const walk = (s, v, p) => {
+    if (!s || v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return s.items ? v.map((x, i) => walk(s.items, x, `${p}[${i}]`)) : v;
+    const props = s.properties ?? {};
+    const out = {};
+    for (const [k, x] of Object.entries(v)) {
+      if (props[k]) out[k] = walk(props[k], x, `${p}.${k}`);
+      else if (s.additionalProperties === false) stripped.push(`${p}.${k}`);
+      else out[k] = x;
+    }
+    return out;
+  };
+  return { value: walk(schema, value, path), stripped };
+}

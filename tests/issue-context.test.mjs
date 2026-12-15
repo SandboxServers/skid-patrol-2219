@@ -23,7 +23,7 @@ test('issueContext maps title, author, labels (objects and strings), null body a
   const ctx = await issueContext(gh, 5);
   assert.deepEqual(ctx, {
     number: 5, title: 'Damage model', author: 'rhea-dev', association: undefined, labels: ['kind:systems', 'area:skid'], body: '',
-    comments: [{ author: 'a', association: undefined, body: 'hi' }, { author: undefined, association: undefined, body: '' }],
+    comments: [{ id: undefined, author: 'a', association: undefined, body: 'hi' }, { id: undefined, author: undefined, association: undefined, body: '' }],
   });
   assert.ok(!gh.calls.some((c) => c.includes('/issues?')), 'related list not fetched unless asked');
 });

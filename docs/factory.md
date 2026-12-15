@@ -35,12 +35,12 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | issue opened | triage | hosted |
 | `needs-spec` added | spec-writer | hosted |
 | `needs-plan` added | architect | hosted |
-| `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), else cpp-implementer (Windows) | |
-| PR opened / ready | test-engineer (Windows; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
+| `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), `kind:systems`/`bug`/`chore` cpp-implementer (Windows). Refused, with a comment saying why, unless the issue has exactly one kind, no `blocker`, a design brief, and (systems) a module plan | |
+| PR opened / ready | test-engineer (Windows; hosted when every changed file is harness: `factory/`, `plugins/`, `tests/`, `docs/`, `.github/`, non-Unreal `scripts/`, root `.md`/`.json`; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
 | PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
-| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR | its lane |
-| `build.failed` dispatch on a PR | build-doctor | Windows |
-| Factory CI succeeded | perf-sentinel | Windows |
+| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR, one model tier up if it runs on Haiku | its lane |
+| `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor | Windows |
+| Factory CI succeeded | the factory builds and captures perf; perf-sentinel runs only to explain a regression | Windows |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
@@ -62,8 +62,9 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 
 "Nothing left" means that, on the PR's current head commit:
 - `factory/code-review` is success;
-- `factory/perf` is success; perf-sentinel only runs after Factory CI succeeds on that commit, so this also means CI is green;
-- `factory/originality` is success when the PR touches story or art-brief paths.
+- `factory/perf` is success (a "Not measured" pass is called out in the announcement, so nobody mistakes it for a measurement);
+- `factory/originality` is success when the PR touches story or art-brief paths;
+- the latest Factory CI run for that exact commit concluded `success` (checked directly, and linked in the announcement).
 
 The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
@@ -76,7 +77,37 @@ A blocking result never just sits on a pull request:
 
 ## Perf truth
 
-perf-sentinel's status comes from the factory, not the agent. `cli.mjs run` runs `scripts/unreal/perf.ps1` before the agent starts and saves its report as `out/perf.json`; `apply` reads that file. `ok` is judged on p95 against the budget. `no-project` and `no-scene` (the reference map in `perf-budget.json` isn't built yet) pass as nothing to measure. Anything else, or a missing report, sets the status to `error`. The agent only explains the numbers.
+The `factory/perf` status comes from evidence, never from an agent. After Factory CI succeeds, `cli.mjs run` builds the commit (`build.ps1`) and runs `scripts/unreal/perf.ps1`, then stamps the report with the commit it measured and saves it as `out/perf.json`. `apply` judges it:
+
+- **Measured:** p95 against the budget gives success or failure. A report for another commit, or one with no commit, is an error.
+- **Not measured** (`no-project`, or `no-scene` because the reference map isn't built yet): a success reading "Not measured: …" while `require_capture` in `factory/perf-budget.json` is `false` (bootstrap), a failure once it is `true`. Flip it when the reference scene becomes mandatory (M1's Harborline course).
+- **Anything else**, or no report at all: an error. An agent's number is never a fallback.
+
+**Routine results call no model.** Within budget or not measured, the factory writes the report itself (`perfReport` in `effects.mjs`; `run.json` shows `model_calls: 0`). perf-sentinel is called only on a regression, to name the top costs and the likely cause in the change.
+
+## Approved contract
+
+When a human adds `spec:approved`, the route job finds the newest `## Design brief` and `## Module plan` comments written by the factory or a project member, and posts a **contract pin**: the comment ids and their SHA-256, in a marker only the factory bot's comments can carry (`factory/lib/contract.mjs`). Every later run on the issue, and on a pull request that implements it (implementer, test-engineer, code-reviewer, build-doctor, fix rounds), gets the brief and plan **in full** in an "Approved contract" section ahead of the thread, outside the 40,000-character budget that trims older comments. A long plan is never cut off.
+
+Before the model is called, the run checks each pinned comment still exists and still hashes the same. If one was edited or deleted after approval, the run stops: `out/stop.json` replaces the result, and `apply` posts "Stopped before starting" with the reason and adds `blocker`. To change the contract, edit it, then remove and re-add `spec:approved`; that pins the new version.
+
+## Results are bound to the commit
+
+Agent checkouts use the head SHA the event named, not whatever the branch points at by the time the job starts; `git switch -C` then gives a branch to commit on. Before `push` or `apply` acts on a pull request, it re-reads the PR: if it is closed, or its head has moved to a commit that isn't the reviewed one (or the factory's own push from this run), the result is dropped with a note in the job summary. A review of an old commit never lands on a new one.
+
+An implementer that reports `ready` but pushed no commits gets a "Blocked" comment and `blocker`, not an empty pull request.
+
+## Schema rollout
+
+`apply` and `push` validate with the default branch's schema, which may be older than the agent that ran. Fields the schema doesn't know are stripped, with a warning naming them, before validation, so a new optional field can ship with the agent before every consumer knows it. Ship consumer support first when a field matters to `apply`; required fields still fail validation. Each run records the SHA-256 of the schema it used (`schema_sha` in `run.json`).
+
+## Run telemetry
+
+Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (`result`, `stopped` or `failed`), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. Summing it per merged issue is not automated yet.
+
+## Fix rounds escalate
+
+A `review.changes` fix round for an implementer that runs on Haiku runs on Sonnet instead (same effort). A first attempt is cheap; a model that already missed once gets one step more capability for the fix.
 
 ## Run transcripts
 
@@ -96,6 +127,17 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
 - **One chain per thread**: `concurrency` is keyed on the issue or PR.
 - **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
+
+## Isolating the Windows lane
+
+The self-hosted runner is the workstation, with permission checks off. The read-only token, credential-free checkout, project-voice filter and fork guards narrow what a steered agent can do there, but they do not sandbox it: it can read the workstation's files and the Claude token in its environment. Isolating it is a human infrastructure task, not something the factory can do for itself:
+
+- Move the runner into a disposable VM or onto a dedicated build host, reset between runs where practical, holding only the Unreal install, the Lore workspace and the runner's own credentials.
+- Keep personal credentials, browser profiles and SSH keys off that machine; give its Claude token a spend limit.
+- Keep interactive Unreal work (content-builder through Unreal MCP) supervised.
+- Follow GitHub's [self-hosted runner security guidance](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions#hardening-for-self-hosted-runners).
+
+Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes per run, a check that the editor's project root is the job's checkout, and content hashes from Lore in `run.json`.
 
 ## Deviations from the design
 
