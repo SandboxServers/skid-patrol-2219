@@ -12,7 +12,7 @@
 // The signal is a review request plus a comment that @mentions the reviewers, so GitHub notifies them
 // (GitHub Mobile pushes both). A marker per head commit keeps it to one signal per commit.
 
-import { STATUS, LABELS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME, autofixOn } from './config.mjs';
+import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, autofixOn } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
 import { verifyStatusOk, flaggedLines, evidenceMarker } from './verify.mjs';
 
@@ -56,18 +56,21 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   if (ci.conclusion !== 'success') return no(`${CI_WORKFLOW_NAME} on ${sha.slice(0, 12)} is ${ci.conclusion ?? ci.status ?? 'not finished'}`);
   const unmeasured = /^Not measured/.test(by.get(STATUS.perf)?.description ?? '');
 
+  const factoryFiles = files.filter((f) => FACTORY_PATHS.some((re) => re.test(f)));
   const lines = need.map((c) => { const s = by.get(c); return `- **${c}**: ${s.description ?? 'success'}${s.target_url ? ` ([run](${s.target_url}))` : ''}`; });
   lines.push(verifyLine(verify));
   const flagged = evidence?.flagged ?? [];
   const body = [
     `${reviewers.map((r) => `@${r}`).join(' ')} **Ready for your review.** The factory has finished with this pull request at \`${sha.slice(0, 12)}\`:`,
     lines.join('\n'),
+    ...(factoryFiles.length ? [`⚠️ **This changes the factory itself, so review it more closely than a game change.** It touches ${factoryFiles.length} factory-level file(s) (${factoryFiles.slice(0, 5).map((f) => `\`${f}\``).join(', ')}${factoryFiles.length > 5 ? ', …' : ''}): routing, workflows, agents, permissions and runner setup decide what the factory can do and who it trusts, and the factory's own reviewers can be wrong about their own rules. Read the diff, not just the summary.`] : []),
     evidence?.url ? `Evidence for this commit: [screenshots and GIFs](${evidence.url}). Evidence supplements the tests; it does not replace them.` : '',
     flagged.length ? `**Look at these before merging** (the capture did not show them working):\n\n${flagged.map((l) => `- **${l}**`).join('\n')}` : '',
     `${CI_WORKFLOW_NAME} passed on this commit${ci.html_url ? ` ([run](${ci.html_url}))` : ''}.${unmeasured ? ' **Performance was not measured**, so this says nothing about frame time.' : ''} Review, then merge or request changes; the factory never merges.`,
     readyMarker(sha),
   ].filter(Boolean).join('\n\n');
   return { ready: true, effects: [
+    ...(factoryFiles.length && !(pr.labels ?? []).some((l) => (l.name ?? l) === LABELS.factoryChanges) ? [{ op: 'addLabels', issue: pr.number, labels: [LABELS.factoryChanges] }] : []),
     { op: 'requestReviewers', pr: pr.number, reviewers },
     { op: 'comment', issue: pr.number, body },
   ] };

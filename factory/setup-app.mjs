@@ -35,7 +35,7 @@ const server = createServer(async (req, res) => {
       public: false,
       redirect_url: `http://127.0.0.1:${port}/callback`,
       hook_attributes: { url: `https://github.com/${repo}`, active: false },
-      default_permissions: { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', metadata: 'read' },
+      default_permissions: { contents: 'write', workflows: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', metadata: 'read' },
       default_events: [],
     };
     const action = ownerType === 'Organization'
