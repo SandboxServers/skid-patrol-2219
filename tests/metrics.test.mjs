@@ -271,3 +271,13 @@ test('the load section of the report shows the level counts and the descriptive 
   assert.match(md, /Hours by busiest active jobs: 0 \/ 1 \/ 2 \/ 3\+ \| 1 \/ 0 \/ 1 \/ 1/);
   assert.match(md, /Editor slots of 4 GB that the 5th-percentile free RAM would hold \(descriptive\) \| 2/);
 });
+
+test('the load summary gives the mean active jobs and the CPU and GPU mean and p95', () => {
+  const s = loadSummary(parseLoad(GOOD_LOAD));
+  assert.equal(s.active_mean, 1.8);
+  assert.equal(s.cpu.mean, 50);
+  assert.equal(s.gpu.mean, 54.4);
+  assert.ok(s.cpu.p95 >= 88 && s.cpu.p95 <= 90, `cpu p95 ${s.cpu.p95}`);
+  assert.ok(s.gpu.p95 >= 92 && s.gpu.p95 <= 95, `gpu p95 ${s.gpu.p95}`);
+  assert.equal(s.editor_slots, null);
+});
