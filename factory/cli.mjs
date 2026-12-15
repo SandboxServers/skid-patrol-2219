@@ -58,6 +58,13 @@ function summary(md) {
 const readJson = (p) => JSON.parse(readFileSync(p, 'utf8'));
 const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wake);
 
+// The PR a dispatch wakes an agent on. build-doctor needs the file list too (it picks hosted or Windows from it),
+// so build.failed counts as well as review.changes.
+export function dispatchPrNumber(event, payload) {
+  const pr = payload.client_payload?.pr;
+  return event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
@@ -66,7 +73,7 @@ async function cmdRoute(a) {
 
   const prNumber = payload.pull_request?.number;
   const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
-  const dispatchPr = event === 'repository_dispatch' && payload.action === 'review.changes' && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)

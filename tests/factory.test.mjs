@@ -9,7 +9,7 @@ import { validate } from '../factory/lib/validate.mjs';
 import { planEffects, allowedLabels, isFactoryBranch, pushTarget, pushPlan, perfStatus, perfReport, stopEffects } from '../factory/lib/effects.mjs';
 import { buildPrompt, issueBlock } from '../factory/lib/prompts.mjs';
 import { repoFromRemote } from '../factory/lib/github.mjs';
-import { extractStructured, finishRun, runArgs, telemetry, staleReason } from '../factory/cli.mjs';
+import { extractStructured, finishRun, runArgs, telemetry, staleReason, dispatchPrNumber } from '../factory/cli.mjs';
 import { findSpec, pinComment, latestPin, resolveContract, sha256 } from '../factory/lib/contract.mjs';
 import { stripUnknown } from '../factory/lib/validate.mjs';
 import { mkdtempSync, existsSync } from 'node:fs';
@@ -859,6 +859,23 @@ test('comments end with next steps: what is automatic and what needs a person', 
   assert.match(bad, /halt the chain/);
   const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
+
+test('a dispatch names its PR for the file list on review.changes and build.failed alike', () => {
+  // cmdRoute fetches the PR's files only when this returns a number. Without it build-doctor sees no files,
+  // stays on Windows, and the hosted lane for harness-only PRs never happens in production.
+  const d = (action, client_payload) => ({ action, client_payload });
+  assert.equal(dispatchPrNumber('repository_dispatch', d('build.failed', { pr: 7 })), 7);
+  assert.equal(dispatchPrNumber('repository_dispatch', d('review.changes', { pr: 7 })), 7);
+  assert.equal(dispatchPrNumber('repository_dispatch', d('build.failed', { pr: '7' })), undefined, 'not an integer');
+  assert.equal(dispatchPrNumber('repository_dispatch', d('playtest.reported', { pr: 7 })), undefined);
+  assert.equal(dispatchPrNumber('pull_request', { action: 'build.failed', client_payload: { pr: 7 } }), undefined);
+  // The lane follows from those files: a harness-only build.failed goes hosted, a Source/ one stays on Windows.
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]' };
+  const info = { agent: null, open: true, halted: false, headRef: 'factory/x', headSha: 's', fork: false, autofix: true };
+  const payload = { action: 'build.failed', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 7, head_ref: 'factory/x', head_sha: 's', hop: 1, stage: 'compile', log_tail: '' } };
+  assert.equal(route('repository_dispatch', payload, { env, pr: info, files: ['factory/cli.mjs'] }).wake[0].lane, 'hosted');
+  assert.equal(route('repository_dispatch', payload, { env, pr: info, files: ['factory/cli.mjs', 'Source/A.cpp'] }).wake[0].lane, 'windows');
 });
 
 test('harnessOnly and the review-fixer lane follow the changed files', () => {

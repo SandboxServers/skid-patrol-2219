@@ -139,7 +139,9 @@ export function route(event, payload, ctx = {}) {
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
       const implementer = IMPLEMENTER_FOR[kinds[0]];
-      // A factory-tooling issue touches no game code, so it stays off the Windows box.
+      // A factory-tooling issue touches no game code, so it stays off the Windows box. The label is advisory:
+      // agents can write area: labels and approval does not pin them. If the implementer edits Source/ on this lane,
+      // require-tests skips Unreal tests off Windows and the unreal CI job reports it later.
       const pureCode = labels.some((l) => HOSTED_AREAS.includes(l)) && implementer === 'cpp-implementer';
       return { wake: [wake(implementer, subject, pureCode ? { lane: 'hosted' } : {})] };
     }
