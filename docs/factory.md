@@ -23,7 +23,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 
 ## One event, end to end
 
-1. **Route** (GitHub-hosted, default-branch code). `node factory/cli.mjs route` reads the event, ignores forks and bots other than the factory App, enforces the human gate on `spec:approved`, works out the hop, and outputs the wakes split by lane.
+1. **Route** (GitHub-hosted, default-branch code). `node factory/cli.mjs route` reads the event, ignores forks and bots other than the factory App (a `/amend` from a bot is ignored with no reply), enforces the human gate on `spec:approved`, works out the hop, and outputs the wakes split by lane.
 2. **Agent** (hosted or `[self-hosted, windows, unreal]`). `cli.mjs run` starts `claude -p --agent skid-factory:<agent> --model <m> --effort <e> --json-schema <schema> --dangerously-skip-permissions`. Permission checks are off by the owner's choice, so an allowlist gap never stops a run. The job token is read-only and checkout keeps no push credentials, so an agent still cannot write to GitHub. Implementers commit on `factory/issue-<n>`. `cli.mjs bundle` packs only the new commits into `branch.bundle`; the result and bundle are uploaded as an artifact.
 3. **Apply** (GitHub-hosted, default-branch code, never the agent's workspace). `cli.mjs push` re-validates the result, recomputes the branch from it (`pushTarget`: `factory/*` only; a human's PR branch is never pushed), and pushes the bundle. `cli.mjs apply` writes the comments, labels, PRs, statuses and draft releases, each signed with the next hop marker.
 4. Those writes are new events from the App's bot, so the chain continues until an agent has nothing to hand on, a human gate is reached, or hop 5.
@@ -44,6 +44,31 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+| weekly schedule or manual `workflow_dispatch` of `factory.yml`, while the `factory:nits` issue has open items | nit-sweeper, one run per area group (at most six; a group touching `Source/` runs on the Windows lane so it can compile) | hosted, or Windows |
+| `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
+
+## What blocks a PR
+
+A finding blocks a pull request only when it names one of four reasons. Anything else is a nit, and nits never hold a PR.
+
+| Reason | Blocks when |
+|---|---|
+| `breaks-build-or-criteria` | the build fails, or an acceptance criterion or the brief is not met |
+| `correctness-bug` | the behaviour is wrong and the reviewer can reproduce it; the failing case is the evidence, and without it the finding is a nit |
+| `breaks-repo-rule` | it breaks a written rule in `CLAUDE.md`, `.claude/rules/` or the factory docs; the reviewer names the rule |
+| `hard-to-reverse` | it is costly to undo once merged: a data format, a public API, save files, the Lore asset layout |
+
+The originality reviewer may block on `breaks-repo-rule` only: a denylisted term, a named character, or a beat that copies TD2192's expression. A resemblance that is close in spirit but copies no expression is a nit.
+
+The reviewer proposes and `apply` disposes. A finding is demoted to a nit, and the review says why, when it:
+
+- names no reason, or a reason outside the list for its reviewer ("name the reason or it is a nit");
+- is a `correctness-bug` with no evidence;
+- is marked `ci_covered` (a CI check already fails on it) with no evidence that names the check.
+
+The verdict is recomputed from what survives, so a `changes` verdict with no blocking findings still passes. The policy lives in `factory/lib/policy.mjs`.
+
+Nits are never posted inline. They go to one open issue labelled `factory:nits` (the bulk-fix issue), as a checklist grouped by area. Each item keeps its file, line, rule and the reviewer's text. It is keyed by a hash of path, rule and text, so a nit raised again is merged, not repeated. A weekly run, or a manual `workflow_dispatch`, wakes nit-sweeper. It takes up to six area groups and opens one pull request per group it fixes, on a `factory/nits-` branch, with a `<!-- skid-factory:nits-fixed [...] -->` marker listing the keys it fixed. When that pull request merges, those keys are ticked off the checklist. A sweep that changes Story data or a binary asset is refused when the bundle is made.
 
 ## How code review works
 
@@ -54,7 +79,7 @@ code-reviewer reviews against the spec. For a PR that closes an issue (a closing
 3. **Bug checklist:** crashes, lifetimes, DeltaTime, replication, races.
 4. **Repo rules:** CLAUDE.md, `.claude/rules/`, and factory safety.
 
-It dedupes findings that share a root cause into one comment, tagged with every pass that found it, and returns all relevant findings, blocking or not. A broken contract rule is always blocking, even if a code comment documents it. `apply` merges any comments still left on the same line. The review body carries the contract under a fold, so humans can check what the change was held to.
+It dedupes findings that share a root cause into one comment, tagged with every pass that found it. `apply` then judges each finding against [What blocks a PR](#what-blocks-a-pr) and merges any left on the same line. Only blocking findings are posted inline; nits go to the bulk-fix issue. A broken contract rule is blocking, even if a code comment documents it, since it names the `breaks-build-or-criteria` reason. The review body carries the contract under a fold, so humans can check what the change was held to.
 
 ## Ready for review
 
@@ -86,6 +111,14 @@ The `factory/perf` status comes from evidence, never from an agent. After Factor
 **Routine results call no model.** Within budget or not measured, the factory writes the report itself (`perfReport` in `effects.mjs`; `run.json` shows `model_calls: 0`). perf-sentinel is called only on a regression, to name the top costs and the likely cause in the change.
 
 ## Approved contract
+
+**Amendments.** After a brief and plan are written, a project member with triage or higher can steer the issue with a comment whose first line starts `/amend`. The first line is the command; the text after it, and the rest of the comment, is the amendment. The route job checks the author's association and live collaborator permission (fail closed: any lookup error means not authorised). Comments from bots, outsiders, forks and pull requests are ignored. Amendments are required work only when they are pinned.
+
+- **Pinned at approval.** Adding `spec:approved` pins each accepted amendment by comment id and SHA-256, next to the brief and plan. Later runs get them whole under `## Required amendments (pinned)`. The code-reviewer checks each one as a contract rule with `source: "amendment <id>"`, and an unmet one blocks.
+- **Limits.** At most 10 amendments per issue and 8,000 characters each. Approval is refused, with a comment saying which limit was passed, rather than truncating anything.
+- **Not listed in the brief.** The pin comment names any amendment that the brief and plan do not mention, as a warning. It does not block.
+- **Withdraw.** To remove an amendment, edit its comment so it starts with `/withdraw`, then remove and re-add `spec:approved`. A new `/withdraw` comment is recorded in the pin comment as withdrawn, but on its own it changes nothing.
+- **Stale pins.** An `/amend` posted after approval is not part of the contract. The route job posts one notice saying the run keeps working from the pin, and that a human must remove and re-add `spec:approved` to include it. Edits are not routed: an amendment edited after approval is caught at the next approval, where its hash no longer matches and the approval says to re-approve.
 
 When a human adds `spec:approved`, the route job finds the newest `## Design brief` and `## Module plan` comments written by the factory or a project member, and posts a **contract pin**: the comment ids and their SHA-256, in a marker only the factory bot's comments can carry (`factory/lib/contract.mjs`). Every later run on the issue, and on a pull request that implements it (implementer, test-engineer, code-reviewer, build-doctor, fix rounds), gets the brief and plan **in full** in an "Approved contract" section ahead of the thread, outside the 40,000-character budget that trims older comments. A long plan is never cut off.
 
@@ -123,14 +156,15 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 
 ## Safety rails
 
+- **Amendments are trusted only from project members.** `/amend` and `/withdraw` count only from OWNER, MEMBER or COLLABORATOR associations with live triage-or-higher permission. The route job handles `issue_comment` created events only; edits are not routed. A stale or ignored amendment gets a notice and wakes no agent.
 - **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges.
 - **Hop limit**: a human acting resets the count to 0; after 5 agent steps the thread gets `factory:halted` and stops until a human removes it.
 - **No write tokens in agents**: writes happen only in `apply`, with code from the default branch, after schema validation.
 - **Permission checks are off** (`--dangerously-skip-permissions`) on both lanes, by the owner's choice. An agent can run any command on its runner. The repository is public, so issue text can try to steer it. On the Windows box that includes the workstation's files and the Claude token in the job's environment. The GitHub token it holds is read-only.
 - **Issue text is fenced.** `cli.mjs run` fetches the issue for agents woken on one and passes the prompt on stdin. The text goes inside a fence whose tag carries a random per-run nonce, and anything in it that looks like the tag is defanged. Titles, names, labels and other issues' titles sit inside the fence too, and the whole block is capped at 40,000 characters, dropping the oldest comments first.
-- **Windows-lane agents read only project voices.** Agents on the workstation (implementers, test-engineer, build-doctor, perf-sentinel, release-captain) are woken only by humans with write access or by the factory. Their prompt leaves out comments from anyone who isn't an owner, member, collaborator or the factory bot. This narrows, but does not close, the injection path: the agent could still fetch the thread itself. If that isn't enough, the options are to keep an allowlist on that lane or to sandbox the runner.
+- **Windows-lane agents and implementers read only project voices.** Agents on the workstation (implementers, test-engineer, build-doctor, perf-sentinel, release-captain) and every implementer, hosted or not (cpp-implementer, content-builder, story-writer; they can change `factory/` and `.github/`), are woken only by humans with write access or by the factory. Their prompt leaves out comments from anyone who isn't an owner, member, collaborator or the factory bot. Hosted agents that only read or review still see every comment. This narrows, but does not close, the injection path: the agent could still fetch the thread itself. If that isn't enough, the options are to keep an allowlist on that lane or to sandbox the runner.
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
-- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
+- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label. `factory:nits` is not on the list: only the factory sets it, on the bulk-fix issue it creates.
 - **One run per thread and agent**: the agent and apply jobs carry `concurrency` keyed on the issue or PR and the agent, so runs of one agent on one thread queue in order. There is no workflow-level group: GitHub keeps only one pending run per group and cancels the others, which dropped the `needs-spec` wake when triage added three labels at once.
 - **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
 
@@ -139,6 +173,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 This repository is public, so hosted runner minutes are free; what the factory spends is the one Windows box (one editor at a time) and model calls. The rules that keep both down:
 
 - **CI skips the Windows jobs when the change can't reach the game.** The `scope` job runs `factory scope`; a diff touching only docs, `factory/`, `.github/`, tests, plugins or story-free scripts reports `runtime=false` and `unreal` is skipped (a skipped job satisfies the required check). Unknown or empty diffs count as runtime.
+- **Only Unreal or GPU work runs on the Windows box.** Pure code stays on hosted runners whoever the agent is. An approved `area:factory` issue goes to a hosted implementer (the label is advisory: agents can write `area:` labels and approval does not pin them, so a hosted implementer that edits `Source/` fails later in the `unreal` CI job, not before); fix rounds, build fixes, the test-engineer and the review-fixer go hosted when every changed file is in `HARNESS_PATHS` (`factory/lib/routes.mjs` `harnessOnly`). An unknown file list or no area label stays on Windows, as does the content-builder. The `unreal` CI job is skipped by the `scope` job for changes that cannot reach the game.
 - **Perf is measured only for PRs that touch runtime paths** (`PERF_PATHS` in config.mjs: `Source/`, `Config/`, `Plugins/`, non-story `Content/`, `.uproject`, `lore-manifest.json`, the perf budget, `scripts/unreal/`). Other PRs get `factory/perf` = "Not affected" on the hosted lane: no build, no capture, no model, no Claude install.
 - **Commits on main are not measured again.** Their PR was. Take a baseline by hand with `perf.ps1`.
 - **A model is woken for perf only on a regression.**
@@ -175,6 +210,7 @@ Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes p
 | perf-sentinel wakes on `check_run` success | Wakes on `workflow_run` of **Factory CI** | Check runs created by Actions do not trigger workflows. |
 | Lore for code and binaries | Binaries in Lore; code and text on GitHub, both in the same folder | The factory uses GitHub as its event bus. Agents can't submit to Lore (it has no write path that goes through `apply`), so content-builder's assets travel in the run artifact and a human submits them. |
 | perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
+| One concurrency group per bulk-fix issue (`factory-nits`) | No shared group. Nits are recorded and settled by read-modify-write on the issue: re-read to check `updated_at`, write, then verify the items are present; three attempts (`factory/lib/nits.mjs`). | GitHub keeps one pending run per group and cancels the rest, so a shared group would drop nits in a burst, the fault the per-thread groups avoid. The window between the verify read and another writer's write is not closed: a nit lost there is not re-filed automatically. |
 
 ## Setting it up
 

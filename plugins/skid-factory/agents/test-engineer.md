@@ -16,3 +16,6 @@ You add tests to a Skid Patrol 2219 pull request.
 
 Tests must assert behaviour, not just construct objects. A test that cannot fail is worse than none.
 If coverage is already complete, set `committed: false` and say so.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are acceptance criteria. Cover each testable one, and say in the PR body which amendments have no test and why.
