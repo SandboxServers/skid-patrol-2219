@@ -662,6 +662,51 @@ test('factory:autofix opts a human PR into the review-fix loop, and nothing else
   assert.equal(pushPlan('cpp-implementer', { ...out, branch: 'feat/x' }, { ...subject, autofix: false }), null);
 });
 
+test('autofix is on by default for authorized authors and off with factory:no-autofix', async () => {
+  const { autofixOn, autofixUsers } = await import('../factory/lib/config.mjs');
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  assert.deepEqual(autofixUsers(env), ['cadacious']);
+  assert.deepEqual(autofixUsers({ FACTORY_AUTOFIX_USERS: '', FACTORY_REVIEWERS: 'Cadacious' }), ['cadacious'], 'an unset repo variable reaches the job as an empty string');
+  assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, env), true);
+  assert.equal(autofixOn({ labels: [], author: 'stranger' }, env), false);
+  assert.equal(autofixOn({ labels: ['factory:autofix'], author: 'stranger' }, env), true, 'an explicit label still opts in');
+  assert.equal(autofixOn({ labels: ['factory:no-autofix', 'factory:autofix'], author: 'Cadacious' }, env), false, 'opt-out wins');
+  assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, { FACTORY_AUTOFIX_USERS: 'someone', FACTORY_REVIEWERS: 'Cadacious' }), false, 'the autofix list overrides the reviewers');
+  assert.equal(autofixOn({ labels: [], author: undefined }, env), false);
+});
+
+test('review.changes: an authorized author\'s PR gets a fixer with no label; the opt-out label stops it', () => {
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = (pr) => ({ action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } });
+  const info = (over) => ({ agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true, ...over });
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info(), files: ['a.md'] }).wake[0]?.agent, 'review-fixer');
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ noAutofix: true }), files: [] }).wake.length, 0);
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ autofix: false }), files: [] }).wake.length, 0);
+});
+
+test('build.failed: the opt-out label keeps build-doctor off the branch, even a factory/ one', () => {
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = { action: 'build.failed', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 5, head_ref: 'factory/x', head_sha: 's', hop: 1, stage: 'compile', log_tail: '' } };
+  const info = { agent: null, open: true, halted: false, headRef: 'factory/x', headSha: 's', fork: false, noAutofix: true };
+  const w = route('repository_dispatch', payload, { env, pr: info }).wake[0];
+  assert.equal(w.agent, 'build-doctor');
+  assert.equal(w.subject.noAutofix, true);
+  const plan = pushPlan('build-doctor', { fixed: true }, w.subject);
+  assert.equal(plan.remote, 'factory/pr-5-fix');
+  assert.equal(plan.newPrInto, 'factory/x');
+  assert.equal(pushPlan('build-doctor', { fixed: true }, { ...w.subject, noAutofix: false }).remote, 'factory/x');
+});
+
+test('pull_request: subject carries autofix for an authorized author and noAutofix for the opt-out label', () => {
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  const repo = { full_name: 'o/r' };
+  const ev = (labels) => ({ action: 'opened', sender: { login: 'Cadacious', type: 'User' }, repository: repo, pull_request: { number: 3, draft: false, user: { login: 'Cadacious' }, labels: labels.map((name) => ({ name })), head: { ref: 'feat/x', sha: 'a', repo } } });
+  assert.equal(route('pull_request', ev([]), { env }).wake[0].subject.autofix, true);
+  const off = route('pull_request', ev(['factory:no-autofix']), { env }).wake[0].subject;
+  assert.equal(off.noAutofix, true);
+  assert.equal(off.autofix, undefined);
+});
+
 test('scorecard: a run is counted once, rolls up per agent, and survives the comment round trip', async () => {
   const { runEntry, addRun, parseLedger, summarize, render, aggregate: agg } = await import('../factory/lib/scorecard.mjs');
   const t = (agent, cost, hop = 1, run_id = '1') => ({ agent, model: 'sonnet', effort: 'high', hop, run_id, outcome: 'result', started_at: '2026-12-14T00:00:00Z', wall_ms: 12000, model_calls: 1, num_turns: 4, cost_usd: cost, usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 700, cache_creation_input_tokens: 200 } });

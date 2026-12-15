@@ -22,7 +22,7 @@ import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTER
 import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, PERF_PATHS } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, PERF_PATHS, autofixOn } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -149,7 +149,8 @@ async function prInfo(gh, number) {
       agent: parseMarkers(p.body ?? '')[0]?.agent ?? null,
       open: p.state === 'open',
       halted: (p.labels ?? []).some((l) => l.name === LABELS.halted),
-      autofix: (p.labels ?? []).some((l) => l.name === LABELS.autofix),
+      autofix: autofixOn({ labels: (p.labels ?? []).map((l) => l.name), author: p.user?.login }),
+      noAutofix: (p.labels ?? []).some((l) => l.name === LABELS.noAutofix),
       headRef: p.head?.ref,
       headSha: p.head?.sha,
       // Hop markers in a PR body can be forged; the head repository cannot.

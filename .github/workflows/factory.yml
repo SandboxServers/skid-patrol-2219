@@ -25,6 +25,7 @@ permissions: {}
 env:
   FACTORY_BOT_LOGIN: ${{ vars.FACTORY_BOT_LOGIN || 'skid-factory[bot]' }}
   FACTORY_REVIEWERS: ${{ vars.FACTORY_REVIEWERS }}
+  FACTORY_AUTOFIX_USERS: ${{ vars.FACTORY_AUTOFIX_USERS }}   # unset: the reviewers' PRs are fixed by default
 
 jobs:
   route:

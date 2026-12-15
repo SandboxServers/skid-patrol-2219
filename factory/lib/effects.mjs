@@ -54,7 +54,7 @@ export function pushPlan(agent, out, subject = {}) {
   } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
     if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
     local = subject.headRef;
-    remote = isFactoryBranch(local) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
+    remote = (isFactoryBranch(local) && subject.noAutofix !== true) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
   }
   if (!local || !remote) return null;
   const optedIn = subject.autofix === true && local === remote && isBranchName(remote) && !PROTECTED_BRANCHES.has(remote);
@@ -77,7 +77,7 @@ const afterReview = (ok, autoFix) => ok
 
 function reviewChanges(ctx, reviewer, comments) {
   const s = ctx.subject;
-  if (s.type !== 'pr' || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
+  if (s.type !== 'pr' || s.noAutofix === true || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
   const cap = (t, n) => String(t ?? '').slice(0, n);
   return [{
     op: 'dispatch', type: 'review.changes',
