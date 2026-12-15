@@ -1,0 +1,3 @@
+# Single-user workstation: names callers without verifying them. Never expose these ports beyond loopback.
+[server]
+trust_unsigned_identity = true
