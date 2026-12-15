@@ -25,6 +25,7 @@ import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
 import { validateCapture, placeEvidenceComment } from './lib/verify.mjs';
+import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
@@ -912,7 +913,36 @@ function cmdCaptureCheck(a) {
   console.log(`${file} is a valid capture request`);
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck };
+/** `capture-manifest-check --request out/verify/capture.json --dir out/verify`: the manifest against its request. Exit 1 with the problems. */
+function cmdCaptureManifestCheck(a) {
+  const request = String(a.request ?? join('out', 'verify', 'capture.json'));
+  const dir = String(a.dir ?? join('out', 'verify'));
+  const errs = checkCaptureManifest(readJson(join(dir, 'manifest.json')), readJson(request), dir);
+  if (errs.length) { for (const e of errs) console.error(e); process.exit(1); }
+  console.log(`${join(dir, 'manifest.json')} matches ${request}`);
+}
+
+/** `capture-compare --a <dir> --b <dir>`: two runs of one request. Sim state must match exactly and every shot must be inside the tolerance. */
+function cmdCaptureCompare(a) {
+  if (!a.a || !a.b) { console.error('usage: capture-compare --a <dir> --b <dir>'); process.exit(64); }
+  const r = compareRuns(String(a.a), String(a.b));
+  for (const p of r.pixels) console.log(`${p.name}: ${p.match ? 'match' : 'DIFFERS'} meanDiff=${p.meanDiff} fracOver=${p.fracOver}${p.reason ? ` (${p.reason})` : ''}`);
+  if (!r.sim.same) console.error(`sim state differs: ${r.sim.differing.join(', ') || '(no shots)'}`);
+  const bad = r.pixels.filter((p) => !p.match).length;
+  if (!r.sim.same || bad) process.exit(1);
+  console.log(`${r.pixels.length} shots match; sim state identical`);
+}
+
+/** `capture-calibrate --dirs a,b[,c...]`: a measurement across runs on one machine. It does not set TOLERANCE. */
+function cmdCaptureCalibrate(a) {
+  const dirs = String(a.dirs ?? '').split(',').map((d) => d.trim()).filter(Boolean);
+  if (dirs.length < 2) { console.error('usage: capture-calibrate --dirs <dir1,dir2[,dir3...]>'); process.exit(64); }
+  const c = calibrate(dirs);
+  console.log(JSON.stringify({ runs: c.runs, maxMean: c.maxMean, maxFrac: c.maxFrac, worstMean: c.worstMean, worstFrac: c.worstFrac, margin: c.margin, withMargin: c.withMargin, simMismatch: c.simMismatch, incomparable: c.incomparable, calibrated: c.calibrated }, null, 2));
+  if (c.simMismatch || c.incomparable) process.exit(1);
+}
+
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
