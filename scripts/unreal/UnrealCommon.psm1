@@ -75,4 +75,16 @@ function Invoke-Native {
     $LASTEXITCODE
 }
 
-Export-ModuleMember -Function Get-RepoRoot, Find-Uproject, Exit-IfNoProject, Get-LauncherEngines, Find-Engine, Get-EditorCmd, Get-BuildBat, Get-RunUAT, Invoke-Native
+# The Unreal MCP port, read in one place by test.ps1, perf.ps1 and ensure-mcp.ps1. SKID_MCP_PORT when set (the
+# register-runner and agent-windows jobs set it per editor slot), else the editor's default 8000.
+function Get-McpPort {
+    $raw = $env:SKID_MCP_PORT
+    if (-not $raw) { return 8000 }
+    $port = 0
+    if (-not [int]::TryParse($raw.Trim(), [ref]$port) -or $port -lt 1024 -or $port -gt 65535) {
+        throw "SKID_MCP_PORT must be a port number from 1024 to 65535, not '$raw'."
+    }
+    return $port
+}
+
+Export-ModuleMember -Function Get-RepoRoot, Find-Uproject, Exit-IfNoProject, Get-LauncherEngines, Find-Engine, Get-EditorCmd, Get-BuildBat, Get-RunUAT, Invoke-Native, Get-McpPort

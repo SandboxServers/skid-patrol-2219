@@ -19,7 +19,7 @@ Full design: [`docs/design/README.md`](docs/design/README.md). How the factory i
 | Lint workflows | `actionlint` |
 | Workstation check | `npm run check` |
 
-The Unreal scripts find the engine through `UE_ROOT`, then the Launcher's install list and the usual install folders (5.9 preferred). Unreal MCP: `.mcp.json` points at the editor's server on `127.0.0.1:8000/mcp`; start the editor with `-ModelContextProtocolStartServer` (see `docs/factory.md#unreal-mcp`). With no `.uproject` yet they print a notice and exit 0.
+The Unreal scripts find the engine through `UE_ROOT`, then the Launcher's install list and the usual install folders (5.9 preferred). Unreal MCP: `.mcp.json` points at the editor's server on `127.0.0.1:${SKID_MCP_PORT:-8000}/mcp`. `test.ps1`, `perf.ps1` and `ensure-mcp.ps1` read the same port through `Get-McpPort` (`SKID_MCP_PORT`, else 8000); the factory's editor slots set their own port (see `docs/factory.md#unreal-mcp`). Start the editor with `-ModelContextProtocolStartServer`. With no `.uproject` yet they print a notice and exit 0.
 
 ## Module map
 

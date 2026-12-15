@@ -131,8 +131,14 @@ export function perfReport(perf, subject = {}) {
   const table = perf?.status === 'ok' && perf.frame
     ? ['| Thread | avg ms | p95 ms | max ms |', '|---|---|---|---|', row('Frame', perf.frame), row('Game', perf.game), row('Render', perf.render), row('GPU', perf.gpu)].filter((l) => l !== '').join('\n')
     : '';
+  // New captures split load and warm-up frames out (scripts/unreal/perf-frames.mjs). The table and the gate are gameplay only.
+  const gp = perf?.status === 'ok' && perf.gameplay ? perf.gameplay : null;
+  const excluded = (perf?.frames_load ?? 0) + (perf?.frames_warmup ?? 0);
+  const gameplayLine = gp
+    ? `\n\nGameplay: ${gp.frames} frames, ${gp.hitches} hitches (≥ ${perf.hitch_ms ?? 33.3} ms), max ${gp.max} ms.${excluded > 0 ? ` Excluded: ${excluded} load/warm-up frames (${perf.load_ms} ms, longest ${perf.load_max_ms} ms).` : ''}`
+    : '';
   const where = perf?.sha ? ` Commit \`${String(perf.sha).slice(0, 12)}\`${perf.map ? `, map \`${perf.map}\`` : ''}${perf.resolution ? ` at ${perf.resolution}` : ''}${perf.frames ? `, ${perf.frames} frames` : ''}.` : '';
-  return { within_budget: st.state === 'success' && st.measured, frame_ms: st.measured ? Number(perf.frame.p95) : null, budget_ms: Number(perf?.budget_ms ?? 0), report_markdown: `**${st.description}.**${where}${table ? `\n\n${table}` : ''}\n\n<sub>Written by the factory from the capture; no model was called.</sub>` };
+  return { within_budget: st.state === 'success' && st.measured, frame_ms: st.measured ? Number(perf.frame.p95) : null, budget_ms: Number(perf?.budget_ms ?? 0), report_markdown: `**${st.description}.**${where}${table ? `\n\n${table}` : ''}${gameplayLine}\n\n<sub>Written by the factory from the capture; no model was called.</sub>` };
 }
 
 /** Binary assets live in Lore, not git: a human submits them from the editor after review. */

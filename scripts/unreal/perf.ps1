@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS  Capture frame times on the reference scene and write Saved/Perf/latest.json.
            Budget and map come from factory/perf-budget.json.
+           The capture starts with load and warm-up frames (shader, PSO and streaming work). scripts/unreal/perf-frames.mjs
+           classifies them; the report's frame stats, hitch count and p95 gate use gameplay frames only.
 #>
 param(
     [string]$Map,
@@ -17,6 +19,7 @@ if (-not $Map) { $Map = $budget.reference_map }
 if (-not $Seconds) { $Seconds = $budget.seconds }
 # The design target is a mid-range GPU; this box is faster, so it is held to a tighter local budget.
 $limit = if ($env:SKID_PERF_BUDGET_MS) { [double]$env:SKID_PERF_BUDGET_MS } elseif ($budget.workstation_budget_ms) { [double]$budget.workstation_budget_ms } else { [double]$budget.budget_ms }
+$port = Get-McpPort
 $outDir = Join-Path $root 'Saved\Perf'
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $latest = Join-Path $outDir 'latest.json'
@@ -51,7 +54,8 @@ $frames = $Seconds * 60
 $code = Invoke-Native (Get-EditorCmd $engine) @(
     $uproject.FullName, $Map, '-game', '-windowed', "-ResX=$ResX", "-ResY=$ResY",
     '-unattended', '-nosplash', '-NoSound', '-NoVSync', '-csvGpuStats',
-    "-csvCaptureFrames=$frames", '-ExitAfterCsvProfiling', '-ExecCmds=t.MaxFPS 0'
+    "-csvCaptureFrames=$frames", '-ExitAfterCsvProfiling', '-ExecCmds=t.MaxFPS 0',
+    "-ModelContextProtocolPort=$port"
 )
 
 $csv = Get-Csvs | Where-Object { $before -notcontains $_.FullName -and $_.Length -gt 0 } | Sort-Object LastWriteTime | Select-Object -Last 1
@@ -67,28 +71,65 @@ $lines = Get-Content $csv.FullName
 $seen = @{}
 $header = ($lines[0] -split ',') | ForEach-Object { if ($seen[$_]++) { "$_#$($seen[$_])" } else { $_ } }
 $rows = $lines | Select-Object -Skip 1 | ConvertFrom-Csv -Header $header | Where-Object { $_.FrameTime -as [double] }
-function Stat([string]$col) {
-    $v = @($rows | ForEach-Object { $_.$col -as [double] } | Where-Object { $_ -ne $null } | Sort-Object)
-    if (-not $v) { return $null }
-    [pscustomobject]@{
-        avg = [Math]::Round(($v | Measure-Object -Average).Average, 2)
-        p95 = [Math]::Round($v[[Math]::Min($v.Count - 1, [int][Math]::Ceiling($v.Count * 0.95) - 1)], 2)
-        max = [Math]::Round($v[-1], 2)
+
+# Classify the frames (load, warm-up, gameplay) and compute the stats in Node, so the rule is tested in one place.
+# The thresholds come from factory/perf-budget.json; perf-frames.mjs refuses to run without them.
+$framesIn = [ordered]@{
+    thresholds = [ordered]@{
+        load_frame_ms       = $budget.load_frame_ms
+        warmup_min_seconds  = $budget.warmup_min_seconds
+        warmup_median_factor = $budget.warmup_median_factor
+        hitch_ms            = $budget.hitch_ms
+        min_gameplay_frames = $budget.min_gameplay_frames
     }
+    rows = @($rows | ForEach-Object {
+        [ordered]@{
+            FrameTime        = $_.FrameTime
+            GameThreadTime   = $_.GameThreadTime
+            RenderThreadTime = $_.RenderThreadTime
+            GPUTime          = $_.GPUTime
+        }
+    })
 }
-$report = [ordered]@{
-    status     = 'ok'
-    map        = $Map
-    resolution = "${ResX}x${ResY}"
-    frames     = $rows.Count
-    budget_ms  = $limit
-    target_ms  = $budget.budget_ms
-    frame      = Stat 'FrameTime'
-    game       = Stat 'GameThreadTime'
-    render     = Stat 'RenderThreadTime'
-    gpu        = Stat 'GPUTime'
-    csv        = $csv.FullName
+$framesPath = Join-Path $outDir 'frames-input.json'
+$framesIn | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath $framesPath -Encoding utf8
+try {
+    $classified = & node (Join-Path $PSScriptRoot 'perf-frames.mjs') $framesPath
+    if ($LASTEXITCODE -ne 0) { throw "perf-frames.mjs failed (exit $LASTEXITCODE): $($classified -join ' ')" }
+    $result = ($classified -join "`n") | ConvertFrom-Json
+} finally {
+    Remove-Item -LiteralPath $framesPath -Force -ErrorAction SilentlyContinue
 }
-$report.within_budget = ($report.frame.p95 -le $limit)
+
+$report = [ordered]@{ status = $result.status }
+if ($result.reason) { $report.reason = $result.reason }
+$report.map                 = $Map
+$report.resolution          = "${ResX}x${ResY}"
+$report.frames              = $result.frames_total
+$report.frames_total        = $result.frames_total
+$report.frames_load         = $result.frames_load
+$report.frames_warmup       = $result.frames_warmup
+$report.load_ms             = $result.load_ms
+$report.load_max_ms         = $result.load_max_ms
+$report.frame_all_max_ms    = $result.frame_all_max_ms
+$report.hitch_ms            = $result.hitch_ms
+$report.min_gameplay_frames = $result.min_gameplay_frames
+$report.gameplay            = $result.gameplay
+$report.budget_ms           = $limit
+$report.target_ms           = $budget.budget_ms
+# frame, game, render and gpu are gameplay frames only. The gate is the gameplay p95.
+$report.frame               = $result.frame
+$report.game                = $result.game
+$report.render              = $result.render
+$report.gpu                 = $result.gpu
+$report.csv                 = $csv.FullName
+$p95 = $result.frame.p95
+$report.within_budget = ($report.status -eq 'ok' -and $null -ne $p95 -and [double]$p95 -le $limit)
 $report | ConvertTo-Json -Depth 4 | Set-Content $latest
-Write-Host ("Perf: p95 {0} ms / budget {1} ms ({2})" -f $report.frame.p95, $limit, $(if ($report.within_budget) { 'OK' } else { 'OVER' }))
+
+if ($report.status -ne 'ok') {
+    Write-Error "Perf capture failed: $($result.reason)" -ErrorAction Continue
+    exit 1
+}
+$excluded = $result.frames_load + $result.frames_warmup
+Write-Host ("Perf: gameplay p95 {0} ms / budget {1} ms ({2}); gameplay max {3} ms; excluded {4} load/warm-up frames" -f $p95, $limit, $(if ($report.within_budget) { 'OK' } else { 'OVER' }), $result.gameplay.max, $excluded)

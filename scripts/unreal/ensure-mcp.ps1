@@ -12,7 +12,7 @@
 .EXAMPLE   pwsh -NoProfile -File scripts/unreal/ensure-mcp.ps1 -Stop      # stop the editor this script started
 #>
 param(
-    [int]$Port = $(if ($env:SKID_MCP_PORT) { [int]$env:SKID_MCP_PORT } else { 8000 }),
+    [int]$Port,   # default: Get-McpPort (SKID_MCP_PORT, else 8000)
     [int]$TimeoutSeconds = 300,
     [switch]$Probe,
     [switch]$Stop,
@@ -20,6 +20,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'UnrealCommon.psm1') -Force
+if (-not $PSBoundParameters.ContainsKey('Port')) { $Port = Get-McpPort }
 
 $uproject = Find-Uproject
 $markerDir = Join-Path (Get-RepoRoot) 'Saved\Factory'

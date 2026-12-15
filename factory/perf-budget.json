@@ -6,6 +6,11 @@
   "seconds": 60,
   "note": "Measured on the workstation's RTX 4090, which is far above mid-range. Until a mid-range reference machine is calibrated, the 4090 must hold workstation_budget_ms so the mid-range target has headroom.",
   "workstation_budget_ms": 8.0,
+  "load_frame_ms": 250,
+  "warmup_min_seconds": 0.5,
+  "warmup_median_factor": 3,
+  "hitch_ms": 33.3,
+  "min_gameplay_frames": 120,
   "require_capture": false,
   "require_capture_note": "While false (bootstrap), a missing project or reference scene reports 'Not measured' as a pass. Set it to true once the reference scene is mandatory (M1's Harborline course): from then on a missing scene fails factory/perf."
 }
