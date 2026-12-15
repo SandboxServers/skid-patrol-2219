@@ -1,10 +1,21 @@
 // Turn an agent's validated structured output into GitHub effects.
 // Pure: returns a list of effects; github.mjs executes them. Agents never hold write tokens.
 
-import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS } from './config.mjs';
+import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
 import { marker } from './hop.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
+
+/** What happens next, said at the end of each comment: what the factory does by itself, and what needs a person. */
+const auto = (t) => `🤖 **Automatic:** ${t}`;
+const human = (t) => `👤 **Needs you:** ${t}`;
+const IMPLEMENTER_FOR = { systems: 'cpp-implementer', bug: 'cpp-implementer', content: 'content-builder', story: 'story-writer', chore: 'cpp-implementer' };
+export function nextSteps(lines, hop) {
+  const items = lines.filter(Boolean);
+  if (!items.length) return '';
+  const last = hop >= MAX_HOPS && items.some((l) => l.startsWith('🤖')) ? `\n- ⚠️ This was step ${hop}/${MAX_HOPS} without a person: the next automatic step will halt the chain until someone removes \`${LABELS.halted}\`.` : '';
+  return `\n\n**Next steps**\n${items.map((l) => `- ${l}`).join('\n')}${last}`;
+}
 
 /** Agent-proposed labels, filtered to the allowlist. Gate labels can never pass. */
 export function allowedLabels(labels) {
@@ -43,7 +54,7 @@ export function pushPlan(agent, out, subject = {}) {
   } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
     if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
     local = subject.headRef;
-    remote = isFactoryBranch(local) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
+    remote = (isFactoryBranch(local) && subject.noAutofix !== true) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
   }
   if (!local || !remote) return null;
   const optedIn = subject.autofix === true && local === remote && isBranchName(remote) && !PROTECTED_BRANCHES.has(remote);
@@ -58,9 +69,15 @@ export const pushTarget = (agent, out, subject) => pushPlan(agent, out, subject)
  * A blocking review on a factory/ branch wakes the agent that wrote it to fix the comments.
  * Human branches are never touched; MAX_HOPS bounds the rounds.
  */
+/** Does a blocking review wake someone to fix it on this PR? */
+const reviewFix = (ctx) => ctx.subject.type === 'pr' && (isFactoryBranch(ctx.subject.headRef ?? '') || ctx.subject.autofix === true);
+const afterReview = (ok, autoFix) => ok
+  ? [auto('this check passed. When every check is green the factory @-mentions the reviewers.'), human('review and merge when the factory pings you. Only a person merges.')]
+  : [autoFix ? auto('the implementer is woken to fix the blocking comments on this branch and the checks re-run.') : human(`address the blocking comments. The factory does not touch a human's branch; add \`${LABELS.autofix}\` to the PR to let review-fixer do it.`)];
+
 function reviewChanges(ctx, reviewer, comments) {
   const s = ctx.subject;
-  if (s.type !== 'pr' || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
+  if (s.type !== 'pr' || s.noAutofix === true || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
   const cap = (t, n) => String(t ?? '').slice(0, n);
   return [{
     op: 'dispatch', type: 'review.changes',
@@ -166,18 +183,18 @@ export function stopEffects(agent, stop, ctx) {
 export function planEffects(agent, out, ctx) {
   const { hop, subject } = ctx;
   const n = subject.number;
-  const say = (text) => signed(text, hop, agent);
+  const say = (text, ...next) => signed(text + nextSteps(next, hop), hop, agent);
   const fx = [];
 
   switch (agent) {
     case 'triage': {
       if (out.duplicate_of) {
-        fx.push({ op: 'comment', issue: n, body: say(`Duplicate of #${out.duplicate_of}.\n\n${out.summary}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`Duplicate of #${out.duplicate_of}.\n\n${out.summary}`, 'Nothing further: closed as a duplicate. Reopen it if that is wrong.') });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.duplicate] });
         fx.push({ op: 'close', issue: n, reason: 'not_planned' });
         break;
       }
-      fx.push({ op: 'comment', issue: n, body: say(`**Triage:** ${out.kind}\n\n${out.summary}`) });
+      fx.push({ op: 'comment', issue: n, body: say(`**Triage:** ${out.kind}\n\n${out.summary}`, out.needs_spec ? auto('spec-writer writes the design brief next (`needs-spec`).') : human(`no brief was requested. Add \`${LABELS.needsSpec}\` if you want the factory to write one.`)) });
       const labels = allowedLabels([`kind:${out.kind}`, ...out.labels.filter((l) => !String(l).trim().startsWith('kind:'))]);
       if (out.needs_spec) labels.push(LABELS.needsSpec);
       fx.push(...replaceKind(n, out.kind));
@@ -186,7 +203,10 @@ export function planEffects(agent, out, ctx) {
     }
     case 'spec-writer': {
       const qs = out.open_questions.length ? `\n\n### Open questions\n${out.open_questions.map((q) => `- ${q}`).join('\n')}` : '';
-      fx.push({ op: 'comment', issue: n, body: say(`## Design brief\n\n${out.brief_markdown}${qs}`) });
+      fx.push({ op: 'comment', issue: n, body: say(`## Design brief\n\n${out.brief_markdown}${qs}`,
+        out.kind === 'systems' ? auto('architect writes the module and test plan next (`needs-plan`).') : null,
+        out.open_questions.length ? human('answer the open questions above (edit the issue or reply), then re-request a brief if the answers change the design.') : null,
+        out.kind === 'systems' ? human(`after the plan appears, review brief and plan, then add \`${LABELS.specApproved}\` to start ${IMPLEMENTER_FOR[out.kind]}.`) : human(`review the brief, then add \`${LABELS.specApproved}\` to start ${IMPLEMENTER_FOR[out.kind] ?? 'the implementer'}. Editing it after approval stops the run.`)) });
       fx.push({ op: 'removeLabel', issue: n, label: LABELS.needsSpec });
       fx.push(...replaceKind(n, out.kind));
       fx.push({ op: 'addLabels', issue: n, labels: allowedLabels([`kind:${out.kind}`]) });
@@ -195,7 +215,7 @@ export function planEffects(agent, out, ctx) {
       break;
     }
     case 'architect': {
-      fx.push({ op: 'comment', issue: n, body: say(`## Module plan\n\n${out.module_plan_markdown}\n\n## Test plan\n\n${out.test_plan_markdown}`) });
+      fx.push({ op: 'comment', issue: n, body: say(`## Module plan\n\n${out.module_plan_markdown}\n\n## Test plan\n\n${out.test_plan_markdown}`, human(`review the brief and this plan, then add \`${LABELS.specApproved}\` to start cpp-implementer. Editing either after approval stops the run.`)) });
       fx.push({ op: 'removeLabel', issue: n, label: LABELS.needsPlan });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.specReady] });
       break;
@@ -206,37 +226,37 @@ export function planEffects(agent, out, ctx) {
       // Woken by review.changes: the PR exists; report on it instead of opening another.
       if (subject.type === 'pr') {
         if (out.status === 'blocked') {
-          fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`) });
+          fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`, human('read what blocked the fix and either push a change yourself or reply on the PR. The factory will not retry on its own.')) });
           fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         } else {
           if (!pushPlan(agent, out, subject)) throw new Error(`branch "${subject.headRef}" is not a factory/ branch`);
-          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}`) });
+          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}`, auto('reviewers and Factory CI re-run on the new commit.'), /Lore/i.test(loreAssetsNote(out, ctx)) ? human('submit the listed Lore assets from the editor before merging.') : null) });
         }
         break;
       }
       if (out.status === 'blocked') {
-        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:**\n\n${out.body_markdown}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:**\n\n${out.body_markdown}`, human(`resolve what is blocking (answer here or fix the brief), remove \`${LABELS.blocker}\`, then remove and re-add \`${LABELS.specApproved}\` to retry.`)) });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         break;
       }
       if (!isFactoryBranch(out.branch)) throw new Error(`branch "${out.branch}" is not a factory/ branch`);
       // Ready with no commits (a content run that only saved binaries, say) is not a pull request.
       if (ctx.pushed === false) {
-        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:** the run reported ready, but \`${out.branch}\` has no new commits, so there is nothing to open a pull request from.${loreAssetsNote(out, ctx)}\n\n${out.body_markdown}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:** the run reported ready, but \`${out.branch}\` has no new commits, so there is nothing to open a pull request from.${loreAssetsNote(out, ctx)}\n\n${out.body_markdown}`, human(`check why nothing was committed, remove \`${LABELS.blocker}\`, then remove and re-add \`${LABELS.specApproved}\` to retry.`)) });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         break;
       }
-      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent), issue: n });
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
     }
     case 'review-fixer': {
       if (out.status === 'blocked') {
-        fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`, human('read what blocked the fix and address it yourself. The factory will not retry on its own.')) });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
       } else {
         if (!pushPlan(agent, out, subject)) throw new Error(`pull request #${n} is not opted in (${LABELS.autofix}) or its branch cannot be pushed`);
-        fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}`, auto('reviewers and Factory CI re-run on the new commit.')) });
       }
       break;
     }
@@ -244,9 +264,9 @@ export function planEffects(agent, out, ctx) {
       const plan = pushPlan(agent, out, subject);
       const list = out.tests_added.length ? `\n\n${out.tests_added.map((t) => `- \`${t}\``).join('\n')}` : '';
       if (plan?.newPrInto) {
-        fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Tests for #${n}`, body: signed(`Tests for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch. Merge it into your branch to take them.\n\n${out.summary_markdown}${list}`, hop, agent), issue: n });
+        fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Tests for #${n}`, body: signed(`Tests for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch. Merge it into your branch to take them.\n\n${out.summary_markdown}${list}${nextSteps([human('merge this pull request into your branch to take the tests.')], hop)}`, hop, agent), issue: n });
       } else {
-        fx.push({ op: 'comment', issue: n, body: say(`## Tests\n\n${out.summary_markdown}${list}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`## Tests\n\n${out.summary_markdown}${list}`, auto('Factory CI runs on the new commit and the reviewers re-run.')) });
       }
       break;
     }
@@ -257,9 +277,10 @@ export function planEffects(agent, out, ctx) {
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`${out.summary_markdown}${contractNote(out.contract)}`),
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}`, ...afterReview(pass, reviewFix(ctx))),
         comments: out.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: `${c.blocking ? '**Blocking:** ' : ''}${c.body}${c.lenses?.length ? `\n\n<sub>Found by: ${c.lenses.map((l) => LENS_NAMES[l] ?? l).join(', ')}</sub>` : ''}` })),
       });
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking comments.' });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking comments' : 'Blocking review comments open', targetUrl: ctx.runUrl });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.comments.filter((c) => c.blocking)]));
       break;
@@ -269,9 +290,10 @@ export function planEffects(agent, out, ctx) {
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}`),
+        body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}`, ...afterReview(pass, reviewFix(ctx))),
         comments: out.findings.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}` })),
       });
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest originality review passes.' });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.originality, state: pass ? 'success' : 'failure', description: pass ? 'Original' : 'A beat reads as a copy', targetUrl: ctx.runUrl });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...out.findings.map((f) => ({ path: f.path, line: f.line, body: `Too close to: ${f.too_close_to}. ${f.why} Try instead: ${f.suggestion}` }))]));
       break;
@@ -279,7 +301,7 @@ export function planEffects(agent, out, ctx) {
     case 'perf-sentinel': {
       // The factory's own capture (ctx.perf) decides the status; the agent (or the factory) explains it.
       const st = perfStatus(ctx.perf, subject);
-      if (subject.type === 'pr') fx.push({ op: 'comment', issue: n, body: say(`## Performance\n\n${out.report_markdown}`) });
+      if (subject.type === 'pr') fx.push({ op: 'comment', issue: n, body: say(`## Performance\n\n${out.report_markdown}`, ...afterReview(!st.regressed, reviewFix(ctx))) });
       fx.push({ op: 'status', sha: subject.headSha, context: STATUS.perf, state: st.state, description: st.description, targetUrl: ctx.runUrl });
       if (st.regressed) fx.push(...reviewChanges(ctx, agent, [{ path: '(perf)', body: `${st.description}\n\n${out.report_markdown}` }]));
       break;
@@ -287,9 +309,9 @@ export function planEffects(agent, out, ctx) {
     case 'build-doctor': {
       const plan = pushPlan(agent, out, subject);
       if (plan?.newPrInto) {
-        fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Build fix for #${n}`, body: signed(`A build fix for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch.\n\n${out.diagnosis_markdown}`, hop, agent), issue: n });
+        fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Build fix for #${n}`, body: signed(`A build fix for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch.\n\n${out.diagnosis_markdown}${nextSteps([human('merge this pull request into your branch to take the fix.')], hop)}`, hop, agent), issue: n });
       } else {
-        fx.push({ op: 'comment', issue: n, body: say(`## Build doctor: ${out.fixed ? 'fix pushed' : 'needs a human'}\n\n${out.diagnosis_markdown}`) });
+        fx.push({ op: 'comment', issue: n, body: say(`## Build doctor: ${out.fixed ? 'fix pushed' : 'needs a human'}\n\n${out.diagnosis_markdown}`, out.fixed ? auto('Factory CI re-runs on the pushed fix.') : human(`read the diagnosis and fix it by hand; \`${LABELS.blocker}\` is set. Remove it when resolved.`)) });
       }
       if (!out.fixed) fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
       break;
