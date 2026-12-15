@@ -243,8 +243,9 @@ export function parseLoad(text) {
     const ram = num('ram');
     const cpu = col.cpu == null ? undefined : num('cpu');
     const gpu = col.gpu == null ? undefined : num('gpu');
+    // active jobs is a count: a fractional or negative value is a bad row, not something to round
     const bad = cells.length !== headers.length || !Number.isFinite(t)
-      || !Number.isFinite(active) || !Number.isFinite(ram) || Number.isNaN(cpu) || Number.isNaN(gpu);
+      || !Number.isInteger(active) || active < 0 || !Number.isFinite(ram) || Number.isNaN(cpu) || Number.isNaN(gpu);
     if (bad || active == null || ram == null) {
       malformed++;
       continue;
@@ -256,39 +257,81 @@ export function parseLoad(text) {
 }
 
 const meanOf = (xs) => (xs.length ? sum(xs) / xs.length : null);
+// Reductions, not Math.min(...xs): a long load file would overflow the argument limit.
+const maxOf = (xs) => xs.reduce((a, b) => (b > a ? b : a), -Infinity);
+const minOf = (xs) => xs.reduce((a, b) => (b < a ? b : a), Infinity);
 
-/**
- * Hourly load summary from a parsed load file. Levels count the hours whose busiest sample had 0, 1, 2 or 3+
- * active jobs. `editor_slots` is descriptive only: how many editor sessions of editorRamGb the 5th-percentile
- * free RAM could hold. It is not a recommendation.
- */
-export function loadSummary(parsed, { editorRamGb = null } = {}) {
-  if (!parsed?.ok) return null;
-  const byHour = new Map();
-  for (const r of parsed.rows) {
-    const h = new Date(r.t).toISOString().slice(0, 13);
-    byHour.set(h, [...(byHour.get(h) ?? []), r]);
-  }
-  const levels = { 0: 0, 1: 0, 2: 0, '3+': 0 };
-  for (const rs of byHour.values()) {
-    const max = Math.max(...rs.map((r) => r.active));
-    levels[max >= 3 ? '3+' : String(max)]++;
-  }
-  const rows = parsed.rows;
+/** The figures for one set of samples: active jobs (mean, p95, max), free RAM (min, p5), CPU and GPU (mean, p95). */
+function loadAggregate(rows) {
+  const active = rows.map((r) => r.active);
   const ram = rows.map((r) => r.ram_gb);
   const cpu = rows.map((r) => r.cpu).filter((v) => v !== undefined);
   const gpu = rows.map((r) => r.gpu).filter((v) => v !== undefined);
-  const ramP5 = percentile(ram, 5);
+  return {
+    samples: rows.length,
+    active: { mean: r2(meanOf(active)), p95: percentile(active, 95), max: maxOf(active) },
+    ram: { min: r2(minOf(ram)), p5: r2(percentile(ram, 5)) },
+    cpu: cpu.length ? { mean: r2(meanOf(cpu)), p95: r2(percentile(cpu, 95)) } : null,
+    gpu: gpu.length ? { mean: r2(meanOf(gpu)), p95: r2(percentile(gpu, 95)) } : null,
+  };
+}
+
+/** Group samples by a key, in key order. */
+function groupBy(rows, keyOf) {
+  const m = new Map();
+  for (const r of rows) {
+    const k = keyOf(r);
+    if (!m.has(k)) m.set(k, []);
+    m.get(k).push(r);
+  }
+  return [...m.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+const utcHour = (t) => new Date(t).toISOString().slice(0, 13);   // 2026-12-15T10
+const utcDay = (t) => new Date(t).toISOString().slice(0, 10);    // 2026-12-15
+const utcHourOfDay = (t) => String(new Date(t).getUTCHours()).padStart(2, '0');
+
+/**
+ * Load summary from a parsed load file, all times UTC.
+ * - hourly: each hour's figures; levels count the hours whose busiest sample had 0, 1, 2 or 3+ active jobs.
+ * - by_hour_of_day / by_day: the same figures grouped over the whole window (00-23, and each date).
+ * - peak: the most active jobs at any sample, and when. lowest_ram_busy: the lowest free RAM at any sample with
+ *   at least one job active, and how many jobs were active then.
+ * - editor_slots is descriptive only: how many editor sessions of editorRamGb the 5th-percentile free RAM could
+ *   hold. It is not a recommendation.
+ */
+export function loadSummary(parsed, { editorRamGb = null } = {}) {
+  if (!parsed?.ok) return null;
+  const rows = parsed.rows;
+  const hourly = groupBy(rows, (r) => utcHour(r.t));
+  const levels = { 0: 0, 1: 0, 2: 0, '3+': 0 };
+  for (const [, rs] of hourly) {
+    const max = maxOf(rs.map((r) => r.active));
+    levels[max >= 3 ? '3+' : String(max)]++;
+  }
+  const overall = loadAggregate(rows);
+  const peakRow = rows.reduce((best, r) => (r.active > best.active ? r : best), rows[0]);
+  const busy = rows.filter((r) => r.active > 0);
+  const lowest = busy.length ? busy.reduce((best, r) => (r.ram_gb < best.ram_gb ? r : best), busy[0]) : null;
+  const ramP5 = overall.ram.p5;
   return {
     samples: rows.length,
     malformed: parsed.malformed,
-    hours: byHour.size,
+    hours: hourly.length,
     levels,
-    active_mean: r2(meanOf(rows.map((r) => r.active))),
-    ram_free_p5_gb: r2(ramP5),
-    ram_free_min_gb: r2(Math.min(...ram)),
-    cpu: cpu.length ? { mean: r2(meanOf(cpu)), p95: r2(percentile(cpu, 95)) } : null,
-    gpu: gpu.length ? { mean: r2(meanOf(gpu)), p95: r2(percentile(gpu, 95)) } : null,
+    active_mean: overall.active.mean,
+    active: overall.active,
+    peak: { active: peakRow.active, at: new Date(peakRow.t).toISOString() },
+    lowest_ram_busy: lowest
+      ? { ram_gb: r2(lowest.ram_gb), active: lowest.active, at: new Date(lowest.t).toISOString() }
+      : null,
+    ram_free_p5_gb: ramP5,
+    ram_free_min_gb: overall.ram.min,
+    cpu: overall.cpu,
+    gpu: overall.gpu,
+    hourly: hourly.map(([hour, rs]) => ({ hour, ...loadAggregate(rs) })),
+    by_hour_of_day: groupBy(rows, (r) => utcHourOfDay(r.t)).map(([hour, rs]) => ({ hour, ...loadAggregate(rs) })),
+    by_day: groupBy(rows, (r) => utcDay(r.t)).map(([day, rs]) => ({ day, ...loadAggregate(rs) })),
     editor_slots: editorRamGb ? Math.floor(ramP5 / editorRamGb) : null,
     editor_ram_gb: editorRamGb,
   };
@@ -333,6 +376,7 @@ const fmt = (r) => {
 };
 const usd = (n) => `$${Number(n ?? 0).toFixed(2)}`;
 const cellOr = (v, unit = '') => (v == null ? '–' : `${v}${unit}`);
+const loadRow = (label, g) => `| ${label} | ${g.samples} | ${cellOr(g.active.mean)} | ${cellOr(g.active.p95)} | ${cellOr(g.active.max)} | ${cellOr(g.ram.min)} | ${cellOr(g.ram.p5)} | ${g.cpu ? `${g.cpu.mean} / ${g.cpu.p95}` : '–'} | ${g.gpu ? `${g.gpu.mean} / ${g.gpu.p95}` : '–'} |`;
 
 /** The report as markdown: a workflow summary or an artifact. Every rate shows its numerator and denominator. */
 export function renderMetrics(m) {
@@ -380,12 +424,26 @@ export function renderMetrics(m) {
     L.push('| Figure | Value |', '|---|---|',
       `| Samples / hours | ${l.samples} / ${l.hours} (${l.malformed} malformed row(s) skipped) |`,
       `| Hours by busiest active jobs: 0 / 1 / 2 / 3+ | ${l.levels[0]} / ${l.levels[1]} / ${l.levels[2]} / ${l.levels['3+']} |`,
-      `| Active jobs, mean | ${cellOr(l.active_mean)} |`,
+      `| Active jobs, mean / p95 / max | ${cellOr(l.active.mean)} / ${cellOr(l.active.p95)} / ${cellOr(l.active.max)} |`,
+      `| Peak active jobs | ${l.peak.active} at ${l.peak.at} |`,
+      `| Lowest free RAM while jobs were active | ${l.lowest_ram_busy ? `${l.lowest_ram_busy.ram_gb} GB while ${l.lowest_ram_busy.active} job(s) were active (${l.lowest_ram_busy.at})` : '– (no sample with an active job)'} |`,
       `| Free RAM (GB), 5th percentile / minimum | ${cellOr(l.ram_free_p5_gb)} / ${cellOr(l.ram_free_min_gb)} |`,
       `| CPU %, mean / p95 | ${l.cpu ? `${l.cpu.mean} / ${l.cpu.p95}` : '–'} |`,
       `| GPU %, mean / p95 | ${l.gpu ? `${l.gpu.mean} / ${l.gpu.p95}` : '–'} |`);
     if (l.editor_ram_gb) L.push(`| Editor slots of ${l.editor_ram_gb} GB that the 5th-percentile free RAM would hold (descriptive) | ${cellOr(l.editor_slots)} |`);
-    L.push('');
+    L.push('', 'Times are UTC.', '');
+    if (l.by_hour_of_day.length) {
+      L.push('By hour of day (UTC, all days together)', '',
+        '| Hour | Samples | Active mean | Active p95 | Active max | RAM min (GB) | RAM p5 (GB) | CPU mean / p95 | GPU mean / p95 |', '|---|--:|--:|--:|--:|--:|--:|--:|--:|');
+      for (const h of l.by_hour_of_day) L.push(loadRow(h.hour, h));
+      L.push('');
+    }
+    if (l.by_day.length) {
+      L.push('By day (UTC)', '',
+        '| Day | Samples | Active mean | Active p95 | Active max | RAM min (GB) | RAM p5 (GB) | CPU mean / p95 | GPU mean / p95 |', '|---|--:|--:|--:|--:|--:|--:|--:|--:|');
+      for (const d of l.by_day) L.push(loadRow(d.day, d));
+      L.push('');
+    }
   } else {
     L.push(`No load data: ${m.load_error}.`, '');
   }

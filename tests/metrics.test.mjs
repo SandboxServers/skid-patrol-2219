@@ -281,3 +281,124 @@ test('the load summary gives the mean active jobs and the CPU and GPU mean and p
   assert.ok(s.gpu.p95 >= 92 && s.gpu.p95 <= 95, `gpu p95 ${s.gpu.p95}`);
   assert.equal(s.editor_slots, null);
 });
+
+test('active jobs: mean, p95 and max over the samples (GOOD_LOAD: 1.8, 4, 4)', () => {
+  const s = loadSummary(parseLoad(GOOD_LOAD));
+  assert.deepEqual(s.active, { mean: 1.8, p95: 4, max: 4 });
+});
+
+test('the peak is the most active jobs at any sample, and when it happened (UTC)', () => {
+  const s = loadSummary(parseLoad(GOOD_LOAD));
+  assert.deepEqual(s.peak, { active: 4, at: '2026-12-15T12:30:00.000Z' });
+});
+
+test('lowest free RAM while jobs were active ignores idle samples, even when the idle sample has the lowest RAM', () => {
+  // the 3 GB sample is idle, so the busy minimum is the 7 GB sample
+  const text = [
+    'time,free_ram_gb,active_jobs',
+    '2026-12-15T10:00:00Z,3,0',
+    '2026-12-15T10:30:00Z,9,2',
+    '2026-12-15T11:00:00Z,7,1',
+  ].join('\n');
+  const s = loadSummary(parseLoad(text));
+  assert.equal(s.ram_free_min_gb, 3);
+  assert.deepEqual(s.lowest_ram_busy, { ram_gb: 7, active: 1, at: '2026-12-15T11:00:00.000Z' });
+  const g = loadSummary(parseLoad(GOOD_LOAD));
+  assert.deepEqual(g.lowest_ram_busy, { ram_gb: 8, active: 3, at: '2026-12-15T12:00:00.000Z' });
+});
+
+test('no busy sample: lowest_ram_busy is null and the report says so', () => {
+  const text = 'time,free_ram_gb,active_jobs\n2026-12-15T10:00:00Z,14,0\n';
+  const s = loadSummary(parseLoad(text));
+  assert.equal(s.lowest_ram_busy, null);
+  assert.match(renderMetrics(lifecycle(ITEMS, { load: parseLoad(text) })), /Lowest free RAM while jobs were active \| – \(no sample with an active job\)/);
+});
+
+test('hourly figures: each UTC hour has its own active mean, p95, max and RAM minimum', () => {
+  const s = loadSummary(parseLoad(GOOD_LOAD));
+  const byHour = Object.fromEntries(s.hourly.map((h) => [h.hour, h]));
+  assert.deepEqual(Object.keys(byHour), ['2026-12-15T10', '2026-12-15T11', '2026-12-15T12']);
+  assert.deepEqual(byHour['2026-12-15T10'].active, { mean: 0, p95: 0, max: 0 });
+  assert.equal(byHour['2026-12-15T10'].ram.min, 12);
+  assert.deepEqual(byHour['2026-12-15T11'].active, { mean: 2, p95: 2, max: 2 });
+  assert.equal(byHour['2026-12-15T11'].ram.min, 10);
+  assert.deepEqual(byHour['2026-12-15T12'].active, { mean: 3.5, p95: 4, max: 4 });
+  assert.equal(byHour['2026-12-15T12'].ram.min, 8);
+  assert.equal(byHour['2026-12-15T12'].ram.p5, 8);
+});
+
+test('by hour of day: the same clock hour on different days is one group, and by day groups by UTC date', () => {
+  const text = [
+    'time,free_ram_gb,active_jobs,cpu_pct,gpu_pct',
+    '2026-12-15T23:00:00Z,6,1,40,30',
+    '2026-12-16T00:00:00Z,7,0,10,5',
+    '2026-12-16T23:30:00Z,9,2,70,60',
+  ].join('\n');
+  const s = loadSummary(parseLoad(text));
+  const hod = Object.fromEntries(s.by_hour_of_day.map((h) => [h.hour, h]));
+  assert.deepEqual(s.by_hour_of_day.map((h) => h.hour), ['00', '23']);
+  assert.equal(hod['23'].samples, 2);
+  assert.deepEqual(hod['23'].active, { mean: 1.5, p95: 2, max: 2 });
+  assert.equal(hod['23'].ram.min, 6);
+  assert.equal(hod['00'].samples, 1);
+  const days = Object.fromEntries(s.by_day.map((d) => [d.day, d]));
+  assert.deepEqual(Object.keys(days), ['2026-12-15', '2026-12-16']);
+  assert.equal(days['2026-12-15'].samples, 1);
+  assert.deepEqual(days['2026-12-16'].active, { mean: 1, p95: 2, max: 2 });
+  assert.equal(days['2026-12-16'].ram.min, 7);
+  assert.deepEqual(days['2026-12-16'].cpu, { mean: 40, p95: 70 });
+  assert.equal(s.hours, 3);
+});
+
+test('the hourly levels count each hour once across days, and their sum is the hour count', () => {
+  const text = [
+    'time,free_ram_gb,active_jobs',
+    '2026-12-15T23:00:00Z,6,1',
+    '2026-12-16T00:00:00Z,7,0',
+    '2026-12-16T23:30:00Z,9,2',
+  ].join('\n');
+  const s = loadSummary(parseLoad(text));
+  assert.deepEqual(s.levels, { 0: 1, 1: 1, 2: 1, '3+': 0 });
+  assert.equal(Object.values(s.levels).reduce((a, b) => a + b, 0), s.hours);
+});
+
+test('a fractional or negative active-jobs value is a malformed row, not a level bucket', () => {
+  const text = [
+    'time,free_ram_gb,active_jobs',
+    '2026-12-15T10:00:00Z,14,1.5',
+    '2026-12-15T10:30:00Z,12,-1',
+    '2026-12-15T11:00:00Z,10,2',
+  ].join('\n');
+  const p = parseLoad(text);
+  assert.equal(p.ok, true);
+  assert.equal(p.rows.length, 1);
+  assert.equal(p.malformed, 2);
+  const s = loadSummary(p);
+  assert.ok(Object.values(s.levels).every((v) => Number.isFinite(v)), JSON.stringify(s.levels));
+  assert.deepEqual(s.levels, { 0: 0, 1: 0, 2: 1, '3+': 0 });
+});
+
+test('the load section shows active p95 and max, the peak, the busy-RAM minimum, and the hour-of-day and day tables', () => {
+  const md = renderMetrics(lifecycle(ITEMS, { load: parseLoad(GOOD_LOAD), editorRamGb: 4 }));
+  assert.match(md, /\| Active jobs, mean \/ p95 \/ max \| 1\.8 \/ 4 \/ 4 \|/);
+  assert.match(md, /\| Peak active jobs \| 4 at 2026-12-15T12:30:00\.000Z \|/);
+  assert.match(md, /\| Lowest free RAM while jobs were active \| 8 GB while 3 job\(s\) were active \(2026-12-15T12:00:00\.000Z\) \|/);
+  assert.match(md, /By hour of day \(UTC, all days together\)/);
+  assert.match(md, /\| 12 \| 2 \| 3\.5 \| 4 \| 4 \| 8 \| 8 \| 89 \/ 90 \| 93\.5 \/ 95 \|/);
+  assert.match(md, /By day \(UTC\)/);
+  assert.match(md, /\| 2026-12-15 \| 5 \| 1\.8 \| 4 \| 4 \| 8 \| 8 \| 50 \/ 90 \| 54\.4 \/ 95 \|/);
+});
+
+test('a long load file is summarised without overflowing the argument limit or going quadratic', () => {
+  const lines = ['time,free_ram_gb,active_jobs,cpu_pct,gpu_pct'];
+  const start = Date.parse('2026-12-15T00:00:00Z');
+  for (let i = 0; i < 200000; i++) {
+    lines.push(`${new Date(start + i * 1000).toISOString()},${8 + (i % 7)},${i % 4},${i % 100},${i % 90}`);
+  }
+  const t0 = Date.now();
+  const s = loadSummary(parseLoad(lines.join('\n')));
+  assert.equal(s.samples, 200000);
+  assert.equal(s.active.max, 3);
+  assert.equal(s.ram_free_min_gb, 8);
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+});

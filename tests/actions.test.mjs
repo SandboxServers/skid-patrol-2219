@@ -57,8 +57,10 @@ test('backfill fills queued_s from created to job start, and publish from the ap
   const out = await backfillRuns(runs, reader);
   assert.equal(out.runs[0].queued_s, 150);
   assert.equal(out.runs[1].queued_s, 40);
-  assert.deepEqual(out.runs[0].publish, { failed: [] });
-  assert.deepEqual(out.filled, { queued: 2, publish: 2, unreadable: 0 });
+  // two ledger runs share one apply job, so it cannot be tied to either run: publish stays unset
+  assert.equal(out.runs[0].publish, undefined);
+  assert.equal(out.runs[1].publish, undefined);
+  assert.deepEqual(out.filled, { queued: 2, publish: 0, unreadable: 0 });
   // one job list and one run record, cached: the second run costs no calls
   assert.equal(out.calls, 2);
   assert.deepEqual(gh.calls, [`GET ${JOBS_PATH}`, `GET ${RUN_PATH}`]);
@@ -104,4 +106,84 @@ test('a lookup that fails is counted as unreadable and not guessed', async () =>
   assert.equal(out.filled.unreadable, 2);
   assert.equal(out.errors, 1, 'the failed job list is fetched once, then remembered as unreadable');
   assert.equal(gh.calls.length, 1);
+});
+
+const APPLY_RUN = (runId, agent, extra = {}) => ({ run_id: runId, agent, ...extra });
+
+test('two apply jobs with different conclusions in one workflow run: neither run is stamped with either conclusion', async () => {
+  const path = '/repos/{repo}/actions/runs/901/jobs?per_page=100';
+  const gh = fakeGh({
+    [path]: {
+      jobs: [
+        { name: 'agent-hosted (a)', started_at: '2026-12-15T10:01:00Z' },
+        { name: 'agent-hosted (b)', started_at: '2026-12-15T10:01:00Z' },
+        { name: 'apply (a)', conclusion: 'success' },
+        { name: 'apply (b)', conclusion: 'failure' },
+      ],
+    },
+  });
+  const out = await backfillRuns([APPLY_RUN(901, 'a'), APPLY_RUN(901, 'b')], createActionsReader({ gh }));
+  assert.equal(out.runs[0].publish, undefined, 'a must not inherit the success or the failure of the other wake');
+  assert.equal(out.runs[1].publish, undefined, 'b must not inherit the failure that belongs to it or to a');
+  assert.equal(out.filled.publish, 0);
+});
+
+test('one apply job and one ledger run in its workflow run: the conclusion is attributed to that run', async () => {
+  const path = '/repos/{repo}/actions/runs/902/jobs?per_page=100';
+  const gh = fakeGh({ [path]: { jobs: [{ name: 'apply', conclusion: 'failure' }] } });
+  const out = await backfillRuns([APPLY_RUN(902, 'code-reviewer', { outcome: 'result' })], createActionsReader({ gh }));
+  assert.deepEqual(out.runs[0].publish, { failed: [] });
+});
+
+test('apply jobs in separate workflow runs are each attributed to their own run', async () => {
+  const gh = fakeGh({
+    '/repos/{repo}/actions/runs/903/jobs?per_page=100': { jobs: [{ name: 'apply (a)', conclusion: 'success' }] },
+    '/repos/{repo}/actions/runs/904/jobs?per_page=100': { jobs: [{ name: 'apply (b)', conclusion: 'failure' }] },
+  });
+  const out = await backfillRuns([APPLY_RUN(903, 'a'), APPLY_RUN(904, 'b')], createActionsReader({ gh }));
+  assert.equal(out.runs[0].publish, 'ok');
+  assert.deepEqual(out.runs[1].publish, { failed: [] });
+});
+
+test('a run that did not end in a result is not the candidate for the apply job', async () => {
+  const gh = fakeGh({
+    '/repos/{repo}/actions/runs/905/jobs?per_page=100': { jobs: [{ name: 'apply', conclusion: 'success' }] },
+  });
+  const runs = [APPLY_RUN(905, 'a', { outcome: 'result' }), APPLY_RUN(905, 'triage', { outcome: 'error' })];
+  const out = await backfillRuns(runs, createActionsReader({ gh }));
+  assert.equal(out.runs[0].publish, 'ok');
+  assert.equal(out.runs[1].publish, undefined);
+});
+
+test('agent jobs with no name: the one started agent job is the queue time for the one ledger run', async () => {
+  // factory.yml's agent jobs carry no name, so only the agent- prefix and the started time identify them
+  const gh = fakeGh({
+    [RUN_PATH]: routes[RUN_PATH],
+    '/repos/{repo}/actions/runs/906/jobs?per_page=100': {
+      jobs: [
+        { name: 'route', started_at: '2026-12-15T10:00:10Z' },
+        { name: 'agent-windows (matrix)', started_at: '2026-12-15T10:02:30Z' },
+        { name: 'agent-hosted (matrix)', started_at: null },
+        { name: 'apply', conclusion: 'success' },
+      ],
+    },
+    '/repos/{repo}/actions/runs/906': { created_at: '2026-12-15T10:00:00Z' },
+  });
+  const out = await backfillRuns([APPLY_RUN(906, 'cpp-implementer')], createActionsReader({ gh }));
+  assert.equal(out.runs[0].queued_s, 150);
+  assert.equal(out.runs[0].publish, 'ok');
+});
+
+test('an agent name is never matched to an apply job, and a name shared by two agent jobs is not guessed', () => {
+  const jobs = [
+    { name: 'apply (code-reviewer)', conclusion: 'success' },
+    { name: 'agent-hosted (code-reviewer)', started_at: '2026-12-15T10:00:40Z' },
+  ];
+  assert.equal(jobFor(jobs, 'code-reviewer').name, 'agent-hosted (code-reviewer)');
+  assert.equal(jobFor(jobs, 'apply').name, 'apply (code-reviewer)', 'the only apply job is returned');
+  const twoApply = [{ name: 'apply (a)' }, { name: 'apply (b)' }];
+  assert.equal(jobFor(twoApply, 'apply'), null);
+  const twoAgents = [{ name: 'agent-hosted (review)' }, { name: 'agent-windows (review)' }];
+  assert.equal(jobFor(twoAgents, 'review'), null);
+  assert.equal(jobFor([{ name: 'agent-hosted (code-reviewer-x)' }], 'code-reviewer'), null, 'whole-word match only');
 });
