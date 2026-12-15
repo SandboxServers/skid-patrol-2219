@@ -12,5 +12,5 @@ paths:
 - Routing lives in `factory/lib/routes.mjs`, not in workflow `if:` expressions. Workflows call `node factory/cli.mjs route` and fan out on its output.
 - Never interpolate `${{ github.event.* }}` text (titles, bodies, branch names) into `run:` scripts; pass through `env:`.
 - Every agent hop carries the hop marker; `MAX_HOPS` is 5. Do not add a path that wakes an agent without going through `route`.
-- `concurrency:` per issue/PR so a thread runs one agent chain at a time.
+- `concurrency:` on the agent and apply jobs, keyed on the issue/PR and agent. Never at workflow level: one pending run per group means a burst of labels cancels wakes.
 - Run `actionlint` and `npm test` before pushing workflow changes.
