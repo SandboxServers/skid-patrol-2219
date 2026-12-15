@@ -5,9 +5,12 @@
 #include "CoreMinimal.h"
 #include "GameFramework/HUD.h"
 #include "SkidPatrolSettings.h"
+#include "SkidWeaponHeat.h"
 #include "SkidPatrolHUD.generated.h"
 
-/** Canvas text only: speed, controls hint and the control-scheme label. No UMG. */
+class ASkidPatrolPlayerController;
+
+/** Canvas text and the Modern aim ring: speed, controls hint, the control-scheme label. No UMG. */
 UCLASS()
 class SKIDPATROL_API ASkidPatrolHUD : public AHUD
 {
@@ -22,8 +25,37 @@ public:
 	/** "Controls: Classic (course override)" when overridden, otherwise "Controls: Classic" or "Controls: Modern". */
 	static FString SchemeLabel(ESkidControlScheme Scheme, bool bOverride);
 
-	static constexpr TCHAR ControlsHint[] = TEXT("W/S thrust\u00B7reverse   A/D turn   Shift boost-drift   R reset   Esc quit");
+	/** The one-line controls hint for a scheme. Classic and Modern differ; both name Tab. */
+	static FString ControlsHintFor(ESkidControlScheme Scheme);
+
+	/** Value over Max, clamped to [0, 1]. Zero for a non-positive maximum. */
+	static float FillFraction(float Value, float Max);
+
+	/** Heat as a fraction of the weapon's maximum. */
+	static float HeatFill(const FSkidWeaponHeat& Heat, const FSkidWeaponSpec& Spec);
+
+	/** Where the overheat lock clears on the heat bar, as a fraction of its length. */
+	static float RestartNotch(const FSkidWeaponSpec& Spec);
+
+	/** "OVERHEAT  READY IN 1.3 s": tenths of a second, rounded up. Empty when not locked or the ready time is zero. */
+	static FString FormatOverheat(bool bOverheated, float ReadyInSeconds);
+
+	/** "DRONE DOWN" while the wreck is up, otherwise empty. */
+	static FString DroneStatusText(float WreckSecondsRemaining);
+
+	static constexpr int32 ReticleSegments = 24;
+	static constexpr float ReticleRadiusPx = 18.f;
+
+	/** Pure: Segments points on a circle of Radius around Center, starting at angle zero and going counter-clockwise on screen. */
+	static void ReticleRingPoints(FVector2D Center, float Radius, int32 Segments, TArray<FVector2D>& Out);
 
 	UFUNCTION(BlueprintPure, Category = "Controls")
 	FString GetSchemeLabelText() const;
+
+private:
+	const ASkidPatrolPlayerController* OwnerController() const;
+	ESkidControlScheme ActiveScheme() const;
+	void DrawAimReticle(ASkidPatrolPlayerController* PC, float Scale);
+	void DrawWeaponHeat(ASkidPatrolPlayerController* PC, float Scale, UFont* Font);
+	void DrawDroneBars(ASkidPatrolPlayerController* PC, float Scale, UFont* Font);
 };

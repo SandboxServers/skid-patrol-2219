@@ -23,9 +23,17 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	USkidHoverMovementComponent* GetSkidMovement() const { return SkidMovement; }
 
-	/** Forwards held input to the movement component. Called from the player controller each tick. */
+	/** Forwards held Classic input to the movement component. Called from the player controller each frame. */
 	UFUNCTION(BlueprintCallable, Category = "Skid")
 	void SetSkidInput(float Throttle, float Steer, bool bBoostDrift);
+
+	/** Forwards held Modern input (world-space intent and boost). Aim is never passed in. */
+	UFUNCTION(BlueprintCallable, Category = "Skid")
+	void SetModernInput(FVector2D WorldIntent, bool bBoostDrift);
+
+	/** The visible position, interpolated between sim steps. The collision root stays on the sim pose. */
+	UFUNCTION(BlueprintPure, Category = "Skid")
+	FVector GetPresentationLocation() const;
 
 	/** One reset per call. Resets in place: location and heading kept, velocity zeroed. */
 	UFUNCTION(BlueprintCallable, Category = "Skid")
@@ -65,6 +73,10 @@ private:
 
 	UPROPERTY(VisibleAnywhere, Category = "Skid")
 	TObjectPtr<USphereComponent> CollisionRoot;
+
+	/** Parent of the visible blockout. Its world pose is the interpolated presentation, set every tick. */
+	UPROPERTY(VisibleAnywhere, Category = "Skid")
+	TObjectPtr<USceneComponent> VisualRoot;
 
 	UPROPERTY(VisibleAnywhere, Category = "Skid")
 	TObjectPtr<UStaticMeshComponent> Body;

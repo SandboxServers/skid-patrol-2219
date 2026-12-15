@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { marker, parseMarkers, latestHop, incomingHop, nextHop } from '../factory/lib/hop.mjs';
-import { route, classifySender, ROSTER } from '../factory/lib/routes.mjs';
+import { marker, parseMarkers, latestHop, latestRound, incomingHop, nextHop } from '../factory/lib/hop.mjs';
+import { route, classifySender, ROSTER, harnessOnly, HOSTED_AREAS, projectOnlyFor } from '../factory/lib/routes.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 import { planEffects, allowedLabels, isFactoryBranch, pushTarget, pushPlan, perfStatus, perfReport, stopEffects } from '../factory/lib/effects.mjs';
 import { buildPrompt, issueBlock } from '../factory/lib/prompts.mjs';
 import { repoFromRemote } from '../factory/lib/github.mjs';
-import { extractStructured, finishRun, runArgs, telemetry, staleReason } from '../factory/cli.mjs';
+import { extractStructured, finishRun, runArgs, telemetry, staleReason, dispatchPrNumber } from '../factory/cli.mjs';
 import { findSpec, pinComment, latestPin, resolveContract, sha256 } from '../factory/lib/contract.mjs';
 import { stripUnknown } from '../factory/lib/validate.mjs';
 import { mkdtempSync, existsSync } from 'node:fs';
@@ -25,7 +25,7 @@ const issue = (n, labels = []) => ({ number: n, labels: labels.map((name) => ({ 
 
 test('hop markers round-trip and the latest marker wins', () => {
   assert.equal(marker(2, 'triage'), '<!-- skid-factory:hop=2 agent=triage -->');
-  assert.deepEqual(parseMarkers(`x ${marker(1)} y ${marker(3, 'a')}`), [{ hop: 1, agent: null }, { hop: 3, agent: 'a' }]);
+  assert.deepEqual(parseMarkers(`x ${marker(1)} y ${marker(3, 'a')}`), [{ hop: 1, agent: null, round: 0 }, { hop: 3, agent: 'a', round: 0 }]);
   assert.equal(latestHop(['body', marker(4, 'a'), 'human comment', marker(1, 'b')]), 1);
   assert.equal(latestHop([]), 0);
   assert.throws(() => marker(-1));
@@ -154,7 +154,7 @@ test('effects are signed with the hop marker and refuse non-factory branches', (
   const fx = planEffects('cpp-implementer', { status: 'ready', branch: 'factory/issue-5', title: 'T', body_markdown: 'B' }, { hop: 3, subject });
   const pr = fx.find((e) => e.op === 'createPr');
   assert.match(pr.body, /Closes #5/);
-  assert.deepEqual(parseMarkers(pr.body).at(-1), { hop: 3, agent: 'cpp-implementer' });
+  assert.deepEqual(parseMarkers(pr.body).at(-1), { hop: 3, agent: 'cpp-implementer', round: 0 });
   assert.throws(() => planEffects('cpp-implementer', { status: 'ready', branch: 'main', title: 'T', body_markdown: 'B' }, { hop: 3, subject }), /not a factory/);
 });
 
@@ -413,18 +413,43 @@ test('a long thread stays inside the budget, dropping the oldest comments first'
 });
 
 test('Windows-lane prompts carry only what project members and the factory wrote', () => {
-  const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
-    { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
-    { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
-    { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
-  ] };
-  const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
-  assert.match(p, /keep-owner/);
-  assert.match(p, /keep-bot/);
-  assert.doesNotMatch(p, /drop-outsider/);
-  assert.match(p, /1 comment\(s\) from outside the project left out/);
-  assert.match(p, /do not fetch the comments it leaves out/);
-  assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  // The factory's own login is read from the environment; pin it so the test does not depend on the shell.
+  const saved = process.env.FACTORY_BOT_LOGIN;
+  process.env.FACTORY_BOT_LOGIN = 'skid-factory[bot]';
+  try {
+    const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
+      { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
+      { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
+      { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
+    ] };
+    const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
+    assert.match(p, /keep-owner/);
+    assert.match(p, /keep-bot/);
+    assert.doesNotMatch(p, /drop-outsider/);
+    assert.match(p, /1 comment\(s\) from outside the project left out/);
+    assert.match(p, /do not fetch the comments it leaves out/);
+    assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  } finally {
+    if (saved === undefined) delete process.env.FACTORY_BOT_LOGIN; else process.env.FACTORY_BOT_LOGIN = saved;
+  }
+});
+
+test('implementers read only project voices on every lane, including hosted', () => {
+  // A hosted implementer edits factory/ and .github/, so an outsider's comment must not reach its prompt.
+  const hostedImplementer = { lane: 'hosted' };
+  assert.equal(projectOnlyFor('cpp-implementer', hostedImplementer, 'subject'), true, 'approved area:factory issue');
+  assert.equal(projectOnlyFor('story-writer', { lane: 'hosted' }, 'subject'), true, 'hosted story-writer');
+  assert.equal(projectOnlyFor('cpp-implementer', {}, 'subject'), true, 'windows-lane implementer, lane from roster');
+  // Read-and-review agents on the hosted lane still see the whole thread.
+  assert.equal(projectOnlyFor('triage', {}, 'subject'), false);
+  assert.equal(projectOnlyFor('spec-writer', {}, 'subject'), false);
+  assert.equal(projectOnlyFor('code-reviewer', {}, 'spec'), true, 'spec context is project-only');
+  assert.equal(projectOnlyFor('test-engineer', { lane: 'hosted' }, 'spec'), true);
+  assert.equal(projectOnlyFor('perf-sentinel', {}, 'subject'), true, 'windows lane');
+  // The approval wake that moves to hosted keeps the filter end to end.
+  const approve = route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, ['kind:chore', 'area:factory']) }, { env, spec: { brief: { id: 1 }, plan: { id: 2 } } }).wake[0];
+  assert.equal(approve.lane, 'hosted');
+  assert.equal(projectOnlyFor(approve.agent, approve, 'subject'), true);
 });
 
 test('runs compact at 100k tokens on haiku and 200k on every other model', async () => {
@@ -584,12 +609,53 @@ test('harness-only pull requests test on the hosted lane; game changes stay on W
   assert.equal(te([]).lane, ROSTER['test-engineer'].lane);
 });
 
-test('a fix round escalates a haiku implementer to sonnet; others keep their model', () => {
+test('only Unreal or GPU work runs on the Windows box; pure code stays hosted', () => {
+  const full = { brief: { id: 1 }, plan: { id: 2 } };
+  const approve = (labels) => route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, labels) }, { env, spec: full }).wake[0];
+  // approval: the area says whether the issue touches the game
+  assert.equal(approve(['kind:chore', 'area:factory']).lane, 'hosted');
+  assert.equal(approve(['kind:chore', 'area:factory']).agent, 'cpp-implementer');
+  assert.equal(approve(['kind:chore', 'area:factory']).runs_on, undefined, 'no Windows runner labels on a hosted wake');
+  assert.equal(approve(['kind:systems', 'area:weapons']).lane, 'windows');
+  assert.equal(approve(['kind:chore']).lane, 'windows', 'no area: assume it may touch the game');
+  assert.equal(approve(['kind:content', 'area:factory']).lane, 'windows', 'the editor agent is never moved');
+  // fix rounds and build fixes follow the files the PR changes
+  const info = { agent: 'cpp-implementer', open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false };
   const p = { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
+  const fix = (action, files) => route('repository_dispatch', { action, sender: bot, client_payload: p }, { env, pr: info, files }).wake[0];
+  for (const action of ['review.changes', 'build.failed']) {
+    assert.equal(fix(action, ['factory/lib/routes.mjs', 'tests/factory.test.mjs']).lane, 'hosted', action);
+    assert.equal(fix(action, ['factory/cli.mjs', 'Source/SkidPatrol/Foo.cpp']).lane, 'windows', action);
+    assert.equal(fix(action, []).lane, 'windows', action + ' with an unknown file list');
+  }
+});
+
+test('fix rounds: Haiku for the first four, Sonnet for the last three, then the chain halts', () => {
   const info = (agent) => ({ agent, open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false });
-  const fix = (agent) => route('repository_dispatch', { action: 'review.changes', sender: bot, client_payload: p }, { env, pr: info(agent) }).wake[0];
-  if (ROSTER['cpp-implementer'].model === 'haiku') assert.equal(fix('cpp-implementer').model, 'sonnet');
-  assert.equal(fix('story-writer').model, ROSTER['story-writer'].model === 'haiku' ? 'sonnet' : ROSTER['story-writer'].model);
+  const fix = (round, agent = 'cpp-implementer') => route('repository_dispatch', { action: 'review.changes', sender: bot,
+    client_payload: { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, round, reviewer: 'code-reviewer', comments: [] } }, { env, pr: info(agent) });
+  const models = [0, 1, 2, 3, 4, 5, 6].map((r) => fix(r).wake[0].model);
+  assert.deepEqual(models, ['haiku', 'haiku', 'haiku', 'haiku', 'sonnet', 'sonnet', 'sonnet']);
+  assert.equal(fix(7).wake.length, 0);
+  assert.equal(fix(7).roundsExhausted, true);
+  assert.equal(fix(0, 'story-writer').wake[0].model, 'haiku', 'the rule is by round, not by the implementer');
+});
+
+test('the review-fixer follows the same rounds', () => {
+  const human = { pr: 9, head_ref: 'feat/x', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
+  const info = { agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true };
+  const m = (round) => route('repository_dispatch', { action: 'review.changes', sender: bot, client_payload: { ...human, round } }, { env, pr: info }).wake[0]?.model;
+  assert.deepEqual([0, 3, 4, 6].map(m), ['haiku', 'haiku', 'sonnet', 'sonnet']);
+});
+
+test('the round rides on every marker and restarts the hop count budget per round', () => {
+  assert.equal(marker(1, 'review-fixer', 3), '<!-- skid-factory:hop=1 agent=review-fixer round=3 -->');
+  assert.equal(latestRound(['body', marker(2, 'a', 2), marker(3, 'b')]), 0, 'the latest marker wins');
+  assert.equal(latestRound(['body', marker(2, 'a', 2)]), 2);
+  const fx = planEffects('code-reviewer', { verdict: 'block', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'b', severity: 'blocking', blocking_reason: 'breaks-build-or-criteria' }] },
+    { hop: 2, round: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } });
+  assert.ok(fx.find((f) => f.op === 'dispatch').payload.round === 2);
+  assert.ok(fx.filter((f) => typeof f.body === 'string' && f.body.includes('skid-factory:hop=')).every((f) => /round=2/.test(f.body)));
 });
 
 // ---------- effects ----------
@@ -798,4 +864,40 @@ test('comments end with next steps: what is automatic and what needs a person', 
   assert.match(bad, /halt the chain/);
   const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
+
+test('a dispatch names its PR for the file list on review.changes and build.failed alike', () => {
+  // cmdRoute fetches the PR's files only when this returns a number. Without it build-doctor sees no files,
+  // stays on Windows, and the hosted lane for harness-only PRs never happens in production.
+  const d = (action, client_payload) => ({ action, client_payload });
+  assert.equal(dispatchPrNumber('repository_dispatch', d('build.failed', { pr: 7 })), 7);
+  assert.equal(dispatchPrNumber('repository_dispatch', d('review.changes', { pr: 7 })), 7);
+  assert.equal(dispatchPrNumber('repository_dispatch', d('build.failed', { pr: '7' })), undefined, 'not an integer');
+  assert.equal(dispatchPrNumber('repository_dispatch', d('playtest.reported', { pr: 7 })), undefined);
+  assert.equal(dispatchPrNumber('pull_request', { action: 'build.failed', client_payload: { pr: 7 } }), undefined);
+  // The lane follows from those files: a harness-only build.failed goes hosted, a Source/ one stays on Windows.
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]' };
+  const info = { agent: null, open: true, halted: false, headRef: 'factory/x', headSha: 's', fork: false, autofix: true };
+  const payload = { action: 'build.failed', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 7, head_ref: 'factory/x', head_sha: 's', hop: 1, stage: 'compile', log_tail: '' } };
+  assert.equal(route('repository_dispatch', payload, { env, pr: info, files: ['factory/cli.mjs'] }).wake[0].lane, 'hosted');
+  assert.equal(route('repository_dispatch', payload, { env, pr: info, files: ['factory/cli.mjs', 'Source/A.cpp'] }).wake[0].lane, 'windows');
+});
+
+test('harnessOnly and the review-fixer lane follow the changed files', () => {
+  assert.equal(harnessOnly([]), false);
+  assert.equal(harnessOnly(['factory/a.mjs', 'tests/b.mjs']), true);
+  assert.equal(harnessOnly(['factory/a.mjs', 'Source/SkidPatrol/X.cpp']), false);
+  assert.equal(harnessOnly(['scripts/unreal/build.ps1']), false);
+  assert.deepEqual(HOSTED_AREAS, ['area:factory']);
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = { action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 5, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } };
+  const info = { agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true };
+  const fixer = (files) => route('repository_dispatch', payload, { env, pr: info, files }).wake[0];
+  assert.equal(fixer(['docs/factory.md']).lane, 'hosted');
+  assert.equal(fixer(['docs/factory.md', 'Source/A.cpp']).lane, 'windows');
+  assert.equal(fixer([]).lane, 'windows');
+  // build-doctor on a hosted-only PR
+  const bd = route('repository_dispatch', { ...payload, action: 'build.failed' }, { env, pr: info, files: ['tests/x.mjs'] }).wake[0];
+  assert.equal(bd.agent, 'build-doctor');
+  assert.equal(bd.lane, 'hosted');
 });

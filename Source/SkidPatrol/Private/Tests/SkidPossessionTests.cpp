@@ -44,14 +44,15 @@ namespace
 		return Count;
 	}
 
-	/** Checks one binding per skid action on the controller's current input component. */
+	/** Checks the skid action bindings on the controller's current input component: nine actions, one binding each, fire two (value plus Started). */
 	bool CheckOneBindingEach(FAutomationTestBase& Test, const ASkidPatrolPlayerController& PC, const TCHAR* Stage)
 	{
 		const TArray<UInputAction*> Actions = PC.GetSkidActions();
-		bool bOk = Test.TestEqual(FString::Printf(TEXT("%s: five skid actions"), Stage), Actions.Num(), 5);
+		bool bOk = Test.TestEqual(FString::Printf(TEXT("%s: nine skid actions"), Stage), Actions.Num(), 9);
 		for (const UInputAction* Action : Actions)
 		{
-			bOk &= Test.TestEqual(FString::Printf(TEXT("%s: one binding per action"), Stage), PC.CountBindingsFor(Action), 1);
+			const int32 Expected = Action == PC.GetFireAction() ? 2 : 1;
+			bOk &= Test.TestEqual(FString::Printf(TEXT("%s: expected bindings per action"), Stage), PC.CountBindingsFor(Action), Expected);
 		}
 		bOk &= Test.TestEqual(FString::Printf(TEXT("%s: mapping context present once"), Stage), PC.CountActiveMappingContexts(), 1);
 		return bOk;
@@ -72,7 +73,7 @@ bool FSkidPossessionClassicOverride::RunTest(const FString& Parameters)
 
 	TestEqual(TEXT("on-screen label says Classic course override"), GetDefault<ASkidPatrolHUD>()->GetSchemeLabelText(), FString(TEXT("Controls: Classic (course override)")));
 	TestEqual(TEXT("scheme label formats"), ASkidPatrolHUD::SchemeLabel(ESkidControlScheme::Classic, true), FString(TEXT("Controls: Classic (course override)")));
-	TestEqual(TEXT("controls hint text"), FString(ASkidPatrolHUD::ControlsHint), FString(TEXT("W/S thrust\u00B7reverse   A/D turn   Shift boost-drift   R reset   Esc quit")));
+	TestEqual(TEXT("classic controls hint text"), ASkidPatrolHUD::ControlsHintFor(ESkidControlScheme::Classic), FString(TEXT("W/S thrust\u00B7reverse   A/D turn   Shift boost-drift   Space fire   Tab scheme   R reset   Esc quit")));
 	TestEqual(TEXT("speed readout rounds to whole m/s"), ASkidPatrolHUD::FormatSpeed(2449.f), FString(TEXT("SPEED 24 m/s")));
 	return true;
 }

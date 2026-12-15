@@ -6,8 +6,10 @@
 #include "Engine/World.h"
 #include "CollisionQueryParams.h"
 #include "Engine/EngineTypes.h"
+#include "HAL/IConsoleManager.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSkidHover, Log, All);
+DEFINE_LOG_CATEGORY_STATIC(LogSkidMovement, Log, All);
 
 namespace
 {
@@ -15,6 +17,19 @@ namespace
 	constexpr float FlatNormalLimit = 0.3f;
 	// Normals with a projected length under this are treated as zero (unit normals are 1).
 	constexpr float IntoSurfaceTolerance = 0.01f;
+
+	// Console override for the boost bleed. -1 (default) uses FSkidMovementParams::BoostBleedSeconds.
+	TAutoConsoleVariable<float> CVarBoostBleedSeconds(
+		TEXT("skid.Skid.BoostBleedSeconds"),
+		-1.f,
+		TEXT("Seconds for the boosted speed cap to bleed back to MaxSpeed after boost is released. -1 uses the skid's Params; 0 is abrupt."),
+		ECVF_Default);
+
+	float ResolveBoostBleed(float ParamsBleedSeconds)
+	{
+		const float Override = CVarBoostBleedSeconds.GetValueOnAnyThread();
+		return Override >= 0.f ? Override : ParamsBleedSeconds;
+	}
 }
 
 USkidHoverMovementComponent::USkidHoverMovementComponent()
@@ -31,20 +46,66 @@ void USkidHoverMovementComponent::BeginPlay()
 void USkidHoverMovementComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-	StepSkid(DeltaTime);
+	AdvanceFrame(DeltaTime);
+}
+
+int32 USkidHoverMovementComponent::AdvanceFrame(float FrameSeconds)
+{
+	const int32 Steps = Clock.Advance(FrameSeconds);
+	LastFrameStepCount = Steps;
+
+	if (Clock.WasClampedLastFrame())
+	{
+		UE_LOG(LogSkidMovement, Warning, TEXT("sim catch-up clamped: %.0f ms discarded"), Clock.GetLastDiscardedSeconds() * 1000.0);
+	}
+
+	// Input is held for every step of the frame: it was sampled once, before this call.
+	// Clock steps are numbered globally; this frame's steps are the last Steps of the running total.
+	const int64 FirstStepIndex = Clock.GetTotalSteps() - Steps;
+	for (int32 Index = 0; Index < Steps; ++Index)
+	{
+		StepSkid(static_cast<float>(FSkidFixedStepClock::StepSeconds));
+		OnFixedStep.Broadcast(static_cast<float>(FSkidFixedStepClock::StepSeconds), FirstStepIndex + Index);
+	}
+	return Steps;
 }
 
 void USkidHoverMovementComponent::SetSkidInput(float Throttle, float Steer, bool bBoostDrift)
 {
+	HeldInput.Scheme = ESkidControlScheme::Classic;
 	HeldInput.Throttle = FMath::Clamp(Throttle, -1.f, 1.f);
 	HeldInput.Steer = FMath::Clamp(Steer, -1.f, 1.f);
 	HeldInput.bBoostDrift = bBoostDrift;
+	HeldInput.MoveIntent = FVector2D::ZeroVector;
+}
+
+void USkidHoverMovementComponent::SetModernInput(FVector2D WorldIntent, bool bBoostDrift)
+{
+	FVector2D Intent = WorldIntent;
+	if (Intent.SizeSquared() > 1.f)
+	{
+		Intent = Intent.GetSafeNormal();
+	}
+	HeldInput.Scheme = ESkidControlScheme::Modern;
+	HeldInput.Throttle = 0.f;
+	HeldInput.Steer = 0.f;
+	HeldInput.bBoostDrift = bBoostDrift;
+	HeldInput.MoveIntent = Intent;
+}
+
+void USkidHoverMovementComponent::ClearHeldInput()
+{
+	HeldInput = FSkidMovementInput();
 }
 
 void USkidHoverMovementComponent::ResetInPlace()
 {
 	SkidState.Velocity = FVector2D::ZeroVector;
+	SkidState.SpeedCap = 0.f;
 	HeldInput = FSkidMovementInput();
+	Clock.Reset();
+	LastFrameStepCount = 0;
+	SnapPresentationToSim();
 }
 
 void USkidHoverMovementComponent::SetSkidVelocity(FVector2D NewVelocity)
@@ -59,6 +120,30 @@ void USkidHoverMovementComponent::SetSkidHeadingDeg(float NewHeadingDeg)
 	{
 		UpdatedComponent->SetWorldRotation(FRotator(0.f, SkidState.HeadingDeg, 0.f).Quaternion(), false, nullptr, ETeleportType::TeleportPhysics);
 	}
+	SnapPresentationToSim();
+}
+
+FVector USkidHoverMovementComponent::GetPresentationLocation() const
+{
+	const float Alpha = static_cast<float>(FMath::Clamp(Clock.GetAlpha(), 0.0, 1.0));
+	return FMath::Lerp(PrevSimLocation, SimLocation, Alpha);
+}
+
+float USkidHoverMovementComponent::GetPresentationHeadingDeg() const
+{
+	const float Alpha = static_cast<float>(FMath::Clamp(Clock.GetAlpha(), 0.0, 1.0));
+	return FRotator::NormalizeAxis(PrevSimHeadingDeg + FRotator::NormalizeAxis(SimHeadingDeg - PrevSimHeadingDeg) * Alpha);
+}
+
+void USkidHoverMovementComponent::SnapPresentationToSim()
+{
+	if (UpdatedComponent)
+	{
+		SimLocation = UpdatedComponent->GetComponentLocation();
+	}
+	SimHeadingDeg = SkidState.HeadingDeg;
+	PrevSimLocation = SimLocation;
+	PrevSimHeadingDeg = SimHeadingDeg;
 }
 
 void USkidHoverMovementComponent::CaptureHoverPlane()
@@ -107,6 +192,7 @@ void USkidHoverMovementComponent::CaptureHoverPlane()
 	{
 		Root->SetWorldLocation(FVector(Start.X, Start.Y, HoverZ), false, nullptr, ETeleportType::TeleportPhysics);
 	}
+	SnapPresentationToSim();
 }
 
 FVector2D USkidHoverMovementComponent::RemoveIntoSurfaceComponents(FVector2D V, const TArray<FVector2D>& Normals)
@@ -149,7 +235,13 @@ void USkidHoverMovementComponent::StepSkid(float DeltaSeconds)
 		CaptureHoverPlane();
 	}
 
-	SkidState = FSkidMovementModel::Step(SkidState, HeldInput, Params, DeltaSeconds);
+	// The pose the visible interpolation starts from is the one before this step.
+	PrevSimLocation = SimLocation;
+	PrevSimHeadingDeg = SimHeadingDeg;
+
+	FSkidMovementParams StepParams = Params;
+	StepParams.BoostBleedSeconds = ResolveBoostBleed(Params.BoostBleedSeconds);
+	SkidState = FSkidMovementModel::Step(SkidState, HeldInput, StepParams, DeltaSeconds);
 
 	// Heading never sweeps: the sphere is rotation-invariant, so turning cannot push into a wall.
 	const FQuat Rotation = FRotator(0.f, SkidState.HeadingDeg, 0.f).Quaternion();
@@ -226,4 +318,8 @@ void USkidHoverMovementComponent::StepSkid(float DeltaSeconds)
 	{
 		Root->SetWorldLocation(FVector(Loc.X, Loc.Y, HoverZ), false, nullptr, ETeleportType::TeleportPhysics);
 	}
+
+	// The authoritative sim pose for this step.
+	SimLocation = Root->GetComponentLocation();
+	SimHeadingDeg = SkidState.HeadingDeg;
 }

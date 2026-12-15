@@ -2,6 +2,7 @@
 
 #include "SkidPawn.h"
 #include "SkidHoverMovementComponent.h"
+#include "Components/SceneComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Materials/MaterialInterface.h"
@@ -32,6 +33,13 @@ ASkidPawn::ASkidPawn()
 	CollisionRoot->CanCharacterStepUpOn = ECB_No;
 	RootComponent = CollisionRoot;
 
+	// The visible blockout follows the interpolated presentation pose, not the sim pose. Absolute transforms
+	// keep the children from inheriting the sim root's transform a second time.
+	VisualRoot = CreateDefaultSubobject<USceneComponent>(TEXT("VisualRoot"));
+	VisualRoot->SetupAttachment(CollisionRoot);
+	VisualRoot->SetUsingAbsoluteLocation(true);
+	VisualRoot->SetUsingAbsoluteRotation(true);
+
 	ConstructorHelpers::FObjectFinder<UStaticMesh> CubeMesh(TEXT("/Engine/BasicShapes/Cube.Cube"));
 	ConstructorHelpers::FObjectFinder<UStaticMesh> ConeMesh(TEXT("/Engine/BasicShapes/Cone.Cone"));
 	ConstructorHelpers::FObjectFinder<UStaticMesh> CylinderMesh(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
@@ -40,7 +48,7 @@ ASkidPawn::ASkidPawn()
 	auto MakeVisual = [this, &BaseMaterial](const TCHAR* Name, UStaticMesh* Mesh) -> UStaticMeshComponent*
 	{
 		UStaticMeshComponent* Visual = CreateDefaultSubobject<UStaticMeshComponent>(Name);
-		Visual->SetupAttachment(CollisionRoot);
+		Visual->SetupAttachment(VisualRoot);
 		Visual->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Visual->SetCanEverAffectNavigation(false);
 		if (Mesh)
@@ -64,7 +72,7 @@ ASkidPawn::ASkidPawn()
 	NoseTaper->SetRelativeScale3D(FVector(2.0f, 2.0f, 0.6f));
 	NoseTaper->SetRelativeLocation(FVector(150.f, 0.f, 0.f));
 
-	// Nose marker: small orange cone at the front tip, always along heading.
+	// Nose marker: small orange cone at the front tip, always along heading. Heading is a wedge.
 	NoseMarker = MakeVisual(TEXT("NoseMarker"), ConeMesh.Object);
 	NoseMarker->SetRelativeRotation(FRotator(90.f, 0.f, 0.f));
 	NoseMarker->SetRelativeScale3D(FVector(0.5f, 0.5f, 0.3f));
@@ -83,6 +91,9 @@ ASkidPawn::ASkidPawn()
 
 	SkidMovement = CreateDefaultSubobject<USkidHoverMovementComponent>(TEXT("SkidMovement"));
 	SkidMovement->SetUpdatedComponent(CollisionRoot);
+
+	// Visuals read the pose after the movement component has run this frame's steps.
+	PrimaryActorTick.AddPrerequisite(SkidMovement, SkidMovement->PrimaryComponentTick);
 }
 
 void ASkidPawn::BeginPlay()
@@ -138,6 +149,19 @@ void ASkidPawn::SetSkidInput(float Throttle, float Steer, bool bBoostDrift)
 	}
 }
 
+void ASkidPawn::SetModernInput(FVector2D WorldIntent, bool bBoostDrift)
+{
+	if (SkidMovement)
+	{
+		SkidMovement->SetModernInput(WorldIntent, bBoostDrift);
+	}
+}
+
+FVector ASkidPawn::GetPresentationLocation() const
+{
+	return SkidMovement ? SkidMovement->GetPresentationLocation() : GetActorLocation();
+}
+
 void ASkidPawn::RequestReset()
 {
 	if (SkidMovement)
@@ -175,12 +199,17 @@ bool ASkidPawn::IsVelocityArrowVisible() const
 void ASkidPawn::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+
+	if (VisualRoot && SkidMovement)
+	{
+		VisualRoot->SetWorldLocationAndRotation(SkidMovement->GetPresentationLocation(), FRotator(0.f, SkidMovement->GetPresentationHeadingDeg(), 0.f));
+	}
 	UpdateVelocityArrow();
 }
 
 void ASkidPawn::UpdateVelocityArrow()
 {
-	if (!SkidMovement || !CollisionRoot)
+	if (!SkidMovement || !VelocityShaft || !VelocityHead)
 	{
 		return;
 	}
@@ -198,7 +227,7 @@ void ASkidPawn::UpdateVelocityArrow()
 	const float Length = ArrowLengthForSpeed(Speed);
 	const float Yaw = ArrowYawForVelocity(Velocity);
 	const FVector Dir(FMath::Cos(FMath::DegreesToRadians(Yaw)), FMath::Sin(FMath::DegreesToRadians(Yaw)), 0.f);
-	const FVector Base = CollisionRoot->GetComponentLocation() + FVector(0.f, 0.f, ArrowLift);
+	const FVector Base = GetPresentationLocation() + FVector(0.f, 0.f, ArrowLift);
 	const FRotator ArrowRotation(90.f, Yaw, 0.f);
 
 	// Cylinder and cone are 100 cm tall on their local Z; pitch 90 lays them along +X, yaw points them along velocity.

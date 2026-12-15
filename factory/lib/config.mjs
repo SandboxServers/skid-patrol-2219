@@ -2,6 +2,13 @@
 
 /** No chain runs more than this many agent steps without a human. */
 export const MAX_HOPS = 5;
+/**
+ * Fix rounds a pull request gets from a blocking review, from either fixer (the implementer on a factory/
+ * branch, the review-fixer on an opted-in human PR). Each round restarts the hop count at 1, so the cap
+ * is on rounds, not on the steps a round takes. The first HAIKU_FIX_ROUNDS run on Haiku, the rest on Sonnet.
+ */
+export const MAX_FIX_ROUNDS = 7;
+export const HAIKU_FIX_ROUNDS = 4;
 
 /** Labels the factory reads or writes. `create-labels` syncs these to GitHub. */
 export const LABELS = {

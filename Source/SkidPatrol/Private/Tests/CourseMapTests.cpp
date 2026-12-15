@@ -214,7 +214,8 @@ namespace SkidPatrolCourseTest
 			TInlineComponentArray<UStaticMeshComponent*> CopyComps(Copy);
 			for (const UStaticMeshComponent* Comp : MeshComps)
 			{
-				const bool bPresent = CopyComps.ContainsByPredicate([Comp](const UStaticMeshComponent* C) { return C->GetFName() == Comp->GetFName(); });
+				const bool bPresent = CopyComps.ContainsByPredicate([Comp](const UStaticMeshComponent* C)
+					{ return C->GetFName() == Comp->GetFName(); });
 				if (bPresent || !Copy->GetRootComponent())
 				{
 					continue;
@@ -291,9 +292,9 @@ bool FCourseMapPossession::RunTest(const FString& Parameters)
 
 	TestTrue(TEXT("skid spawns at the PlayerStart"), FVector2D::Distance(FVector2D(Skid->GetActorLocation()), FVector2D(StartLocation)) < 1.f);
 	TestTrue(TEXT("skid sits on the hover plane"), FMath::IsNearlyEqual(Skid->GetActorLocation().Z, HoverZ, 0.01f));
-	if (HoverZ - StartLocation.Z > 0.5f)
+	if (FMath::Abs(HoverZ - StartLocation.Z) > 0.5f)
 	{
-		AddWarning(FString::Printf(TEXT("Map note: PlayerStart Z %.1f is too low for a 100 cm sphere; hover Z was lifted to %.1f."), StartLocation.Z, HoverZ));
+		AddError(FString::Printf(TEXT("MAP DEFECT: PlayerStart Z %.1f is below the hover Z %.1f the movement component expects; it would be lifted at spawn."), StartLocation.Z, HoverZ));
 	}
 
 	FCollisionQueryParams IgnoreSkid(NAME_None, false, Skid);
@@ -325,11 +326,11 @@ bool FCourseMapPossession::RunTest(const FString& Parameters)
 		float DistToContact = 0.f;
 		if (!FindApproach(*W.World, *Target, HoverZ, Start, Dir, DistToContact))
 		{
-			// The brief says to report map collision defects, never patch the map in this issue, so this is
-			// a loud warning with the numbers a content fix needs, not a failure of the skid code.
+			// A barrier that does not stop a skid is a map defect and fails the test; the message keeps
+			// the numbers a content fix needs.
 			FVector Origin, Extent;
 			Target->GetActorBounds(false, Origin, Extent);
-			AddWarning(FString::Printf(TEXT("MAP DEFECT: %s does not stop a skid. It spans Z %.0f to %.0f cm; the skid's sphere spans Z %.0f to %.0f cm at hover Z %.0f."),
+			AddError(FString::Printf(TEXT("MAP DEFECT: %s does not stop a skid. It spans Z %.0f to %.0f cm; the skid's sphere spans Z %.0f to %.0f cm at hover Z %.0f."),
 				*Label, Origin.Z - Extent.Z, Origin.Z + Extent.Z, HoverZ - SkidRadius, HoverZ + SkidRadius, HoverZ));
 			return;
 		}
@@ -400,6 +401,80 @@ bool FCourseMapPossession::RunTest(const FString& Parameters)
 		}
 		TestFalse(TEXT("braking box does not block the skid"), bBoxBlocks);
 	}
+	return true;
+}
+
+// The map probes need no Lore asset here: synthetic pylons stand in, so the failure path is exercised on every run.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCoursePylonProbe, "SkidPatrol.Game.Course.PylonProbe", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FCoursePylonProbe::RunTest(const FString& Parameters)
+{
+	using namespace SkidPatrolCourseTest;
+	FSkidGameWorld W;
+	W.SpawnFloor();
+	W.SpawnPlayerStart(FVector(0.f, 0.f, 105.f));
+	// Grounded pylon (Z 0..750) and the reported defect (Z 250..750), 40 m apart.
+	AActor* Grounded = W.SpawnBox(FVector(3000.f, 0.f, 375.f), FVector(100.f, 100.f, 375.f));
+	AActor* Floating = W.SpawnBox(FVector(3000.f, 4000.f, 500.f), FVector(100.f, 100.f, 250.f));
+	if (!TestTrue(TEXT("game starts"), W.Start()))
+	{
+		return false;
+	}
+	ASkidPawn* Skid = Cast<ASkidPawn>(W.Controller->GetPawn());
+	if (!TestNotNull(TEXT("skid spawned"), Skid))
+	{
+		return false;
+	}
+	const float HoverZ = Skid->GetSkidMovement()->GetHoverZ();
+
+	TestTrue(FString::Printf(TEXT("a PlayerStart at Z 105 needs no lift (hover Z %.2f)"), HoverZ), FMath::Abs(HoverZ - 105.f) <= 0.5f);
+
+	FVector Start, Dir;
+	float Dist = 0.f;
+	TestTrue(TEXT("a pylon from Z 0 to 750 is the first hit for a sphere at hover Z"), FindApproach(*W.World, *Grounded, HoverZ, Start, Dir, Dist));
+	TestFalse(TEXT("a pylon from Z 250 to 750 is flown under: the probe finds no approach"), FindApproach(*W.World, *Floating, HoverZ, Start, Dir, Dist));
+
+	// The skid's sphere spans Z 5 to 205 and the floating pylon's lower face is at 250.
+	FCollisionQueryParams IgnoreSkid(NAME_None, false, Skid);
+	FHitResult Hit;
+	const FVector From(1000.f, 4000.f, HoverZ);
+	TestFalse(TEXT("a sphere at hover Z passes under the floating pylon"), W.World->SweepSingleByChannel(Hit, From, From + FVector(4000.f, 0.f, 0.f), FQuat::Identity, ECC_Pawn, FCollisionShape::MakeSphere(SkidRadius), IgnoreSkid));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCourseBoostBound, "SkidPatrol.Game.Course.BoostBound", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FCourseBoostBound::RunTest(const FString& Parameters)
+{
+	using namespace SkidPatrolCourseTest;
+	const FSkidMovementParams Defaults;
+	TestTrue(FString::Printf(TEXT("the course probe speed %.0f is at least the skid's boost top speed %.0f"), BoostSpeed, Defaults.MaxSpeed * Defaults.BoostMultiplier), BoostSpeed >= Defaults.MaxSpeed * Defaults.BoostMultiplier);
+
+	// A boosting skid at that speed is stopped by a grounded pylon and ends no frame inside it.
+	FSkidGameWorld W;
+	W.SpawnFloor();
+	W.SpawnPlayerStart(FVector(0.f, 0.f, 105.f));
+	W.SpawnBox(FVector(3000.f, 0.f, 375.f), FVector(100.f, 100.f, 375.f));
+	if (!TestTrue(TEXT("game starts"), W.Start()))
+	{
+		return false;
+	}
+	ASkidPawn* Skid = Cast<ASkidPawn>(W.Controller->GetPawn());
+	if (!TestNotNull(TEXT("skid spawned"), Skid))
+	{
+		return false;
+	}
+	USkidHoverMovementComponent* Move = Skid->GetSkidMovement();
+	Move->SetSkidHeadingDeg(0.f);
+	Move->SetSkidVelocity(FVector2D(BoostSpeed, 0.f));
+	FCollisionQueryParams IgnoreSkid(NAME_None, false, Skid);
+	bool bInside = false;
+	for (int32 Frame = 0; Frame < 240; ++Frame)
+	{
+		Skid->SetSkidInput(1.f, 0.f, true);
+		Move->StepSkid(Dt);
+		bInside |= W.World->OverlapBlockingTestByChannel(Skid->GetActorLocation(), FQuat::Identity, ECC_Pawn, FCollisionShape::MakeSphere(SkidRadius - 1.f), IgnoreSkid);
+	}
+	TestFalse(TEXT("boosting skid never ends a frame inside the pylon"), bInside);
+	TestTrue(FString::Printf(TEXT("boosting skid stopped short of the pylon face at X 2900 (X %.1f)"), Skid->GetActorLocation().X), Skid->GetActorLocation().X <= 2800.f + 1.f);
 	return true;
 }
 
