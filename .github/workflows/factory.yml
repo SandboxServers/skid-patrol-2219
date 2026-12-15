@@ -4,9 +4,9 @@ name: Factory
 
 on:
   issues:
-    types: [opened, labeled]
+    types: [opened, labeled, closed]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   repository_dispatch:
     types: [build.failed, playtest.reported, review.changes, session.summary]
   workflow_run:
@@ -268,7 +268,7 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
       - name: Say the step failed
         if: steps.has.outputs.result != 'true'
-        run: node factory/cli.mjs finish --wake "$WAKE"
+        run: node factory/cli.mjs finish --wake "$WAKE" --out out
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
