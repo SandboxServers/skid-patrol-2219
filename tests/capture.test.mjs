@@ -8,6 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { decodePng, encodePng, isPng, pngSize } from '../factory/lib/png.mjs';
 import { TOLERANCE, calibrate, checkCaptureManifest, compareRuns, compareShots } from '../factory/lib/capture.mjs';
 import { validateCapture } from '../factory/lib/verify.mjs';
@@ -324,4 +325,51 @@ test('the verify gate stays off and the capture driver is still a stub', () => {
   assert.equal(VERIFY_ENABLED, false);
   const ps1 = readFileSync(join(ROOT, 'scripts', 'unreal', 'capture.ps1'), 'utf8');
   assert.match(ps1, /^\$HookBuilt = \$false$/m);
+});
+
+// ---- CLI subcommands ----------------------------------------------------
+
+const cli = (...args) => spawnSync(process.execPath, [join(ROOT, 'factory', 'cli.mjs'), ...args], { encoding: 'utf8' });
+function cliRun(opts) {
+  const { dir, manifest } = setup(opts);
+  writeManifest(dir, manifest);
+  writeFileSync(join(dir, 'capture.json'), JSON.stringify(REQ));
+  return dir;
+}
+
+test('cli capture-manifest-check: exit 0 for a good folder, exit 1 naming the problem for a bad hash', () => {
+  const good = cliRun();
+  const ok = cli('capture-manifest-check', '--request', join(good, 'capture.json'), '--dir', good);
+  assert.equal(ok.status, 0, ok.stderr);
+  const { dir, manifest } = setup();
+  manifest.files[0].sha256 = '0'.repeat(64);
+  writeManifest(dir, manifest);
+  writeFileSync(join(dir, 'capture.json'), JSON.stringify(REQ));
+  const bad = cli('capture-manifest-check', '--request', join(dir, 'capture.json'), '--dir', dir);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /start\.png/);
+});
+
+test('cli capture-compare: identical runs exit 0; a shifted shot exits 1 and names it', () => {
+  const a = cliRun();
+  const b = cliRun();
+  assert.equal(cli('capture-compare', '--a', a, '--b', b).status, 0);
+  const c = cliRun({ start: encodePng(W, H, scene(W, H, { shift: 4 })) });
+  const r = cli('capture-compare', '--a', a, '--b', c);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /start: DIFFERS/);
+});
+
+test('cli capture-compare and capture-calibrate: usage errors exit 64', () => {
+  assert.equal(cli('capture-compare').status, 64);
+  assert.equal(cli('capture-calibrate', '--dirs', 'only-one').status, 64);
+});
+
+test('cli capture-calibrate: prints a measurement that is not marked calibrated', () => {
+  const r = cli('capture-calibrate', '--dirs', [cliRun(), cliRun()].join(','));
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.runs, 2);
+  assert.equal(out.maxMean, 0);
+  assert.equal(out.calibrated, false);
 });
