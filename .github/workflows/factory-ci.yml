@@ -35,9 +35,32 @@ jobs:
       - name: Lint workflows
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
 
+  # Does the change reach the game? Docs, factory and story-only changes skip the Windows build and
+  # Unreal tests. A skipped job counts as passing for the required `unreal` check.
+  scope:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      runtime: ${{ steps.scope.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: scope
+        run: node factory/cli.mjs scope --base "$BASE" --head "$HEAD"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+
   unreal:
-    # Self-hosted: same-repository branches only, never forks.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: scope
+    # Self-hosted: same-repository branches only, never forks. Only when the change reaches the game.
+    if: needs.scope.outputs.runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, windows, unreal]
     timeout-minutes: 120
     permissions:

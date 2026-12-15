@@ -100,10 +100,24 @@ test('dispatch, workflow_run and tag routing', () => {
   assert.equal(bf(undefined).wake.length, 0);
   assert.equal(d('playtest.reported', { notes: 'x' }).wake[0].agent, 'playtest-analyst');
   assert.equal(d('session.summary', {}).wake.length, 0);
-  const run = (conclusion, head = repo) => route('workflow_run', { sender: human, repository: repo, workflow_run: { name: 'Factory CI', conclusion, head_repository: head, head_sha: 's', pull_requests: [] } }, { env });
-  assert.equal(run('success').wake[0].agent, 'perf-sentinel');
+  const run = (conclusion, head = repo, files, prs = [{ number: 7 }]) => route('workflow_run', { sender: human, repository: repo, workflow_run: { name: 'Factory CI', conclusion, head_repository: head, head_branch: 'b', head_sha: 's', pull_requests: prs } }, { env, files });
+  assert.equal(run('success').wake[0].agent, 'perf-sentinel', 'a PR with an unknown file list is measured');
+  assert.equal(run('success').wake[0].skipCapture, undefined);
   assert.equal(run('failure').wake.length, 0);
   assert.equal(run('success', { full_name: 'fork/r' }).wake.length, 0);
+  // main commits are not measured again; their PR was
+  assert.equal(run('success', repo, undefined, []).wake.length, 0);
+  // runtime paths are measured on the Windows box; everything else is "not affected" on the hosted lane
+  for (const f of ['Source/SkidPatrolSkid/Private/X.cpp', 'Config/DefaultEngine.ini', 'lore-manifest.json', 'scripts/unreal/perf.ps1', 'factory/perf-budget.json']) {
+    const w = run('success', repo, ['docs/a.md', f]).wake[0];
+    assert.equal(w.skipCapture, undefined, f);
+    assert.equal(w.lane ?? 'windows', 'windows', f);
+  }
+  for (const f of ['docs/a.md', 'factory/cli.mjs', 'Content/Data/Story/Missions.csv', '.github/workflows/factory.yml', 'README.md']) {
+    const w = run('success', repo, [f]).wake[0];
+    assert.equal(w.skipCapture, true, f);
+    assert.equal(w.lane, 'hosted', f);
+  }
   const tag = route('push', { ref: 'refs/tags/v0.1.0', sender: human }, { env });
   assert.deepEqual(tag.wake[0].subject, { type: 'tag', tag: 'v0.1.0' });
 });
@@ -222,6 +236,9 @@ test('perf-sentinel: the factory capture, bound to the commit, sets the status; 
   assert.match(stale.description, /measured old/);
   assert.equal(perf({ within_budget: true, frame_ms: 1 }, ok(5, { sha: undefined })).state, 'error');
   // nothing to measure: a pass during bootstrap, a failure once capture is required
+  const na = perf({ within_budget: true, frame_ms: null }, { status: 'unaffected', sha: 'abc', required: true });
+  assert.equal(na.state, 'success', 'no runtime change passes even when a capture is required');
+  assert.match(na.description, /^Not affected/);
   const boot = perf({ within_budget: true, frame_ms: null }, { status: 'no-scene', sha: 'abc' });
   assert.equal(boot.state, 'success');
   assert.match(boot.description, /^Not measured/);

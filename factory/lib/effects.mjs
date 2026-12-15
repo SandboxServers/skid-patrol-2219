@@ -80,6 +80,7 @@ export function perfStatus(perf, subject = {}) {
     const p95 = Number(perf.frame.p95);
     return { state: p95 <= budget ? 'success' : 'failure', description: `p95 ${p95.toFixed(2)} ms / ${budget} ms budget`, measured: true, regressed: p95 > budget };
   }
+  if (perf.status === 'unaffected') return { state: 'success', description: 'Not affected: no runtime path changed, so nothing to measure', measured: false, regressed: false };
   if (perf.status === 'no-project' || perf.status === 'no-scene') {
     const what = perf.status === 'no-project' ? 'no Unreal project' : `no reference scene${perf.map ? ` (${perf.map})` : ''}`;
     return perf.required ? no('failure', `${what}, and a capture is required`) : no('success', `${what} yet; not required during bootstrap`);

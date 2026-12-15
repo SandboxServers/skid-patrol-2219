@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 
 /** Agent roster: lane and model per the design doc. */
@@ -155,8 +155,13 @@ export function route(event, payload, ctx = {}) {
     if (run.name !== CI_WORKFLOW_NAME || run.conclusion !== 'success') return { wake: [], ignore: 'not a successful CI run' };
     if (run.head_repository?.full_name !== payload.repository?.full_name) return { wake: [], ignore: 'CI run from a fork' };
     const pr = run.pull_requests?.[0];
-    const subject = pr ? { type: 'pr', number: pr.number, headRef: run.head_branch, headSha: run.head_sha } : { type: 'commit', headSha: run.head_sha };
-    return { wake: [wake('perf-sentinel', subject)] };
+    // A commit on main was measured as the PR that landed it; measuring it again only spends the Windows box.
+    if (!pr) return { wake: [], ignore: 'CI on a commit with no pull request; its PR was already measured' };
+    const subject = { type: 'pr', number: pr.number, headRef: run.head_branch, headSha: run.head_sha };
+    // No runtime path changed: say so on the hosted lane, with no build and no capture. An unknown file list is measured.
+    const files = ctx.files ?? [];
+    const unaffected = files.length > 0 && !files.some((f) => PERF_PATHS.some((re) => re.test(f)));
+    return { wake: [wake('perf-sentinel', subject, unaffected ? { lane: 'hosted', skipCapture: true } : {})] };
   }
 
   if (event === 'push') {

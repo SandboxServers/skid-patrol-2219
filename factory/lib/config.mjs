@@ -27,6 +27,9 @@ export const ORIGINALITY_PATHS = [/^Content\/Data\/Story\//, /^docs\/art-briefs\
 /** Paths whose tests are node:test (npm test), not Unreal: a PR touching only these is tested on a hosted runner. */
 export const HARNESS_PATHS = [/^factory\//, /^plugins\//, /^scripts\/(?!unreal\/)/, /^tests\//, /^docs\//, /^\.github\//, /^\.claude\//, /^[^/]+\.(md|json)$/];
 
+/** Paths that can change frame time. A PR touching none of them is "not affected" without a build or capture. */
+export const PERF_PATHS = [/^Source\//, /^Config\//, /^Plugins\//, /^Content\/(?!Data\/Story\/)/, /\.uproject$/, /^lore-manifest\.json$/, /^factory\/perf-budget\.json$/, /^scripts\/unreal\//];
+
 /** Name of the CI workflow whose success wakes perf-sentinel. */
 export const CI_WORKFLOW_NAME = 'Factory CI';
 

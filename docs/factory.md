@@ -128,6 +128,17 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **One run per thread and agent**: the agent and apply jobs carry `concurrency` keyed on the issue or PR and the agent, so runs of one agent on one thread queue in order. There is no workflow-level group: GitHub keeps only one pending run per group and cancels the others, which dropped the `needs-spec` wake when triage added three labels at once.
 - **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
 
+## What a change costs
+
+This repository is public, so hosted runner minutes are free; what the factory spends is the one Windows box (one editor at a time) and model calls. The rules that keep both down:
+
+- **CI skips the Windows jobs when the change can't reach the game.** The `scope` job runs `factory scope`; a diff touching only docs, `factory/`, `.github/`, tests, plugins or story-free scripts reports `runtime=false` and `unreal` is skipped (a skipped job satisfies the required check). Unknown or empty diffs count as runtime.
+- **Perf is measured only for PRs that touch runtime paths** (`PERF_PATHS` in config.mjs: `Source/`, `Config/`, `Plugins/`, non-story `Content/`, `.uproject`, `lore-manifest.json`, the perf budget, `scripts/unreal/`). Other PRs get `factory/perf` = "Not affected" on the hosted lane: no build, no capture, no model, no Claude install.
+- **Commits on main are not measured again.** Their PR was. Take a baseline by hand with `perf.ps1`.
+- **A model is woken for perf only on a regression.**
+- **No loop can run away.** Comments and commit statuses don't trigger workflows. Label and PR events from the factory carry the hop count (cap 5). The only repository dispatch comes from CI's failure report. The ready-for-review ping carries a per-commit marker, so it posts once per commit.
+- **Runs queue, they don't cancel**: concurrency is per thread and agent on the agent and apply jobs.
+
 ## Isolating the Windows lane
 
 The self-hosted runner is the workstation, with permission checks off. The read-only token, credential-free checkout, project-voice filter and fork guards narrow what a steered agent can do there, but they do not sandbox it: it can read the workstation's files and the Claude token in its environment. Isolating it is a human infrastructure task, not something the factory can do for itself:
