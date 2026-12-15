@@ -271,6 +271,48 @@ test('cli bundle docs-keeper: bundles a docs-only branch', () => {
   assert.ok(r.bundled);
 });
 
+// Like scratchBundle, but `build` shapes the branch's history: merges, renames and so on. main has Source/x.cpp.
+function bundleAfter(build) {
+  const dir = mkdtempSync(join(tmpdir(), 'docs-bundle-'));
+  const sh = (...args) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  const put = (f) => { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), 'x\n'); };
+  try {
+    cpSync(join(ROOT, 'factory'), join(dir, 'factory'), { recursive: true });
+    put('Source/x.cpp');
+    sh('init', '-q', '-b', 'main');
+    sh('add', '-A'); sh('commit', '-qm', 'base');
+    sh('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    build({ sh, put, dir });
+    writeFileSync(join(dir, 'result.json'), JSON.stringify(docsOut()));
+    const r = spawnSync('node', [join(dir, 'factory', 'cli.mjs'), 'bundle', '--agent', 'docs-keeper', '--wake', JSON.stringify({ agent: 'docs-keeper', subject: {} }), '--result', 'result.json', '--out', 'b.bundle'], { cwd: dir, encoding: 'utf8' });
+    return { status: r.status, stderr: r.stderr, bundled: existsSync(join(dir, 'b.bundle')) };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('cli bundle docs-keeper: refuses an evil merge that adds a code file (merge commits do not hide paths)', () => {
+  const r = bundleAfter(({ sh, put }) => {
+    sh('checkout', '-qb', 'side'); put('docs/x.md'); sh('add', '-A'); sh('commit', '-qm', 'side docs');
+    sh('checkout', '-q', 'main'); sh('checkout', '-qb', DOCS_BRANCH);
+    sh('merge', '-q', '--no-ff', '--no-commit', 'side');
+    put('Source/y.cpp'); sh('add', '-A'); sh('commit', '-qm', 'merge side and add code');
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /refused/);
+  assert.match(r.stderr, /Source\/y\.cpp/);
+  assert.ok(!r.bundled);
+});
+
+test('cli bundle docs-keeper: refuses a rename that moves a code file into docs (the source half is listed)', () => {
+  const r = bundleAfter(({ sh, dir }) => {
+    sh('checkout', '-qb', DOCS_BRANCH);
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    sh('mv', 'Source/x.cpp', 'docs/x.md'); sh('commit', '-qam', 'rename code into docs');
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /Source\/x\.cpp/);
+  assert.ok(!r.bundled);
+});
+
 test('cli bundle docs-keeper: refuses code, story data and binaries, and writes no bundle', () => {
   for (const bad of ['Source/SkidPatrol/Foo.cpp', 'Content/Data/Story/missions.csv', 'docs/story/a.md', 'docs/shot.png']) {
     const r = scratchBundle(['docs/factory.md', bad]);

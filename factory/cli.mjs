@@ -811,6 +811,13 @@ const git = (args, opts = {}) => {
   return (r.stdout ?? '').trim();
 };
 
+/**
+ * Paths a branch adds or changes relative to main. A tree diff from the merge base, not `git log --name-only`:
+ * log prints no files for merge commits and hides the source half of a rename, so an agent-built merge could
+ * smuggle a file past a path guard. Renames are off so both the old and the new path are listed.
+ */
+const changedVsMain = (ref) => git(['diff', '--name-only', '--no-renames', `refs/remotes/origin/main...${ref}`]).split('\n').filter(Boolean);
+
 /** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
 const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
 
@@ -828,13 +835,13 @@ function cmdBundle(a) {
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
   if (agent === 'nit-sweeper') {
     // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
-    const touched = git(['log', '--name-only', '--format=', `refs/heads/${plan.local}`, '--not', '--remotes=origin']).split('\n').filter(Boolean);
+    const touched = changedVsMain(`refs/heads/${plan.local}`);
     const refused = [...new Set(touched.filter((f) => SWEEP_REFUSED.some((re) => re.test(f))))];
     if (refused.length) throw new Error(`nit-sweeper may not change ${refused.join(', ')}: story data and binary assets are not swept`);
   }
   if (agent === 'docs-keeper') {
     // The docs batch changes docs/, CLAUDE.md and the watermark only: no code, story data or binaries.
-    const bad = docsPathViolations(git(['log', '--name-only', '--format=', `refs/heads/${plan.local}`, '--not', '--remotes=origin']).split('\n').filter(Boolean));
+    const bad = docsPathViolations(changedVsMain(`refs/heads/${plan.local}`));
     if (bad.length) throw new Error(`docs-keeper may only change docs/, CLAUDE.md and ${DOCS_WATERMARK}; refused: ${bad.join(', ')}`);
   }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
@@ -846,7 +853,7 @@ function cmdBundle(a) {
  * the run documented up to. That SHA must be on origin/main, so a watermark can never point past what was merged.
  */
 function checkDocsBatch(ref, result) {
-  const bad = docsPathViolations(git(['log', '--name-only', '--format=', ref, '--not', '--remotes=origin']).split('\n').filter(Boolean));
+  const bad = docsPathViolations(changedVsMain(ref));
   if (bad.length) throw new Error(`docs-keeper may only change docs/, CLAUDE.md and ${DOCS_WATERMARK}; refused: ${bad.join(', ')}`);
   const shown = spawnSync('git', ['show', `${ref}:${DOCS_WATERMARK}`], { cwd: ROOT, encoding: 'utf8' });
   const problem = watermarkProblem(shown.status === 0 ? shown.stdout : null, result.watermark_to);
