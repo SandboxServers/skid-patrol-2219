@@ -148,6 +148,10 @@ jobs:
       max-parallel: 1        # Unreal MCP drives one editor at a time
       matrix:
         wake: ${{ fromJSON(needs.route.outputs.windows) }}
+    env:
+      # The factory's editor serves MCP here, so yours can keep 8000. One runner means one job at a
+      # time on this box, across every workflow, so there is never a second factory editor to collide with.
+      SKID_MCP_PORT: '8001'
     defaults:
       run:
         shell: pwsh
