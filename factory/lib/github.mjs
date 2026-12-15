@@ -68,7 +68,8 @@ export async function issueContext(gh, number, { related = false } = {}) {
     association: issue.author_association,
     labels: (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
     body: issue.body ?? '',
-    comments: comments.map((c) => ({ id: c.id, author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
+    // The scorecard ledger is bookkeeping for retros, not part of the conversation agents should read.
+    comments: comments.filter((c) => !String(c.body ?? '').includes('<!-- skid-factory:scorecard ')).map((c) => ({ id: c.id, author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
   };
   if (related) {
     const recent = await gh.req('GET', '/repos/{repo}/issues?state=all&per_page=100&sort=created&direction=desc');
@@ -97,6 +98,8 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
     switch (e.op) {
       case 'comment':
         await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
+      case 'updateComment':
+        await gh.req('PATCH', `/repos/{repo}/issues/comments/${e.id}`, { body: e.body }); break;
       case 'addLabels':
         if (e.labels.length) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/labels`, { labels: e.labels }); break;
       case 'removeLabel':
@@ -141,6 +144,16 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           }
         }
         break;
+      case 'dismissReviews': {
+        // A passing re-review must clear this agent's earlier "changes requested", which a plain COMMENT never does.
+        const reviews = await gh.paged(`/repos/{repo}/pulls/${e.pr}/reviews`);
+        for (const rv of reviews) {
+          if (rv.state !== 'CHANGES_REQUESTED' || rv.user?.login !== e.by || !(rv.body ?? '').includes(`agent=${e.agent}`)) continue;
+          try { await gh.req('PUT', `/repos/{repo}/pulls/${e.pr}/reviews/${rv.id}/dismissals`, { message: e.message }); }
+          catch (err) { if (!/422/.test(err.message)) throw err; }   // already dismissed or not dismissable: the status still carries the verdict
+        }
+        break;
+      }
       case 'requestReviewers':
         try { await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/requested_reviewers`, { reviewers: e.reviewers }); }
         catch (err) { if (!/422/.test(err.message)) throw err; } // e.g. already reviewed or not a collaborator: the mention still notifies

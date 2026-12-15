@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, factoryBotLogin } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 
 /** Agent roster: lane and model per the design doc. */
@@ -124,7 +124,7 @@ export function route(event, payload, ctx = {}) {
     }
     if (labelNames(pr).includes(LABELS.halted)) return { wake: [], ignore: 'pull request is halted' };
     if (pr.draft) return { wake: [], ignore: 'draft pull request' };
-    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha, ...(labelNames(pr).includes(LABELS.autofix) ? { autofix: true } : {}) };
+    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha, ...(autofixOn({ labels: labelNames(pr), author: pr.user?.login }, env) ? { autofix: true } : {}), ...(labelNames(pr).includes(LABELS.noAutofix) ? { noAutofix: true } : {}) };
     const out = [];
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
@@ -146,14 +146,15 @@ export function route(event, payload, ctx = {}) {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      return { wake: [wake('build-doctor', ctx.pr?.autofix ? { ...subject, autofix: true } : subject, { data: p })] };
+      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p })] };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the
       // review-fixer, but only if the PR opted in with factory:autofix (checked on the live PR).
       const info = ctx.pr;
       const factoryBranch = isFactoryBranch(String(p.head_ref ?? ''));
-      if (!p.pr || (!factoryBranch && info?.autofix !== true)) return { wake: [], ignore: `review.changes is only acted on for factory/ branches or pull requests labelled ${LABELS.autofix}` };
+      if (info?.noAutofix) return { wake: [], ignore: `pull request is labelled ${LABELS.noAutofix}; a human addresses its review` };
+      if (!p.pr || (!factoryBranch && info?.autofix !== true)) return { wake: [], ignore: `review.changes is only acted on for factory/ branches or for pull requests by an authorized author (or labelled ${LABELS.autofix})` };
       // Several reviewers can block the same push; once a fix lands, the others' feedback is stale.
       const why = livePrRefusal(p, info);
       if (why) return { wake: [], ignore: why };

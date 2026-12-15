@@ -12,6 +12,7 @@ export const LABELS = {
   inPr: 'factory:in-pr',
   halted: 'factory:halted',
   autofix: 'factory:autofix',
+  noAutofix: 'factory:no-autofix',
   duplicate: 'duplicate',
   blocker: 'blocker',
   playtest: 'playtest',
@@ -44,4 +45,19 @@ export const STATUS = {
 /** The factory's own GitHub App bot login (the only bot actor the factory listens to). */
 export function factoryBotLogin(env = process.env) {
   return env.FACTORY_BOT_LOGIN || 'skid-factory[bot]';
+}
+
+/** Logins whose pull requests the factory fixes by default: FACTORY_AUTOFIX_USERS, else the reviewers (FACTORY_REVIEWERS). */
+export function autofixUsers(env = process.env) {
+  const list = env.FACTORY_AUTOFIX_USERS?.trim() || env.FACTORY_REVIEWERS || '';
+  return String(list).split(/[\s,]+/).map((s) => s.replace(/^@/, '').toLowerCase()).filter((s) => /^[a-z0-9-]+$/.test(s));
+}
+
+/**
+ * Does the factory fix this pull request's review comments and builds on its own branch?
+ * Opt out with `factory:no-autofix`. Otherwise yes for an authorized author, or when someone labelled it `factory:autofix`.
+ */
+export function autofixOn({ labels = [], author } = {}, env = process.env) {
+  if (labels.includes(LABELS.noAutofix)) return false;
+  return labels.includes(LABELS.autofix) || (Boolean(author) && autofixUsers(env).includes(String(author).toLowerCase()));
 }
