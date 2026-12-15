@@ -25,7 +25,7 @@ import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, PERF_PATHS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
-import { recordRun, refreshCard, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { recordRun, finalizeCard, collect, aggregate } from './lib/scorecard-gh.mjs';
 import { renderReport } from './lib/scorecard.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -73,6 +73,11 @@ async function cmdRoute(a) {
   // Approval needs the contract it approves: find the brief and plan now, pin them below.
   const approving = event === 'issues' && payload.action === 'labeled' && payload.label?.name === LABELS.specApproved && classifySender(payload.sender) === 'human';
   const spec = approving && gh ? findSpec(await issueContext(gh, payload.issue.number)) : undefined;
+  // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
+  const closing = (event === 'issues' && payload.action === 'closed' && payload.issue) || (event === 'pull_request' && payload.action === 'closed' && payload.pull_request);
+  if (closing && gh) {
+    try { await finalizeCard(gh, { type: event === 'pull_request' ? 'pr' : 'issue', number: closing.number }); } catch (e) { console.error(`final scorecard not written: ${e.message}`); }
+  }
   const decision = route(event, payload, { files, pr, spec });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
@@ -410,7 +415,7 @@ async function scorecard(gh, subject, outDir) {
   try { await recordRun(gh, subject, readJson(f)); } catch (e) { console.error(`scorecard not updated: ${e.message}`); }
 }
 
-/** `scorecard --pr N | --issue N` refreshes one card; `scorecard report [--limit N] [--json]` adds them up for a retro. */
+/** `scorecard --pr N | --issue N` publishes one card's roll-up now (it happens on close anyway); `scorecard report [--limit N] [--json]` adds them up for a retro. */
 async function cmdScorecard(a) {
   const gh = client();
   if (a._[1] === 'report') {
@@ -420,7 +425,7 @@ async function cmdScorecard(a) {
   }
   const n = Number(a.pr ?? a.issue);
   if (!n) throw new Error('usage: scorecard --pr <n> | --issue <n> | report');
-  const body = await refreshCard(gh, { type: a.pr ? 'pr' : 'issue', number: n });
+  const body = await finalizeCard(gh, { type: a.pr ? 'pr' : 'issue', number: n });
   console.log(body ?? `#${n} has no scorecard yet`);
 }
 

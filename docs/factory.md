@@ -107,9 +107,9 @@ Every run writes `out/run.json` into its result artifact and a one-line job summ
 
 ### Scorecards
 
-Each issue and PR the factory works on carries one sticky comment, "## Scorecard", written by the apply job after every run (including stopped ones). It holds a table per agent and model/effort (runs, model calls, estimated cost, agent time, turns, cache hit, failures) and process facts GitHub already knows: open time, wait for approval, commits and how many were human, factory reviews, fix runs and diff size. The comment also carries the raw ledger as a hidden JSON block, so the record outlives artifact retention and each run is counted once.
+While an issue or PR is open the apply job only adds each run (stopped ones too) to a ledger kept in one hidden comment: nothing to read, no notification noise. When the issue closes or the PR merges or closes, the route job rewrites that comment as the final "## Scorecard" roll-up. It holds a table per agent and model/effort (runs, model calls, estimated cost, agent time, turns, cache hit, failures) and process facts GitHub already knows: open time, wait for approval, commits and how many were human, factory reviews, fix runs and diff size. The comment also carries the raw ledger as a hidden JSON block, so the record outlives artifact retention and each run is counted once.
 
-For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` re-renders one card, for example after a merge. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
+For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
 ## Fix rounds escalate
 

@@ -34,19 +34,19 @@ export async function fetchFacts(gh, subject, bot = factoryBotLogin()) {
   return { kind: 'issue', created_at: issue.created_at, closed_at: issue.closed_at, approved_at };
 }
 
-/** Fold one run into the subject's scorecard and rewrite the comment. Best effort: never fails a job. */
+/** While work is open the comment is only the ledger: an HTML comment, nothing to read. */
+const quiet = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger)} -->`;
+
+/** Fold one run into the subject's ledger. Invisible until the subject closes. Best effort: never fails a job. */
 export async function recordRun(gh, subject, telemetry) {
-  const bot = factoryBotLogin();
-  const card = await findCard(gh, subject.number, bot);
-  const ledger = addRun(parseLedger(card?.body), runEntry(telemetry));
-  const facts = await fetchFacts(gh, subject, bot);
-  const body = render({ ledger, facts, subject });
+  const card = await findCard(gh, subject.number, factoryBotLogin());
+  const body = quiet(addRun(parseLedger(card?.body), runEntry(telemetry)));
   if (card) await gh.req('PATCH', `/repos/{repo}/issues/comments/${card.id}`, { body });
   else await gh.req('POST', `/repos/{repo}/issues/${subject.number}/comments`, { body });
 }
 
-/** Re-render a scorecard from its own ledger (picks up state changes such as a merge). */
-export async function refreshCard(gh, subject) {
+/** Publish the final roll-up when an issue closes or a PR merges or closes. No ledger, no card. */
+export async function finalizeCard(gh, subject) {
   const bot = factoryBotLogin();
   const card = await findCard(gh, subject.number, bot);
   if (!card) return null;

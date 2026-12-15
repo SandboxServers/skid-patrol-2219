@@ -4,9 +4,9 @@ name: Factory
 
 on:
   issues:
-    types: [opened, labeled]
+    types: [opened, labeled, closed]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   repository_dispatch:
     types: [build.failed, playtest.reported, review.changes, session.summary]
   workflow_run:
