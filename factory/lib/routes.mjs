@@ -9,6 +9,7 @@ export const ROSTER = {
   'triage':               { lane: 'hosted',  model: 'haiku', effort: 'low' },
   'spec-writer':          { lane: 'hosted',  model: 'sonnet', effort: 'high' },
   'architect':            { lane: 'hosted',  model: 'opus', effort: 'medium' },
+  'review-fixer':         { lane: 'windows', model: 'sonnet', effort: 'medium' },
   'cpp-implementer':      { lane: 'windows', model: 'haiku', effort: 'high' },
   'content-builder':      { lane: 'windows', model: 'sonnet', effort: 'medium' },
   'story-writer':         { lane: 'hosted',  model: 'opus', effort: 'high' },
@@ -111,7 +112,7 @@ export function route(event, payload, ctx = {}) {
     }
     if (labelNames(pr).includes(LABELS.halted)) return { wake: [], ignore: 'pull request is halted' };
     if (pr.draft) return { wake: [], ignore: 'draft pull request' };
-    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha };
+    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha, ...(labelNames(pr).includes(LABELS.autofix) ? { autofix: true } : {}) };
     const out = [];
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
@@ -133,15 +134,23 @@ export function route(event, payload, ctx = {}) {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      return { wake: [wake('build-doctor', subject, { data: p })] };
+      return { wake: [wake('build-doctor', ctx.pr?.autofix ? { ...subject, autofix: true } : subject, { data: p })] };
     }
     if (payload.action === 'review.changes') {
-      // A blocking review wakes the implementer that opened the PR, on its own factory/ branch only.
-      if (!p.pr || !isFactoryBranch(String(p.head_ref ?? ''))) return { wake: [], ignore: 'review.changes is only acted on for factory/ branches' };
+      // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the
+      // review-fixer, but only if the PR opted in with factory:autofix (checked on the live PR).
       const info = ctx.pr;
+      const factoryBranch = isFactoryBranch(String(p.head_ref ?? ''));
+      if (!p.pr || (!factoryBranch && info?.autofix !== true)) return { wake: [], ignore: `review.changes is only acted on for factory/ branches or pull requests labelled ${LABELS.autofix}` };
       // Several reviewers can block the same push; once a fix lands, the others' feedback is stale.
       const why = livePrRefusal(p, info);
       if (why) return { wake: [], ignore: why };
+      if (!factoryBranch) {
+        // Opted-in human PR: a fixer commits to its branch. Harness-only changes need no Unreal box.
+        const files = ctx.files ?? [];
+        const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
+        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...(harnessOnly ? { lane: 'hosted' } : {}) })] };
+      }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
       return { wake: [wake(info.agent, subject, { data: p, ...escalation(info.agent) })] };
     }

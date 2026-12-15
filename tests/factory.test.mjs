@@ -644,3 +644,20 @@ test('run.json telemetry records who ran what, on which commit, at what cost', (
   const none = telemetry({ agent: 'perf-sentinel', w, model: 'sonnet', effort: 'low', started: Date.now(), stdout: undefined, outcome: 'result', modelCalls: 0, schemaSha: 'x' });
   assert.deepEqual({ calls: none.model_calls, cost: none.cost_usd }, { calls: 0, cost: null });
 });
+
+test('factory:autofix opts a human PR into the review-fix loop, and nothing else is pushed', () => {
+  const p = { pr: 30, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] };
+  const info = (over = {}) => ({ agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true, ...over });
+  const r = (pr) => route('repository_dispatch', { action: 'review.changes', sender: bot, client_payload: p }, { env, pr });
+  const w = r(info()).wake[0];
+  assert.equal(w.agent, 'review-fixer');
+  assert.equal(w.subject.autofix, true);
+  assert.equal(r(info({ autofix: false })).wake.length, 0, 'no label, no fixer');
+  assert.equal(r(info({ fork: true })).wake.length, 0);
+  const subject = { type: 'pr', number: 30, headRef: 'feat/x', headSha: 's', autofix: true };
+  const out = { status: 'ready', body_markdown: 'fixed' };
+  assert.deepEqual(pushPlan('review-fixer', out, subject), { local: 'feat/x', remote: 'feat/x', newPrInto: null });
+  assert.equal(pushPlan('review-fixer', out, { ...subject, autofix: false }), null);
+  assert.equal(pushPlan('review-fixer', out, { ...subject, headRef: 'main' }), null);
+  assert.equal(pushPlan('cpp-implementer', { ...out, branch: 'feat/x' }, { ...subject, autofix: false }), null);
+});

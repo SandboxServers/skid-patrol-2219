@@ -11,6 +11,7 @@ export const LABELS = {
   specApproved: 'spec:approved',
   inPr: 'factory:in-pr',
   halted: 'factory:halted',
+  autofix: 'factory:autofix',
   duplicate: 'duplicate',
   blocker: 'blocker',
   playtest: 'playtest',

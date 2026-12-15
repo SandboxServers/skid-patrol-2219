@@ -15,7 +15,7 @@ const subjectLine = (s) => ({
 const fixReview = (s, d) => {
   const notes = (d?.comments ?? []).map((c) => `- \`${c.path}${c.line ? `:${c.line}` : ''}\` ${c.body}`).join('\n');
   return [
-    `${d?.reviewer ?? 'A reviewer'} blocked ${subjectLine(s)}, which you opened. Address the review on that branch: you are on it already (\`git switch ${s.headRef}\` if not).`,
+    `${d?.reviewer ?? 'A reviewer'} blocked ${subjectLine(s)}. Address the review on that branch: you are on it already (\`git switch ${s.headRef}\` if not).`,
     `Read the full thread with \`gh pr view ${s.number} --comments\` and the diff with \`gh pr diff ${s.number}\`. The blocking points:\n\n${notes || '(see the thread)'}`,
     'Fix each point or, if one is wrong, say why in your summary. Commit on this branch and do not push; do not create a new branch. Return status `ready` with `branch` set to this branch and `body_markdown` saying what changed per point, or `blocked` if a human must decide.',
   ].join('\n\n');
@@ -25,6 +25,7 @@ const TASK = {
   'triage': (s) => `Triage ${subjectLine(s)}. The issue and the repository's other recent issues are below; if they are missing, read it with \`gh issue view ${s.number} --comments\`. For a possible duplicate not in the list, use \`gh search issues\` in this repository.`,
   'spec-writer': (s) => `Write the design brief for ${subjectLine(s)}. Read it with \`gh issue view ${s.number} --comments\`.`,
   'architect': (s) => `Plan modules and tests for ${subjectLine(s)}. The approved brief is in its comments: \`gh issue view ${s.number} --comments\`.`,
+  'review-fixer': (s, d) => fixReview(s, d),
   'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push.`),
   'content-builder': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Build the content for ${subjectLine(s)}. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'story-writer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Write the scenes for ${subjectLine(s)} with the write-scene skill. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),

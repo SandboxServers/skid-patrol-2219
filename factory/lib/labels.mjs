@@ -8,6 +8,7 @@ export const LABEL_SPECS = [
   { name: LABELS.specApproved, color: '1d76db', description: 'Human gate: starts the build (humans only)' },
   { name: LABELS.inPr, color: 'c5def5', description: 'A factory pull request is open' },
   { name: LABELS.halted, color: 'b60205', description: 'Hop limit or gate violation; a human must act' },
+  { name: LABELS.autofix, color: '0e8a16', description: 'Pull request opted in: the factory fixes review comments and failing builds on its branch until it ships' },
   { name: LABELS.duplicate, color: 'cfd3d7', description: 'Duplicate of another issue' },
   { name: LABELS.blocker, color: 'd93f0b', description: 'Blocks the current milestone' },
   { name: LABELS.playtest, color: 'f9d0c4', description: 'Found in a playtest' },

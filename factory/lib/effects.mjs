@@ -18,12 +18,16 @@ export function isFactoryBranch(name) {
 
 export const IMPLEMENTERS = ['cpp-implementer', 'content-builder', 'story-writer'];
 
+/** Branches the factory never pushes to, even for an opted-in pull request. */
+const PROTECTED_BRANCHES = new Set(['main', 'master', 'HEAD']);
+
 /** A plausible git branch name from an event (a human's head ref): no traversal, no odd refs. */
 const isBranchName = (name) => typeof name === 'string' && /^[A-Za-z0-9._\/-]{1,200}$/.test(name) && !name.includes('..') && !name.startsWith('-') && !name.endsWith('.lock') && !name.endsWith('/');
 
 /**
  * What an agent's run may push, or null: `local` is the branch the agent committed on, `remote` the
- * branch the factory pushes it to. The factory only ever pushes factory/ branches.
+ * branch the factory pushes it to. The factory pushes factory/ branches, and the head of a pull request
+ * its owner opted in with `factory:autofix` (`subject.autofix`, set from the live label), never main.
  * - Implementers push the factory/ branch they made, or, fixing review comments, the PR's own head.
  * - test-engineer and build-doctor push to the PR's head when it is a factory/ branch. On a human's
  *   branch they push factory/pr-<n>-tests (or -fix) instead, and the factory opens a PR into it
@@ -34,12 +38,16 @@ export function pushPlan(agent, out, subject = {}) {
   let remote = null;
   if (IMPLEMENTERS.includes(agent) && out.status === 'ready') {
     local = remote = subject.type === 'pr' ? subject.headRef : out.branch;
+  } else if (agent === 'review-fixer' && out.status === 'ready' && subject.autofix === true && subject.type === 'pr') {
+    local = remote = subject.headRef;
   } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
     if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
     local = subject.headRef;
-    remote = isFactoryBranch(local) ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
+    remote = isFactoryBranch(local) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
   }
-  if (!local || !remote || !isFactoryBranch(remote)) return null;
+  if (!local || !remote) return null;
+  const optedIn = subject.autofix === true && local === remote && isBranchName(remote) && !PROTECTED_BRANCHES.has(remote);
+  if (!isFactoryBranch(remote) && !optedIn) return null;
   return { local, remote, newPrInto: remote !== local ? local : null };
 }
 
@@ -52,7 +60,7 @@ export const pushTarget = (agent, out, subject) => pushPlan(agent, out, subject)
  */
 function reviewChanges(ctx, reviewer, comments) {
   const s = ctx.subject;
-  if (s.type !== 'pr' || !isFactoryBranch(s.headRef ?? '')) return [];
+  if (s.type !== 'pr' || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
   const cap = (t, n) => String(t ?? '').slice(0, n);
   return [{
     op: 'dispatch', type: 'review.changes',
@@ -220,6 +228,16 @@ export function planEffects(agent, out, ctx) {
       }
       fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent), issue: n });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
+      break;
+    }
+    case 'review-fixer': {
+      if (out.status === 'blocked') {
+        fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`) });
+        fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
+      } else {
+        if (!pushPlan(agent, out, subject)) throw new Error(`pull request #${n} is not opted in (${LABELS.autofix}) or its branch cannot be pushed`);
+        fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}`) });
+      }
       break;
     }
     case 'test-engineer': {

@@ -63,7 +63,8 @@ async function cmdRoute(a) {
 
   const prNumber = payload.pull_request?.number;
   const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
-  const files = ['pull_request', 'workflow_run'].includes(event) && gh && filesPr ? await prFiles(gh, filesPr) : (a.files ? String(a.files).split(',') : []);
+  const dispatchPr = event === 'repository_dispatch' && payload.action === 'review.changes' && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
@@ -135,6 +136,7 @@ async function prInfo(gh, number) {
       agent: parseMarkers(p.body ?? '')[0]?.agent ?? null,
       open: p.state === 'open',
       halted: (p.labels ?? []).some((l) => l.name === LABELS.halted),
+      autofix: (p.labels ?? []).some((l) => l.name === LABELS.autofix),
       headRef: p.head?.ref,
       headSha: p.head?.sha,
       // Hop markers in a PR body can be forged; the head repository cannot.
@@ -175,7 +177,7 @@ const gitHead = () => { const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd:
 const fileSha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 
 /** Agents that work against the issue a pull request implements. */
-const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', ...IMPLEMENTERS]);
+const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
 
 /**
  * What one run cost and did, written to out/run.json beside the result (and summarised in the job log),

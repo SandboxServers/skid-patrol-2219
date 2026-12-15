@@ -32,7 +32,7 @@ export function areasFor(files) {
 }
 
 /** Agents whose stop must wait for green tests (they edit code or content). */
-export const EDITING_AGENTS = ['cpp-implementer', 'content-builder', 'story-writer', 'test-engineer', 'build-doctor', 'general-purpose'];
+export const EDITING_AGENTS = ['cpp-implementer', 'content-builder', 'story-writer', 'test-engineer', 'build-doctor', 'review-fixer', 'general-purpose'];
 
 export function isEditingAgent(agentType) {
   if (!agentType) return true; // main thread / TaskCompleted: always check
