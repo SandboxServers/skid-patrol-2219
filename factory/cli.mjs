@@ -22,7 +22,7 @@ import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTER
 import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, PERF_PATHS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 
@@ -62,7 +62,8 @@ async function cmdRoute(a) {
   const gh = offline ? null : client();
 
   const prNumber = payload.pull_request?.number;
-  const files = event === 'pull_request' && gh ? await prFiles(gh, prNumber) : (a.files ? String(a.files).split(',') : []);
+  const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
+  const files = ['pull_request', 'workflow_run'].includes(event) && gh && filesPr ? await prFiles(gh, filesPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
@@ -147,12 +148,17 @@ async function prInfo(gh, number) {
  * capture on that build, and keep the report as out/perf.json, stamped with the commit it measured and
  * this run. apply reads it to set the status and rejects a capture of any other commit.
  */
-function perfPreflight(outDir) {
+function perfPreflight(outDir, skip) {
   const latest = join(ROOT, 'Saved', 'Perf', 'latest.json');
   const dest = join(outDir, 'perf.json');
   rmSync(latest, { force: true });
   const pwsh = (script) => spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', script)], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'inherit', 'inherit'] });
   const budget = readJson(join(ROOT, 'factory', 'perf-budget.json'));
+  if (skip) {
+    const report = { status: 'unaffected', sha: gitHead(), run_id: process.env.GITHUB_RUN_ID ?? null, required: budget.require_capture === true };
+    writeFileSync(dest, JSON.stringify(report, null, 2));
+    return report;
+  }
   const b = pwsh('build.ps1');
   let report;
   if (b.error || b.status !== 0) report = { status: 'failed', reason: b.error ? `build.ps1 did not start: ${b.error.message}` : `build of this commit failed (exit ${b.status})` };
@@ -241,7 +247,7 @@ async function cmdRun(a) {
   }
 
   if (agent === 'perf-sentinel') {
-    const perf = perfPreflight(outDir);
+    const perf = perfPreflight(outDir, w.skipCapture === true);
     const st = perfStatus(perf, w.subject);
     summary(`perf capture of ${String(perf.sha).slice(0, 12)}: ${perf.status}; ${st.description}`);
     // Routine results are published from the capture alone. The model is woken only to explain a regression.
@@ -481,6 +487,19 @@ async function cmdDispatch(a) {
   summary(`Dispatched ${a.type} (hop ${payload.hop})`);
 }
 
+/**
+ * `scope --base A --head B`: does the change reach the game (runtime=true) or only docs, the factory and
+ * story text (runtime=false)? CI skips the Windows build and Unreal tests when it doesn't. Anything it
+ * can't work out counts as runtime. Content/Data/Story is runtime here: Unreal tests may read it.
+ */
+function cmdScope(a) {
+  const r = a.base && a.head && !/^0+$/.test(String(a.base)) ? spawnSync('git', ['diff', '--name-only', String(a.base), String(a.head)], { cwd: ROOT, encoding: 'utf8' }) : null;
+  const files = r && r.status === 0 ? r.stdout.split('\n').map((l) => l.trim()).filter(Boolean) : [];
+  const runtime = files.length === 0 || files.some((f) => PERF_PATHS.some((re) => re.test(f)) || /^Content\//.test(f));
+  setOutput('runtime', String(runtime));
+  console.log(`scope: ${files.length} changed file(s); runtime=${runtime}`);
+}
+
 async function cmdLabels() {
   const gh = client();
   const existing = new Map((await gh.paged('/repos/{repo}/labels')).map((l) => [l.name, l]));
@@ -494,7 +513,7 @@ async function cmdLabels() {
   }
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels };
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
