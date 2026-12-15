@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { marker, parseMarkers, latestHop, latestRound, incomingHop, nextHop } from '../factory/lib/hop.mjs';
-import { route, classifySender, ROSTER } from '../factory/lib/routes.mjs';
+import { route, classifySender, ROSTER, harnessOnly, HOSTED_AREAS } from '../factory/lib/routes.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 import { planEffects, allowedLabels, isFactoryBranch, pushTarget, pushPlan, perfStatus, perfReport, stopEffects } from '../factory/lib/effects.mjs';
 import { buildPrompt, issueBlock } from '../factory/lib/prompts.mjs';
@@ -834,4 +834,23 @@ test('comments end with next steps: what is automatic and what needs a person', 
   assert.match(bad, /halt the chain/);
   const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
+
+test('harnessOnly and the review-fixer lane follow the changed files', () => {
+  assert.equal(harnessOnly([]), false);
+  assert.equal(harnessOnly(['factory/a.mjs', 'tests/b.mjs']), true);
+  assert.equal(harnessOnly(['factory/a.mjs', 'Source/SkidPatrol/X.cpp']), false);
+  assert.equal(harnessOnly(['scripts/unreal/build.ps1']), false);
+  assert.deepEqual(HOSTED_AREAS, ['area:factory']);
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = { action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 5, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } };
+  const info = { agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true };
+  const fixer = (files) => route('repository_dispatch', payload, { env, pr: info, files }).wake[0];
+  assert.equal(fixer(['docs/factory.md']).lane, 'hosted');
+  assert.equal(fixer(['docs/factory.md', 'Source/A.cpp']).lane, 'windows');
+  assert.equal(fixer([]).lane, 'windows');
+  // build-doctor on a hosted-only PR
+  const bd = route('repository_dispatch', { ...payload, action: 'build.failed' }, { env, pr: info, files: ['tests/x.mjs'] }).wake[0];
+  assert.equal(bd.agent, 'build-doctor');
+  assert.equal(bd.lane, 'hosted');
 });
