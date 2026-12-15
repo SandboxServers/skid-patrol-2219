@@ -128,9 +128,17 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: e.body, comments: e.comments });
         } catch (err) {
           // Inline comments on lines outside the diff are rejected; fall back to one review with them folded in.
-          if (!/422/.test(err.message) || !e.comments.length) throw err;
+          if (!/422/.test(err.message)) throw err;
           const folded = e.comments.map((c) => `- \`${c.path}:${c.line}\` ${c.body}`).join('\n');
-          await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: `${e.body}\n\n${folded}` });
+          const body = folded ? `${e.body}\n\n${folded}` : e.body;
+          try {
+            await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body });
+          } catch (err2) {
+            // GitHub refuses REQUEST_CHANGES on a pull request the same account opened (factory PRs are opened by
+            // the App). The status check carries the verdict, so post the review as a plain comment.
+            if (!/422/.test(err2.message) || e.event === 'COMMENT') throw err2;
+            await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: 'COMMENT', body: `**Changes requested.**\n\n${body}` });
+          }
         }
         break;
       case 'requestReviewers':
