@@ -5,6 +5,8 @@
 // artifact retention and needs no new infrastructure. `report` adds the ledgers up for retros.
 // Nothing here calls a model, and nothing here decides anything: it only measures.
 
+import { OUTCOMES, normalizeOutcome, isCompleted, isPreserved } from './outcome.mjs';
+
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
 const MAX_RUNS = 100;
@@ -15,7 +17,8 @@ export const MAX_BODY = 60000;
 
 /**
  * The fields of one run worth keeping. The lifecycle fields (run_id, attempt, disposition, publish, queued_s,
- * findings) are optional: they are written only when known, so entries from before they existed look the same.
+ * findings, republished_from) are optional: they are written only when known, so entries from before they existed
+ * look the same. `outcome` is stored as the run gave it; readers map legacy values with normalizeOutcome.
  */
 export function runEntry(t) {
   const u = t.usage ?? {};
@@ -34,7 +37,16 @@ export function runEntry(t) {
   if (t.publish != null) entry.publish = t.publish;
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
+  if (t.republished_from != null) entry.republished_from = t.republished_from;
   return entry;
+}
+
+/**
+ * The entry a republish writes: its own run, with no model calls and no cost, linked to the run whose bundle it
+ * published. The original entry is left as it was, so the history stays honest.
+ */
+export function republishEntry(t, { from, outcome }) {
+  return runEntry({ ...t, outcome, model_calls: 0, num_turns: 0, cost_usd: 0, usage: {}, republished_from: from });
 }
 
 /** The ledger travels inside an HTML comment, so nothing in it may close the comment or open a tag. */
@@ -65,9 +77,15 @@ export function mergeLedgers(...ledgers) {
   };
 }
 
-/** Add a run, once: a re-delivered job must not count twice. */
-export function addRun(ledger, entry) {
-  const runs = ledger.runs.some((r) => r.key === entry.key) ? ledger.runs : [...ledger.runs, entry];
+/**
+ * Add a run, once: a re-delivered job must not count twice. `replace` swaps the entry that has the same key, so a
+ * finalizer that writes the outcome after the run was recorded updates the run in place rather than adding it again.
+ */
+export function addRun(ledger, entry, { replace = false } = {}) {
+  const has = ledger.runs.some((r) => r.key === entry.key);
+  const runs = !has ? [...ledger.runs, entry]
+    : replace ? ledger.runs.map((r) => (r.key === entry.key ? entry : r))
+      : ledger.runs;
   return { v: 1, runs: runs.slice(-MAX_RUNS), threads: ledger.threads ?? [] };
 }
 
@@ -89,6 +107,16 @@ export function addThreadEvents(ledger, events = []) {
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
 const r2 = (n) => Math.round(n * 100) / 100;
 
+/** How many runs had each outcome, in OUTCOMES order. Legacy values count under their new names; unknown ones count nowhere here. */
+export function countOutcomes(runs) {
+  const counts = {};
+  for (const r of runs) {
+    const o = normalizeOutcome(r.outcome);
+    if (o) counts[o] = (counts[o] ?? 0) + 1;
+  }
+  return Object.fromEntries(OUTCOMES.filter((o) => counts[o]).map((o) => [o, counts[o]]));
+}
+
 /**
  * Review threads, counted: how many the factory opened, how many were resolved, how many came back after
  * a resolve, how many are still open, and the median and worst rounds from open to resolve.
@@ -106,14 +134,18 @@ export function threadStats(threads = []) {
   };
 }
 
-/** Totals, and the same per agent. Cache hit is the share of input tokens served from the cache. */
+/**
+ * Totals, and the same per agent. Cache hit is the share of input tokens served from the cache. `failed` counts every
+ * run whose outcome is not completed, including one with no recognised outcome; `outcomes` counts each outcome.
+ */
 export function summarize(runs) {
   const roll = (rs) => {
     const input = sum(rs.map((r) => r.tin + r.cread + r.cwrite));
     return {
       runs: rs.length, calls: sum(rs.map((r) => r.calls)), cost: r2(sum(rs.map((r) => r.cost))), wall_s: Math.round(sum(rs.map((r) => r.wall_s))),
       turns: sum(rs.map((r) => r.turns)), tokens_out: sum(rs.map((r) => r.tout)), cache_hit: input ? Math.round((100 * sum(rs.map((r) => r.cread))) / input) : null,
-      failed: rs.filter((r) => r.outcome !== 'result').length,
+      failed: rs.filter((r) => !isCompleted(r.outcome)).length,
+      outcomes: countOutcomes(rs),
     };
   };
   const by = {};
@@ -156,7 +188,8 @@ export function render({ ledger, facts, subject }) {
   const ts = threadStats(ledger.threads ?? []);
   const lines = [`## Scorecard`, ''];
   const t = s.total;
-  lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) stopped or failed` : ''}.`, '');
+  lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) not completed` : ''}.`, '');
+  if (Object.keys(t.outcomes).length) lines.push(`Outcomes: ${outcomeText(t.outcomes)}.`, '');
   if (s.byAgent.length) {
     lines.push('| Agent (model/effort) | Runs | Calls | Cost | Agent time | Turns | Cache hit | Failed |', '|---|--:|--:|--:|--:|--:|--:|--:|');
     for (const a of s.byAgent) lines.push(`| ${a.agent} | ${a.runs} | ${a.calls} | ${usd(a.cost)} | ${a.wall_s} s | ${a.turns} | ${a.cache_hit == null ? '–' : `${a.cache_hit}%`} | ${a.failed} |`);
@@ -174,6 +207,28 @@ export function render({ ledger, facts, subject }) {
   return lines.join('\n');
 }
 
+const outcomeText = (counts) => Object.entries(counts).map(([o, n]) => `${o} ${n}`).join(', ');
+
+/**
+ * Runs whose work was saved but did not reach GitHub, across the items. `republished` is true when a later run
+ * has republished it (its republished_from names this run), so a retro does not count it as still stuck.
+ */
+export function failedPublications(items) {
+  const out = [];
+  for (const i of items) {
+    const runs = i.ledger.runs;
+    const republished = new Set(runs.map((r) => r.republished_from).filter((x) => x != null).map(String));
+    for (const r of runs) {
+      if (!isPreserved(r.outcome)) continue;
+      out.push({
+        number: i.number, kind: i.kind, outcome: normalizeOutcome(r.outcome), run: r.run_id ?? r.key, at: r.at ?? null,
+        republished: r.run_id != null && republished.has(String(r.run_id)),
+      });
+    }
+  }
+  return out;
+}
+
 /** Retro view over many ledgers: [{ number, kind, ledger, facts }]. */
 export function aggregate(items) {
   const all = items.flatMap((i) => i.ledger.runs);
@@ -182,6 +237,7 @@ export function aggregate(items) {
   const total = summarize(all);
   return {
     items: items.length, runs: all.length, total: total.total, byAgent: total.byAgent,
+    outcomes: total.total.outcomes, failed_publications: failedPublications(items),
     merged: merged.length, cost_per_merged_pr: merged.length ? r2(sum(merged.map(cost)) / merged.length) : null,
     human_commits_per_merged_pr: merged.length ? r2(sum(merged.map((i) => (i.facts.commits ?? []).filter((c) => !c.bot).length)) / merged.length) : null,
     threads: threadStats(items.flatMap((i) => i.ledger.threads ?? [])),
@@ -191,11 +247,17 @@ export function aggregate(items) {
 
 export function renderReport(agg) {
   const L = ['# Factory scorecard report', '', `${agg.items} item(s), ${agg.runs} run(s), ${agg.total.calls} model call(s), est. ${usd(agg.total.cost)}.`, ''];
+  if (Object.keys(agg.outcomes ?? {}).length) L.push(`Outcomes: ${outcomeText(agg.outcomes)}.`, '');
   if (agg.merged) L.push(`Merged PRs: ${agg.merged}. Cost per merged PR: ${usd(agg.cost_per_merged_pr)}. Human commits per merged PR: ${agg.human_commits_per_merged_pr}.`, '');
   const ts = agg.threads;
   if (ts?.opened) L.push(`Review threads (factory): ${ts.opened} opened, ${ts.resolved} resolved, ${ts.reopened} reopened, ${ts.left_open} still open${roundsNote(ts)}.`, '');
   L.push('| Agent (model/effort) | Runs | Calls | Cost | Agent time | Cache hit | Failed |', '|---|--:|--:|--:|--:|--:|--:|');
   for (const a of agg.byAgent) L.push(`| ${a.agent} | ${a.runs} | ${a.calls} | ${usd(a.cost)} | ${a.wall_s} s | ${a.cache_hit == null ? '–' : `${a.cache_hit}%`} | ${a.failed} |`);
   if (agg.most_expensive.length) L.push('', 'Most expensive: ' + agg.most_expensive.map((m) => `#${m.number} ${usd(m.cost)}`).join(', '));
+  const failed = agg.failed_publications ?? [];
+  if (failed.length) {
+    L.push('', `Failed publications (${failed.length}): the saved work did not reach GitHub.`);
+    for (const f of failed) L.push(`- ${f.kind} #${f.number}: \`${f.outcome}\`, run ${f.run}${f.at ? ` (${f.at})` : ''}${f.republished ? ', republished' : ', not yet republished'}`);
+  }
   return L.join('\n');
 }
