@@ -40,6 +40,16 @@ export const harnessOnly = (files) => files.length > 0 && files.every((f) => HAR
 export const HOSTED_AREAS = ['area:factory'];
 const hostedLane = (files) => (harnessOnly(files) ? { lane: 'hosted' } : {});
 
+/**
+ * Whether an agent's prompt carries only what project members and the factory wrote. Windows-lane agents
+ * always do; so does any implementer, on any lane, because it can change factory/ and .github/ and an
+ * outsider's comment must not steer it. Spec context (the PR's linked issue) is always project-only.
+ */
+export function projectOnlyFor(agent, w, contextRole) {
+  const lane = w.lane ?? ROSTER[agent]?.lane;
+  return lane === 'windows' || contextRole === 'spec' || IMPLEMENTERS.includes(agent);
+}
+
 const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
 /** The issue's recognized kinds (kind:<k> labels with k in KINDS). */
 export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).map((l) => l.slice(5)).filter((k) => KINDS.includes(k));

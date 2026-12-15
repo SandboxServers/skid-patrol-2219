@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { marker, parseMarkers, latestHop, latestRound, incomingHop, nextHop } from '../factory/lib/hop.mjs';
-import { route, classifySender, ROSTER, harnessOnly, HOSTED_AREAS } from '../factory/lib/routes.mjs';
+import { route, classifySender, ROSTER, harnessOnly, HOSTED_AREAS, projectOnlyFor } from '../factory/lib/routes.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 import { planEffects, allowedLabels, isFactoryBranch, pushTarget, pushPlan, perfStatus, perfReport, stopEffects } from '../factory/lib/effects.mjs';
 import { buildPrompt, issueBlock } from '../factory/lib/prompts.mjs';
@@ -413,18 +413,43 @@ test('a long thread stays inside the budget, dropping the oldest comments first'
 });
 
 test('Windows-lane prompts carry only what project members and the factory wrote', () => {
-  const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
-    { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
-    { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
-    { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
-  ] };
-  const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
-  assert.match(p, /keep-owner/);
-  assert.match(p, /keep-bot/);
-  assert.doesNotMatch(p, /drop-outsider/);
-  assert.match(p, /1 comment\(s\) from outside the project left out/);
-  assert.match(p, /do not fetch the comments it leaves out/);
-  assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  // The factory's own login is read from the environment; pin it so the test does not depend on the shell.
+  const saved = process.env.FACTORY_BOT_LOGIN;
+  process.env.FACTORY_BOT_LOGIN = 'skid-factory[bot]';
+  try {
+    const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
+      { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
+      { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
+      { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
+    ] };
+    const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
+    assert.match(p, /keep-owner/);
+    assert.match(p, /keep-bot/);
+    assert.doesNotMatch(p, /drop-outsider/);
+    assert.match(p, /1 comment\(s\) from outside the project left out/);
+    assert.match(p, /do not fetch the comments it leaves out/);
+    assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  } finally {
+    if (saved === undefined) delete process.env.FACTORY_BOT_LOGIN; else process.env.FACTORY_BOT_LOGIN = saved;
+  }
+});
+
+test('implementers read only project voices on every lane, including hosted', () => {
+  // A hosted implementer edits factory/ and .github/, so an outsider's comment must not reach its prompt.
+  const hostedImplementer = { lane: 'hosted' };
+  assert.equal(projectOnlyFor('cpp-implementer', hostedImplementer, 'subject'), true, 'approved area:factory issue');
+  assert.equal(projectOnlyFor('story-writer', { lane: 'hosted' }, 'subject'), true, 'hosted story-writer');
+  assert.equal(projectOnlyFor('cpp-implementer', {}, 'subject'), true, 'windows-lane implementer, lane from roster');
+  // Read-and-review agents on the hosted lane still see the whole thread.
+  assert.equal(projectOnlyFor('triage', {}, 'subject'), false);
+  assert.equal(projectOnlyFor('spec-writer', {}, 'subject'), false);
+  assert.equal(projectOnlyFor('code-reviewer', {}, 'spec'), true, 'spec context is project-only');
+  assert.equal(projectOnlyFor('test-engineer', { lane: 'hosted' }, 'spec'), true);
+  assert.equal(projectOnlyFor('perf-sentinel', {}, 'subject'), true, 'windows lane');
+  // The approval wake that moves to hosted keeps the filter end to end.
+  const approve = route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, ['kind:chore', 'area:factory']) }, { env, spec: { brief: { id: 1 }, plan: { id: 2 } } }).wake[0];
+  assert.equal(approve.lane, 'hosted');
+  assert.equal(projectOnlyFor(approve.agent, approve, 'subject'), true);
 });
 
 test('runs compact at 100k tokens on haiku and 200k on every other model', async () => {
