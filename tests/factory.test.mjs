@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { marker, parseMarkers, latestHop, incomingHop, nextHop } from '../factory/lib/hop.mjs';
+import { marker, parseMarkers, latestHop, latestRound, incomingHop, nextHop } from '../factory/lib/hop.mjs';
 import { route, classifySender, ROSTER } from '../factory/lib/routes.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 import { planEffects, allowedLabels, isFactoryBranch, pushTarget, pushPlan, perfStatus, perfReport, stopEffects } from '../factory/lib/effects.mjs';
@@ -25,7 +25,7 @@ const issue = (n, labels = []) => ({ number: n, labels: labels.map((name) => ({ 
 
 test('hop markers round-trip and the latest marker wins', () => {
   assert.equal(marker(2, 'triage'), '<!-- skid-factory:hop=2 agent=triage -->');
-  assert.deepEqual(parseMarkers(`x ${marker(1)} y ${marker(3, 'a')}`), [{ hop: 1, agent: null }, { hop: 3, agent: 'a' }]);
+  assert.deepEqual(parseMarkers(`x ${marker(1)} y ${marker(3, 'a')}`), [{ hop: 1, agent: null, round: 0 }, { hop: 3, agent: 'a', round: 0 }]);
   assert.equal(latestHop(['body', marker(4, 'a'), 'human comment', marker(1, 'b')]), 1);
   assert.equal(latestHop([]), 0);
   assert.throws(() => marker(-1));
@@ -154,7 +154,7 @@ test('effects are signed with the hop marker and refuse non-factory branches', (
   const fx = planEffects('cpp-implementer', { status: 'ready', branch: 'factory/issue-5', title: 'T', body_markdown: 'B' }, { hop: 3, subject });
   const pr = fx.find((e) => e.op === 'createPr');
   assert.match(pr.body, /Closes #5/);
-  assert.deepEqual(parseMarkers(pr.body).at(-1), { hop: 3, agent: 'cpp-implementer' });
+  assert.deepEqual(parseMarkers(pr.body).at(-1), { hop: 3, agent: 'cpp-implementer', round: 0 });
   assert.throws(() => planEffects('cpp-implementer', { status: 'ready', branch: 'main', title: 'T', body_markdown: 'B' }, { hop: 3, subject }), /not a factory/);
 });
 
@@ -579,12 +579,32 @@ test('harness-only pull requests test on the hosted lane; game changes stay on W
   assert.equal(te([]).lane, ROSTER['test-engineer'].lane);
 });
 
-test('a fix round escalates a haiku implementer to sonnet; others keep their model', () => {
-  const p = { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
+test('fix rounds: Haiku for the first four, Sonnet for the last three, then the chain halts', () => {
   const info = (agent) => ({ agent, open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false });
-  const fix = (agent) => route('repository_dispatch', { action: 'review.changes', sender: bot, client_payload: p }, { env, pr: info(agent) }).wake[0];
-  if (ROSTER['cpp-implementer'].model === 'haiku') assert.equal(fix('cpp-implementer').model, 'sonnet');
-  assert.equal(fix('story-writer').model, ROSTER['story-writer'].model === 'haiku' ? 'sonnet' : ROSTER['story-writer'].model);
+  const fix = (round, agent = 'cpp-implementer') => route('repository_dispatch', { action: 'review.changes', sender: bot,
+    client_payload: { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, round, reviewer: 'code-reviewer', comments: [] } }, { env, pr: info(agent) });
+  const models = [0, 1, 2, 3, 4, 5, 6].map((r) => fix(r).wake[0].model);
+  assert.deepEqual(models, ['haiku', 'haiku', 'haiku', 'haiku', 'sonnet', 'sonnet', 'sonnet']);
+  assert.equal(fix(7).wake.length, 0);
+  assert.equal(fix(7).roundsExhausted, true);
+  assert.equal(fix(0, 'story-writer').wake[0].model, 'haiku', 'the rule is by round, not by the implementer');
+});
+
+test('the review-fixer follows the same rounds', () => {
+  const human = { pr: 9, head_ref: 'feat/x', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
+  const info = { agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true };
+  const m = (round) => route('repository_dispatch', { action: 'review.changes', sender: bot, client_payload: { ...human, round } }, { env, pr: info }).wake[0]?.model;
+  assert.deepEqual([0, 3, 4, 6].map(m), ['haiku', 'haiku', 'sonnet', 'sonnet']);
+});
+
+test('the round rides on every marker and restarts the hop count budget per round', () => {
+  assert.equal(marker(1, 'review-fixer', 3), '<!-- skid-factory:hop=1 agent=review-fixer round=3 -->');
+  assert.equal(latestRound(['body', marker(2, 'a', 2), marker(3, 'b')]), 0, 'the latest marker wins');
+  assert.equal(latestRound(['body', marker(2, 'a', 2)]), 2);
+  const fx = planEffects('code-reviewer', { verdict: 'block', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'b', blocking: true }] },
+    { hop: 2, round: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } });
+  assert.ok(fx.find((f) => f.op === 'dispatch').payload.round === 2);
+  assert.ok(fx.filter((f) => typeof f.body === 'string' && f.body.includes('skid-factory:hop=')).every((f) => /round=2/.test(f.body)));
 });
 
 // ---------- effects ----------

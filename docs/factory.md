@@ -15,7 +15,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | Harness plugin | `plugins/skid-factory/` | Agents, skills and hooks. The same plugin loads at your desk, in Actions and in cloud tasks. |
 | Factory CLI | `factory/cli.mjs` | `route`, `run`, `bundle`, `push`, `apply`, `dispatch`, `labels`. No npm dependencies. |
 | Routing table | `factory/lib/routes.mjs` | Which event wakes which agent, on which lane, with which model and effort (`ROSTER`). |
-| Hop counter | `factory/lib/hop.mjs` | `<!-- skid-factory:hop=N agent=X -->` in every factory write; halt after `MAX_HOPS` (5). |
+| Hop counter | `factory/lib/hop.mjs` | `<!-- skid-factory:hop=N agent=X -->` in every factory write; halt after `MAX_HOPS` (5) steps; a PR's fix rounds are capped separately at 7 (`round=N`). |
 | Output schemas | `factory/schemas/<agent>.json` | Each agent's structured result. Validated before anything is written. |
 | Effects | `factory/lib/effects.mjs` | Turns a result into GitHub writes. Pure, so it is unit-tested; filters labels to an allowlist. |
 | Workflows | `.github/workflows/factory.yml`, `factory-ci.yml`, `release.yml` | The event bus wiring. |
@@ -38,7 +38,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), `kind:systems`/`bug`/`chore` cpp-implementer (Windows). Refused, with a comment saying why, unless the issue has exactly one kind, no `blocker`, a design brief, and (systems) a module plan | |
 | PR opened / ready | test-engineer (Windows; hosted when every changed file is harness: `factory/`, `plugins/`, `tests/`, `docs/`, `.github/`, non-Unreal `scripts/`, root `.md`/`.json`; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
 | PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
-| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR, one model tier up if it runs on Haiku | its lane |
+| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
 | `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor | Windows |
 | Factory CI succeeded | the factory builds and captures perf; perf-sentinel runs only to explain a regression | Windows |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
@@ -111,9 +111,9 @@ While an issue or PR is open the apply job only adds each run (stopped ones too)
 
 For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
-## Fix rounds escalate
+## Fix rounds
 
-A `review.changes` fix round for an implementer that runs on Haiku runs on Sonnet instead (same effort). A first attempt is cheap; a model that already missed once gets one step more capability for the fix.
+A blocking review starts a **fix round**, by either fixer: the implementer on a `factory/` branch, the review-fixer on an opted-in human PR. A PR gets up to `MAX_FIX_ROUNDS` (7). Rounds 1 to 4 run on Haiku and rounds 5 to 7 on Sonnet (`HAIKU_FIX_ROUNDS`, `fixModel()` in `routes.mjs`), at each agent's own effort. A round follows the reviewer's exact findings, so it starts cheap; a fix that Haiku could not land in four rounds gets the stronger model. The round count rides on every factory marker (`round=N`) and in the `review.changes` payload. Each round restarts the hop count at 1, so the five-step cap applies inside a round, and the seven-round cap applies to the PR. When the rounds are used up the PR gets `factory:halted` and a comment; remove the label to allow more.
 
 ## Run transcripts
 

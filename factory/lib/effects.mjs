@@ -2,7 +2,7 @@
 // Pure: returns a list of effects; github.mjs executes them. Agents never hold write tokens.
 
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
-import { marker } from './hop.mjs';
+import { marker, withRound } from './hop.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -82,7 +82,7 @@ function reviewChanges(ctx, reviewer, comments) {
   return [{
     op: 'dispatch', type: 'review.changes',
     payload: {
-      pr: s.number, head_ref: s.headRef, head_sha: s.headSha, hop: ctx.hop, reviewer,
+      pr: s.number, head_ref: s.headRef, head_sha: s.headSha, hop: ctx.hop, round: ctx.round ?? 0, reviewer,
       comments: comments.slice(0, 25).map((c) => ({ path: cap(c.path, 300), line: c.line ?? null, body: cap(c.body, 1500) })),
     },
   }];
@@ -166,6 +166,15 @@ const replaceKind = (n, kind) => KINDS.filter((k) => k !== kind).map((k) => ({ o
  * thread and flag it for a human.
  */
 export function stopEffects(agent, stop, ctx) {
+  return stamp(stopEffectsRaw(agent, stop, ctx), ctx.round);
+}
+
+/** Carry the fix round on every marker the effects write. */
+function stamp(fx, round) {
+  return round > 0 ? fx.map((e) => (typeof e.body === 'string' ? { ...e, body: withRound(e.body, round) } : e)) : fx;
+}
+
+function stopEffectsRaw(agent, stop, ctx) {
   const n = ctx.subject?.number;
   if (!Number.isInteger(n)) return [];
   return [
@@ -181,6 +190,10 @@ export function stopEffects(agent, stop, ctx) {
  *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent)
  */
 export function planEffects(agent, out, ctx) {
+  return stamp(planEffectsRaw(agent, out, ctx), ctx.round);
+}
+
+function planEffectsRaw(agent, out, ctx) {
   const { hop, subject } = ctx;
   const n = subject.number;
   const say = (text, ...next) => signed(text + nextSteps(next, hop), hop, agent);

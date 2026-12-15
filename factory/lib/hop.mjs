@@ -3,19 +3,19 @@
 
 import { MAX_HOPS } from './config.mjs';
 
-const MARKER_RE = /<!--\s*skid-factory:hop=(\d+)(?:\s+agent=([\w-]+))?\s*-->/g;
+const MARKER_RE = /<!--\s*skid-factory:hop=(\d+)(?:\s+agent=([\w-]+))?(?:\s+round=(\d+))?\s*-->/g;
 
 /** Build the marker to embed in a comment, PR body or issue body. */
-export function marker(hop, agent) {
+export function marker(hop, agent, round = 0) {
   if (!Number.isInteger(hop) || hop < 0) throw new Error(`bad hop: ${hop}`);
-  return `<!-- skid-factory:hop=${hop}${agent ? ` agent=${agent}` : ''} -->`;
+  return `<!-- skid-factory:hop=${hop}${agent ? ` agent=${agent}` : ''}${round > 0 ? ` round=${round}` : ''} -->`;
 }
 
 /** All markers in one text, in order. */
 export function parseMarkers(text) {
   const out = [];
   for (const m of String(text ?? '').matchAll(MARKER_RE)) {
-    out.push({ hop: Number(m[1]), agent: m[2] ?? null });
+    out.push({ hop: Number(m[1]), agent: m[2] ?? null, round: Number(m[3] ?? 0) });
   }
   return out;
 }
@@ -50,4 +50,20 @@ export function incomingHop({ senderIsHuman, dispatchHop, threadTexts = [] }) {
 export function nextHop(incoming) {
   const next = incoming + 1;
   return next > MAX_HOPS ? null : next;
+}
+
+/** The fix round of the most recent factory write in a thread (0 before any fix). */
+export function latestRound(texts) {
+  let round = 0;
+  for (const t of texts) {
+    const ms = parseMarkers(t);
+    if (ms.length) round = ms[ms.length - 1].round;
+  }
+  return round;
+}
+
+/** Stamp the fix round onto every marker in a text that has none. */
+export function withRound(text, round) {
+  if (!(round > 0)) return text;
+  return String(text).replace(/<!--\s*skid-factory:hop=(\d+)(\s+agent=[\w-]+)?\s*-->/g, (_, h, a) => `<!-- skid-factory:hop=${h}${a ?? ''} round=${round} -->`);
 }
