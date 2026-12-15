@@ -3,9 +3,41 @@
 // Effects and uploads live in effects.mjs and evidence-gh.mjs.
 
 import { HARNESS_PATHS, ORIGINALITY_PATHS, STATUS, VERIFY_PATHS, EVIDENCE } from './config.mjs';
+import { useStartComment, finishedBody } from './progress.mjs';
 
 /** The hidden marker the evidence comment carries; the ready check finds the comment by it. */
 export const evidenceMarker = (pr, sha) => `<!-- skid-factory:evidence pr=${pr} sha=${sha} -->`;
+
+/** What every evidence comment of one PR starts with, whatever commit it currently shows. */
+export const evidencePrefix = (pr) => `<!-- skid-factory:evidence pr=${Number(pr)} sha=`;
+
+/**
+ * The PR's one evidence comment: the newest that carries the PR's evidence marker, or null. A new head edits
+ * this comment in place rather than posting another, so a PR has one evidence comment, whatever its commits.
+ */
+export function findEvidenceComment(comments = [], pr) {
+  const prefix = evidencePrefix(pr);
+  return comments.findLast((c) => String(c.body ?? '').includes(prefix)) ?? null;
+}
+
+/**
+ * Put verify's planned comment where it belongs. With no evidence comment yet, the run's start comment becomes
+ * the evidence comment (useStartComment). With one, the evidence comment is replaced in place with this commit's
+ * evidence, so the older commit's image links are gone rather than left to break, and the run's own start
+ * comment is removed. Nothing else changes.
+ */
+export function placeEvidenceComment(effects, { startId = null, existingId = null, number, agent = 'verify', runUrl } = {}) {
+  const i = effects.findIndex((e) => e.op === 'comment' && e.issue === number);
+  if (i < 0 || existingId == null) return useStartComment(effects, startId, number, agent, runUrl);
+  const out = effects.map((e, k) => (k === i ? { op: 'updateComment', id: existingId, body: e.body } : e));
+  if (startId == null || startId === existingId) return out;
+  // The start comment says where the result went, then goes: a failed delete leaves that sentence, not "started".
+  return [
+    { op: 'updateComment', id: startId, body: finishedBody(agent, 'updated the evidence comment', runUrl) },
+    { op: 'deleteComment', id: startId },
+    ...out,
+  ];
+}
 
 /** Added to an evidence comment when its PR closes and its images are deleted. Added once. */
 export const EVIDENCE_REMOVED_NOTE = 'The evidence images were removed when this pull request closed.';

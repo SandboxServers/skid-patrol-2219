@@ -6,7 +6,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { EVIDENCE } from './config.mjs';
-import { evidenceMarker, EVIDENCE_REMOVED_NOTE } from './verify.mjs';
+import { evidenceMarker, evidencePrefix, EVIDENCE_REMOVED_NOTE } from './verify.mjs';
 import { vetEvidence, sha256Hex } from './evidence.mjs';
 
 const RELEASE_NOTE = 'Screenshots and short GIFs the factory captured on pull requests, one set per pull request head, for review. Written by the factory; not a release of the game. Captures show game frames only.';
@@ -104,7 +104,7 @@ export async function cleanupEvidence(gh, pr) {
   } catch (e) { console.error(`evidence cleanup for #${pr}: ${e.message}`); out.failed++; }
   try {
     const comments = await gh.paged(`/repos/{repo}/issues/${pr}/comments`);
-    const mark = `<!-- skid-factory:evidence pr=${pr} sha=`;
+    const mark = evidencePrefix(pr);
     for (const c of comments) {
       if (!String(c.body ?? '').includes(mark) || String(c.body).includes(EVIDENCE_REMOVED_NOTE)) continue;
       await gh.req('PATCH', `/repos/{repo}/issues/comments/${c.id}`, { body: `${c.body}\n\n${EVIDENCE_REMOVED_NOTE}` });

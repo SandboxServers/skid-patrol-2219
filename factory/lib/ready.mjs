@@ -6,13 +6,14 @@
 //   - factory/perf is success (a "Not measured" success during bootstrap is named as such),
 //   - factory/originality is success if the PR touches story or art-brief paths (absent otherwise is fine,
 //     but a failure or pending one is not),
-//   - factory/verify is success (evidence captured), or an error that says "No evidence:" (the capture was
-//     not possible and the ping says so). Pending or absent means verify has not finished: wait for it.
+//   - when verify is on (VERIFY_ENABLED): factory/verify is success (evidence captured), or an error that says
+//     "No evidence:" (the capture was not possible and the ping says so). Pending or absent means verify has not
+//     finished: wait for it. While verify is off, the ping does not wait for it and says nothing about it.
 // The ping links the evidence comment for the commit and names what a reviewer must look at (⚠️ rows).
 // The signal is a review request plus a comment that @mentions the reviewers, so GitHub notifies them
 // (GitHub Mobile pushes both). A marker per head commit keeps it to one signal per commit.
 
-import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, autofixOn } from './config.mjs';
+import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, VERIFY_ENABLED, autofixOn } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
 import { verifyStatusOk, flaggedLines, evidenceMarker } from './verify.mjs';
 import { readThreads } from './github.mjs';
@@ -34,9 +35,10 @@ export function reviewersFrom(env = process.env) {
  * @param {string[]} reviewers logins to notify
  * @param {{ conclusion: string|null, status?: string, html_url?: string }|null} ci the latest Factory CI run for the head commit
  * @param {{ url?: string, flagged?: string[] }} [evidence] the evidence comment for this commit: its link and its ⚠️ lines
+ * @param {boolean} [verifyOn] whether verify is enabled; when false, factory/verify is neither awaited nor shown
  * @returns {{ ready: false, reason: string } | { ready: true, effects: object[] }}
  */
-export function readyPlan({ pr, statuses, files, comments, reviewers, ci, evidence, threads = [] }) {
+export function readyPlan({ pr, statuses, files, comments, reviewers, ci, evidence, threads = [], verifyOn = VERIFY_ENABLED }) {
   const no = (reason) => ({ ready: false, reason });
   if (!pr || pr.state !== 'open') return no('pull request is not open');
   if (pr.draft) return no('draft pull request');
@@ -52,7 +54,7 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   else if (by.has(STATUS.originality)) need.push(STATUS.originality);
   const verify = by.get(STATUS.verify);
   const waiting = need.filter((c) => by.get(c)?.state !== 'success').map((c) => [c, by.get(c)?.state]);
-  if (!verifyStatusOk(verify?.state, verify?.description)) waiting.push([STATUS.verify, verify?.state]);
+  if (verifyOn && !verifyStatusOk(verify?.state, verify?.description)) waiting.push([STATUS.verify, verify?.state]);
   if (waiting.length) return no(`waiting on ${waiting.map(([c, st]) => `${c} (${st ?? 'not set'})`).join(', ')}`);
   const open = blockingOpen(threads);
   if (open.length) return no(`blocking review thread open (${open.length}): ${open.map((t) => `${t.path}:${t.line ?? '?'}`).slice(0, 3).join(', ')}`);
@@ -62,7 +64,7 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
 
   const factoryFiles = files.filter((f) => FACTORY_PATHS.some((re) => re.test(f)));
   const lines = need.map((c) => { const s = by.get(c); return `- **${c}**: ${s.description ?? 'success'}${s.target_url ? ` ([run](${s.target_url}))` : ''}`; });
-  lines.push(verifyLine(verify));
+  if (verifyOn) lines.push(verifyLine(verify));
   const flagged = evidence?.flagged ?? [];
   const body = [
     `${reviewers.map((r) => `@${r}`).join(' ')} **Ready for your review.** The factory has finished with this pull request at \`${sha.slice(0, 12)}\`:`,
@@ -93,7 +95,7 @@ export function latestRun(runs, name) {
 }
 
 /** Fetch what readyPlan needs and announce if ready. Never throws: a missed signal must not fail apply. */
-export async function announceIfReady(gh, number, { env = process.env, execute } = {}) {
+export async function announceIfReady(gh, number, { env = process.env, execute, verifyEnabled = VERIFY_ENABLED } = {}) {
   try {
     const pr = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
     const combined = await gh.req('GET', `/repos/{repo}/commits/${pr.head.sha}/status`);
@@ -106,7 +108,7 @@ export async function announceIfReady(gh, number, { env = process.env, execute }
     // The evidence comment for this head: the ping links it and names what a reviewer must read.
     const ev = commentObjs.findLast((c) => String(c.body ?? '').includes(evidenceMarker(number, pr.head.sha)));
     const evidence = ev ? { url: ev.html_url, flagged: flaggedLines(ev.body) } : undefined;
-    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, evidence, threads });
+    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, evidence, threads, verifyOn: verifyEnabled });
     if (plan.ready) await execute(gh, plan.effects);
     return plan;
   } catch (e) {

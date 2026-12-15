@@ -2,13 +2,13 @@
 // contract its acceptance criteria come from. Apply (and the route job) call these; nothing here writes
 // except the pending status and the verify.requested dispatch that go with it.
 
-import { STATUS, LABELS, CI_WORKFLOW_NAME, autofixOn } from './config.mjs';
+import { STATUS, LABELS, CI_WORKFLOW_NAME, VERIFY_ENABLED, autofixOn } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
 import { parseMarkers } from './hop.mjs';
 import { latestRun } from './ready.mjs';
 import { issueContext, linkedIssueNumber } from './github.mjs';
 import { resolveContract, latestPin } from './contract.mjs';
-import { verifyGreen, isFollowUpBranch, parseCriteria } from './verify.mjs';
+import { verifyGreen, isFollowUpBranch, parseCriteria, findEvidenceComment } from './verify.mjs';
 
 /**
  * The approved contract behind a PR: its linked issue's pinned brief, and the criteria verify covers.
@@ -25,13 +25,20 @@ export async function specForPr(gh, prNumber) {
   return { pinned: true, criteria: parseCriteria(r.brief?.body ?? ''), issue };
 }
 
+/** The PR's evidence comment (the one verify edits in place), or null. */
+export async function evidenceCommentOf(gh, number) {
+  return findEvidenceComment(await gh.paged(`/repos/{repo}/issues/${number}/comments`), number);
+}
+
 /**
  * Has everything else passed on this PR's head? If so, and verify has not already started on it, set the
  * pending status and send verify.requested for this commit. Never throws into apply's path: the caller
  * logs the reason it returned.
  * @returns {Promise<{ requested: boolean, reason: string }>}
  */
-export async function requestVerifyIfGreen(gh, number, { hop, round = 0, execute, runUrl }) {
+export async function requestVerifyIfGreen(gh, number, { hop, round = 0, execute, runUrl, enabled = VERIFY_ENABLED }) {
+  // Gated off until the game-side capture hook exists (config.mjs): nothing is read, set or sent.
+  if (!enabled) return { requested: false, reason: 'verify is off until the game-side capture hook exists' };
   const pr = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
   if (pr.state !== 'open') return { requested: false, reason: 'pull request is not open' };
   if (pr.draft) return { requested: false, reason: 'draft pull request' };

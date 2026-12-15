@@ -23,13 +23,13 @@ import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
 import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
-import { requestVerifyIfGreen, specForPr } from './lib/verify-gh.mjs';
-import { validateCapture } from './lib/verify.mjs';
+import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
+import { validateCapture, placeEvidenceComment } from './lib/verify.mjs';
 
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, autofixOn, factoryBotLogin } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, VERIFY_ENABLED, autofixOn, factoryBotLogin } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -72,6 +72,16 @@ export function dispatchPrNumber(event, payload) {
   return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
+/**
+ * What a closed issue or pull request sets off, in the route job: its final scorecard, and (for a pull request)
+ * the loss of its evidence images. No agent is woken, and neither hook can fail the route.
+ */
+export async function closeHooks(gh, event, payload) {
+  if (!gh) return;
+  await finalizeOnClose(gh, event, payload);
+  await cleanupOnClose(gh, event, payload).catch((e) => console.error(`evidence cleanup: ${e.message}`));
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
@@ -101,10 +111,7 @@ async function cmdRoute(a) {
   const approvalCtx = approving && gh ? await issueContext(gh, payload.issue.number) : null;
   const spec = approvalCtx ? findSpec(approvalCtx) : undefined;
   const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
-  // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
-  if (gh) await finalizeOnClose(gh, event, payload);
-  // A closed pull request loses its evidence images (the release is shared; only this PR's assets go).
-  if (gh) await cleanupOnClose(gh, event, payload).catch((e) => console.error(`evidence cleanup: ${e.message}`));
+  await closeHooks(gh, event, payload);
   if (gh) await settleSweep(gh, event, payload);
   // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
   const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
@@ -731,7 +738,7 @@ async function cmdApply(a) {
     summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
   }
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
-  if (w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
+  if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
 }
 
 /** Steps whose result can complete a PR's checks: after each, see whether verify may run. */
@@ -751,10 +758,10 @@ async function requestVerify(gh, w) {
  * prune the evidence of the head that replaced it. Then the images are published (vetted by apply), the
  * brief's criteria are checked against the verdicts, and the comment and status are applied.
  */
-async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry }) {
+export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh: given }) {
   const n = w.subject?.number;
   const sha = w.subject?.headSha;
-  const gh = dry ? null : client();
+  const gh = dry ? null : (given ?? client());
   if (!dry) {
     const stale = await staleReason(gh, w.subject);
     if (stale) {
@@ -776,7 +783,9 @@ async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry }) {
   const reported = new Set((result.criteria ?? []).map((c) => c.criterion));
   const briefMissing = spec.criteria.filter((c) => !reported.has(c)).length;
   const planned = planEffects('verify', result, { ...ctxBase, skip: w.skip, evidence, briefCriteria: spec.criteria, briefMissing });
-  const effects = useStartComment(planned, w.start, n, 'verify', runUrl);
+  // The PR keeps one evidence comment: a new head edits it in place, and only the run's own start comment is removed.
+  const existing = dry ? null : await evidenceCommentOf(gh, n);
+  const effects = placeEvidenceComment(planned, { startId: w.start, existingId: existing?.id, number: n, agent: 'verify', runUrl });
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);

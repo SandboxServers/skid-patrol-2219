@@ -239,6 +239,12 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
         await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
       case 'updateComment':
         await gh.req('PATCH', `/repos/{repo}/issues/comments/${e.id}`, { body: e.body }); break;
+      case 'deleteComment':
+        // Removes a step's own start comment once its result lives in another comment. A failure is logged: the
+        // result is already posted, and a leftover start comment is only untidy.
+        try { await gh.req('DELETE', `/repos/{repo}/issues/comments/${e.id}`); }
+        catch (err) { note(`could not delete comment ${e.id}: ${err.message}`); }
+        break;
       case 'addLabels':
         if (e.labels.length) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/labels`, { labels: e.labels }); break;
       case 'removeLabel':

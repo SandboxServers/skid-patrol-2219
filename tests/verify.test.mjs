@@ -2,14 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { route, ROSTER, EDITOR_AGENTS, RUNNER_LABELS } from '../factory/lib/routes.mjs';
 import { nextHop, incomingHop } from '../factory/lib/hop.mjs';
-import { STATUS, EVIDENCE, VERIFY_PATHS, LABELS } from '../factory/lib/config.mjs';
+import { STATUS, EVIDENCE, VERIFY_PATHS, LABELS, VERIFY_ENABLED } from '../factory/lib/config.mjs';
 import {
   evidenceMarker, verifySkipReason, verifyGreen, parseCriteria, validateCapture, sameSimState,
   evidenceBody, evidenceDescription, flaggedLines, verifyStatusOk, assetName, isFollowUpBranch, EVIDENCE_REMOVED_NOTE,
+  placeEvidenceComment, findEvidenceComment, evidencePrefix,
 } from '../factory/lib/verify.mjs';
 import { gifInfo, sniffKind, fileProblem, vetEvidence } from '../factory/lib/evidence.mjs';
 import { publishEvidence, captureFiles, cleanupEvidence, cleanupOnClose } from '../factory/lib/evidence-gh.mjs';
@@ -17,6 +18,9 @@ import { requestVerifyIfGreen } from '../factory/lib/verify-gh.mjs';
 import { planEffects } from '../factory/lib/effects.mjs';
 import { readyPlan, verifyLine } from '../factory/lib/ready.mjs';
 import { validate } from '../factory/lib/validate.mjs';
+import { applyVerify, closeHooks } from '../factory/cli.mjs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const SHA = 'abcdef1234567890abcdef1234567890abcdef12';
 const NEW = '1111111111112222222222223333333333334444';
@@ -25,7 +29,7 @@ const sha12 = (s) => s.slice(0, 12);
 // ---------- routing ----------
 const live = (over = {}) => ({ agent: 'cpp-implementer', open: true, halted: false, headRef: 'factory/issue-3', headSha: SHA, fork: false, autofix: false, noAutofix: false, ...over });
 const dispatch = (over = {}) => ({ action: 'verify.requested', client_payload: { pr: 9, head_ref: 'factory/issue-3', head_sha: SHA, hop: 2, round: 0, ...over } });
-const routeVerify = (payloadOver = {}, ctx = {}) => route('repository_dispatch', dispatch(payloadOver), { pr: live(), files: ['Source/Skid.cpp'], pinned: true, env: {}, ...ctx });
+const routeVerify = (payloadOver = {}, ctx = {}) => route('repository_dispatch', dispatch(payloadOver), { pr: live(), files: ['Source/Skid.cpp'], pinned: true, env: {}, verifyEnabled: true, ...ctx });
 
 test('verify runs on an editor runner, one at a time, never on the perf runner', () => {
   assert.equal(ROSTER.verify.lane, 'windows');
@@ -49,6 +53,7 @@ test('verify skips docs, story, harness, chore and unpinned changes on the hoste
     [{ files: ['docs/factory.md'] }, 'docs only'],
     [{ files: ['Content/Data/Story/Scenes.csv'] }, 'story only'],
     [{ files: ['factory/lib/routes.mjs', 'tests/x.test.mjs'] }, 'harness only'],
+    [{ files: ['scripts/unreal/build.ps1'] }, 'chore, no runtime change'],
     [{ files: ['README.md', 'Config/DefaultGame.ini'], pinned: true }, null],
     [{ files: ['Source/a.cpp'], pinned: false }, 'no acceptance criteria to capture'],
   ];
@@ -64,14 +69,14 @@ test('verify skips docs, story, harness, chore and unpinned changes on the hoste
 
 test('verify is refused for a stale head, a closed, halted or forked PR, and a non-factory branch', () => {
   assert.match(routeVerify({ head_sha: NEW }).ignore, /stale/);
-  assert.match(route('repository_dispatch', dispatch(), { pr: live({ open: false }), files: [], env: {} }).ignore, /closed/);
-  assert.match(route('repository_dispatch', dispatch(), { pr: live({ halted: true }), files: [], env: {} }).ignore, /halted/);
-  assert.match(route('repository_dispatch', dispatch(), { pr: live({ fork: true }), files: [], env: {} }).ignore, /fork/);
-  const human = route('repository_dispatch', dispatch({ head_ref: 'feat/mine' }), { pr: live({ headRef: 'feat/mine' }), files: ['Source/a.cpp'], env: {} });
+  assert.match(route('repository_dispatch', dispatch(), { pr: live({ open: false }), files: [], env: {}, verifyEnabled: true }).ignore, /closed/);
+  assert.match(route('repository_dispatch', dispatch(), { pr: live({ halted: true }), files: [], env: {}, verifyEnabled: true }).ignore, /halted/);
+  assert.match(route('repository_dispatch', dispatch(), { pr: live({ fork: true }), files: [], env: {}, verifyEnabled: true }).ignore, /fork/);
+  const human = route('repository_dispatch', dispatch({ head_ref: 'feat/mine' }), { pr: live({ headRef: 'feat/mine' }), files: ['Source/a.cpp'], env: {}, verifyEnabled: true });
   assert.match(human.ignore, /not a factory branch or opted in/);
   assert.equal(human.wake.length, 0);
   // An opted-in human branch is captured too, once its checks are green.
-  const optedIn = route('repository_dispatch', dispatch({ head_ref: 'feat/mine' }), { pr: live({ headRef: 'feat/mine', autofix: true }), files: ['Source/a.cpp'], pinned: true, env: {} });
+  const optedIn = route('repository_dispatch', dispatch({ head_ref: 'feat/mine' }), { pr: live({ headRef: 'feat/mine', autofix: true }), files: ['Source/a.cpp'], pinned: true, env: {}, verifyEnabled: true });
   assert.equal(optedIn.wake[0].agent, 'verify');
 });
 
@@ -226,7 +231,7 @@ test('the effects: a capture comments then sets success; a skip sets success; no
 test('ready: a "No evidence" verify still pings, and the ping links the evidence and bolds what to check', () => {
   const pr = { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-3', sha: SHA }, labels: [] };
   const ci = { conclusion: 'success', html_url: 'https://ci/1' };
-  const base = { pr, files: ['Source/a.cpp'], comments: [], reviewers: ['Cadacious'], ci };
+  const base = { pr, files: ['Source/a.cpp'], comments: [], reviewers: ['Cadacious'], ci, verifyOn: true };
   const ok = (context, description = 'ok') => ({ context, state: 'success', description });
   const statuses = [ok(STATUS.codeReview), ok(STATUS.perf)];
   assert.match(readyPlan({ ...base, statuses }).reason, /factory\/verify \(not set\)/);
@@ -442,7 +447,7 @@ const withTests = ['<!-- skid-factory:hop=1 agent=test-engineer -->'];
 test('apply asks for verify once everything is green, with a pending status and one dispatch', async () => {
   const sent = [];
   const execute = async (_gh, effects) => { sent.push(...effects); };
-  const r = await requestVerifyIfGreen(fakeRequest({ statuses: greenStatuses, runs: greenRuns, comments: withTests }), 9, { hop: 2, round: 0, execute, runUrl: 'https://run' });
+  const r = await requestVerifyIfGreen(fakeRequest({ statuses: greenStatuses, runs: greenRuns, comments: withTests }), 9, { hop: 2, round: 0, execute, runUrl: 'https://run', enabled: true });
   assert.equal(r.requested, true);
   assert.deepEqual(sent.map((e) => e.op), ['status', 'dispatch']);
   assert.equal(sent[0].state, 'pending');
@@ -454,10 +459,10 @@ test('apply asks for verify once everything is green, with a pending status and 
 test('apply does not ask for verify while a check is open, or once verify has already run on the commit', async () => {
   const sent = [];
   const execute = async (_gh, effects) => { sent.push(...effects); };
-  const waiting = await requestVerifyIfGreen(fakeRequest({ statuses: [greenStatuses[0]], runs: greenRuns, comments: withTests }), 9, { hop: 2, execute });
+  const waiting = await requestVerifyIfGreen(fakeRequest({ statuses: [greenStatuses[0]], runs: greenRuns, comments: withTests }), 9, { hop: 2, execute, enabled: true });
   assert.equal(waiting.requested, false);
   assert.match(waiting.reason, /factory\/perf \(not set\)/);
-  const done = await requestVerifyIfGreen(fakeRequest({ statuses: [...greenStatuses, { context: STATUS.verify, state: 'success' }], runs: greenRuns, comments: withTests }), 9, { hop: 2, execute });
+  const done = await requestVerifyIfGreen(fakeRequest({ statuses: [...greenStatuses, { context: STATUS.verify, state: 'success' }], runs: greenRuns, comments: withTests }), 9, { hop: 2, execute, enabled: true });
   assert.equal(done.requested, false);
   assert.match(done.reason, /already set/);
   assert.equal(sent.length, 0);
@@ -466,18 +471,250 @@ test('apply does not ask for verify while a check is open, or once verify has al
 test('apply does not ask for verify on a halted, draft or non-factory pull request', async () => {
   const execute = async () => { throw new Error('must not send'); };
   const args = { statuses: greenStatuses, runs: greenRuns, comments: withTests };
-  assert.match((await requestVerifyIfGreen(fakeRequest({ ...args, pr: { draft: true } }), 9, { hop: 2, execute })).reason, /draft/);
-  assert.match((await requestVerifyIfGreen(fakeRequest({ ...args, pr: { labels: [{ name: LABELS.halted }] } }), 9, { hop: 2, execute })).reason, /halted/);
-  assert.match((await requestVerifyIfGreen(fakeRequest({ ...args, pr: { head: { ref: 'feat/x', sha: SHA, repo: { full_name: 'o/r' } } } }), 9, { hop: 2, execute })).reason, /not a factory branch/);
+  assert.match((await requestVerifyIfGreen(fakeRequest({ ...args, pr: { draft: true } }), 9, { hop: 2, execute, enabled: true })).reason, /draft/);
+  assert.match((await requestVerifyIfGreen(fakeRequest({ ...args, pr: { labels: [{ name: LABELS.halted }] } }), 9, { hop: 2, execute, enabled: true })).reason, /halted/);
+  assert.match((await requestVerifyIfGreen(fakeRequest({ ...args, pr: { head: { ref: 'feat/x', sha: SHA, repo: { full_name: 'o/r' } } } }), 9, { hop: 2, execute, enabled: true })).reason, /not a factory branch/);
 });
 
 test('a follow-up PR is green without tests of its own', async () => {
   const sent = [];
   const execute = async (_gh, effects) => { sent.push(...effects); };
-  const r = await requestVerifyIfGreen(fakeRequest({ statuses: greenStatuses, runs: greenRuns, comments: [], pr: { head: { ref: 'factory/pr-4-tests', sha: SHA, repo: { full_name: 'o/r' } } } }), 9, { hop: 2, execute });
+  const r = await requestVerifyIfGreen(fakeRequest({ statuses: greenStatuses, runs: greenRuns, comments: [], pr: { head: { ref: 'factory/pr-4-tests', sha: SHA, repo: { full_name: 'o/r' } } } }), 9, { hop: 2, execute, enabled: true });
   assert.equal(r.requested, true);
 });
 
-test('the pinned-contract helpers are exported for verify-gh, and the route refuses verify without a pull request', () => {
-  assert.match(route('repository_dispatch', { action: 'verify.requested', client_payload: {} }, { env: {} }).ignore, /without a pull request/);
+test('the route refuses verify without a pull request', () => {
+  assert.match(route('repository_dispatch', { action: 'verify.requested', client_payload: {} }, { env: {}, verifyEnabled: true }).ignore, /without a pull request/);
+});
+
+// ---------- verify is off in this build (VERIFY_ENABLED = false) ----------
+test('verify is off in this build: the route, the request and the ready check all leave it alone', async () => {
+  assert.equal(VERIFY_ENABLED, false, 'the game-side capture hook is not built, so verify stays gated off');
+  const off = route('repository_dispatch', dispatch(), { pr: live(), files: ['Source/Skid.cpp'], pinned: true, env: {} });
+  assert.match(off.ignore, /off/);
+  assert.equal(off.wake.length, 0);
+  // With the gate closed, not one GitHub read or write happens.
+  const unread = { req: async () => { throw new Error('must not read GitHub'); }, paged: async () => { throw new Error('must not read GitHub'); } };
+  const execute = async () => { throw new Error('must not send'); };
+  const r = await requestVerifyIfGreen(unread, 9, { hop: 2, execute });
+  assert.equal(r.requested, false);
+  assert.match(r.reason, /off/);
+});
+
+const readyBase = () => ({
+  pr: { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-3', sha: SHA }, labels: [] },
+  files: ['Source/a.cpp'], comments: [], reviewers: ['Cadacious'], ci: { conclusion: 'success', html_url: 'https://ci/1' },
+});
+const okStatus = (context, description = 'ok') => ({ context, state: 'success', description });
+
+test('ready with verify off: the verify status is not required, and the ping has no verify line', () => {
+  const plan = readyPlan({ ...readyBase(), statuses: [okStatus(STATUS.codeReview), okStatus(STATUS.perf)] });
+  assert.equal(plan.ready, true);
+  const ping = plan.effects.find((e) => e.op === 'comment');
+  assert.doesNotMatch(ping.body, /factory\/verify|\*\*Evidence/);
+});
+
+test('ready with verify on: a verify status that says why it skipped is accepted', () => {
+  const plan = readyPlan({ ...readyBase(), verifyOn: true, statuses: [okStatus(STATUS.codeReview), okStatus(STATUS.perf), okStatus(STATUS.verify, 'Skipped: docs only')] });
+  assert.equal(plan.ready, true);
+});
+
+// ---------- the skip wakes, through the real CLI (offline: no GitHub, no model, no capture driver) ----------
+const skipWake = (files, over = {}, pr = live()) => route('repository_dispatch', dispatch(over), { pr, files, pinned: true, env: {}, verifyEnabled: true }).wake[0];
+
+test('a factory follow-up PR is skipped as a follow-up, on the hosted lane', () => {
+  const w = skipWake(['Source/a.cpp'], { head_ref: 'factory/pr-4-tests' }, live({ headRef: 'factory/pr-4-tests' }));
+  assert.equal(w.skip, 'factory follow-up PR');
+  assert.equal(w.lane, 'hosted');
+  assert.equal(w.skipCapture, true);
+  assert.equal(w.runs_on, undefined);
+});
+
+test('a verify skipped by the route is recorded by the CLI as skipped: no model call, no capture driver', () => {
+  const cli = fileURLToPath(new URL('../factory/cli.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'verify-skip-'));
+  const wakes = {
+    docs: skipWake(['docs/factory.md']),
+    chore: skipWake(['scripts/unreal/build.ps1']),
+    followUp: skipWake(['Source/a.cpp'], { head_ref: 'factory/pr-4-tests' }, live({ headRef: 'factory/pr-4-tests' })),
+  };
+  for (const [name, w] of Object.entries(wakes)) {
+    assert.ok(w.skip, name);
+    const out = join(dir, name, 'result.json');
+    const r = spawnSync(process.execPath, [cli, 'run', '--offline', '--wake', JSON.stringify(w), '--out', out], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+    assert.equal(JSON.parse(readFileSync(out, 'utf8')).status, 'skipped', name);
+    const run = JSON.parse(readFileSync(join(dirname(out), 'run.json'), 'utf8'));
+    assert.equal(run.outcome, 'result', name);
+    assert.equal(run.model_calls, 0, name);
+    assert.doesNotMatch(`${r.stdout}${r.stderr}`, /capture\.ps1|claude/, name);
+  }
+});
+
+// ---------- one evidence comment per PR ----------
+test('one evidence comment per PR: a head finds the existing one, and the start comment goes once its result lives there', () => {
+  const comments = [{ id: 1, body: 'no marker' }, { id: 2, body: evidenceMarker(9, SHA) }, { id: 3, body: evidenceMarker(10, SHA) }];
+  assert.equal(findEvidenceComment(comments, 9).id, 2);
+  assert.equal(findEvidenceComment([{ id: 4, body: evidenceMarker(10, SHA) }], 9), null);
+  assert.ok(evidencePrefix(9).includes('pr=9'));
+
+  const planned = [{ op: 'comment', issue: 9, body: 'new evidence' }, { op: 'status', context: STATUS.verify, state: 'success', description: 'x' }];
+  const edited = placeEvidenceComment(planned, { startId: 70, existingId: 50, number: 9, agent: 'verify', runUrl: 'https://run' });
+  assert.deepEqual(edited.map((e) => [e.op, e.id ?? null]), [['updateComment', 70], ['deleteComment', 70], ['updateComment', 50], ['status', null]]);
+  assert.equal(edited[2].body, 'new evidence');
+  assert.match(edited[0].body, /updated the evidence comment/);
+
+  // With no evidence comment yet, the start comment becomes it: nothing is deleted.
+  const first = placeEvidenceComment(planned, { startId: 70, existingId: null, number: 9, agent: 'verify' });
+  assert.deepEqual(first.map((e) => e.op), ['updateComment', 'status']);
+  assert.equal(first[0].body, 'new evidence');
+
+  // The start comment is the evidence comment already: edited once, not deleted.
+  const same = placeEvidenceComment(planned, { startId: 50, existingId: 50, number: 9 });
+  assert.equal(same.some((e) => e.op === 'deleteComment'), false);
+});
+
+// ---------- applyVerify against a fake GitHub (reads and writes captured) ----------
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+function fakeApply({ comments = [], statuses = [], release = true, files = ['Source/a.cpp'] } = {}) {
+  const gh = fakeRelease({ release, comments });
+  const baseReq = gh.req;
+  const basePaged = gh.paged;
+  gh.repo = 'o/r';
+  gh.head = SHA;
+  gh.statuses = statuses;
+  gh.gql = async () => ({ repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } });
+  const seen = (method, path) => gh.calls.push(`${method} ${path}`);
+  gh.paged = async (path) => {
+    if (/\/pulls\/9\/files$/.test(path)) { seen('GET', path); return files.map((f) => ({ filename: f })); }
+    return basePaged(path);
+  };
+  gh.req = async (method, path, body) => {
+    let m;
+    if (method === 'GET' && /\/pulls\/9$/.test(path)) {
+      seen(method, path);
+      return { number: 9, state: 'open', draft: false, body: '', head: { ref: 'factory/issue-3', sha: gh.head, repo: { full_name: 'o/r' } }, base: { repo: { full_name: 'o/r' } }, labels: [], user: { login: 'bot' } };
+    }
+    if (method === 'GET' && /\/issues\/3$/.test(path)) { seen(method, path); return { number: 3, title: 'Brief', body: '', user: { login: 'bot' }, labels: [] }; }
+    if (method === 'GET' && /\/commits\/.+\/status$/.test(path)) { seen(method, path); return { statuses: gh.statuses }; }
+    if (method === 'GET' && /\/actions\/runs\?/.test(path)) { seen(method, path); return { workflow_runs: [] }; }
+    if (method === 'POST' && /\/statuses\//.test(path)) {
+      seen(method, path);
+      gh.statuses.push({ context: body.context, state: body.state, description: body.description });
+      return {};
+    }
+    if (method === 'DELETE' && (m = /\/issues\/comments\/(\d+)$/.exec(path))) {
+      seen(method, path);
+      const i = gh.comments.findIndex((c) => c.id === Number(m[1]));
+      if (i >= 0) gh.comments.splice(i, 1);
+      return null;
+    }
+    return baseReq(method, path, body);
+  };
+  return gh;
+}
+
+/** An output folder with two good captures and two the vetting must refuse: a hash mismatch and a path escape. */
+function captureDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-apply-'));
+  mkdirSync(join(dir, 'verify'));
+  writeFileSync(join(dir, 'verify', 'dock-start.png'), png(1));
+  writeFileSync(join(dir, 'verify', 'boost.png'), png(2));
+  writeFileSync(join(dir, 'verify', 'tampered.png'), png(3));
+  writeFileSync(join(dir, 'verify', 'manifest.json'), JSON.stringify({ files: [
+    { file: 'dock-start.png', sha256: sha256(png(1)), criterion: 'The skid docks', shot: 'dock-start' },
+    { file: 'boost.png', sha256: sha256(png(2)), criterion: 'Boost drifts left', shot: 'boost' },
+    { file: 'tampered.png', sha256: '0'.repeat(64), criterion: 'Reset works', shot: 'tampered' },
+    { file: '../escape.png', sha256: '0'.repeat(64) },
+  ] }));
+  return dir;
+}
+
+const startComment = (id) => ({ id, body: '**verify** started', user: { login: 'bot' } });
+const subjectOf = (headSha) => ({ type: 'pr', number: 9, headRef: 'factory/issue-3', headSha });
+const applyRun = (gh, w, res, dir) => applyVerify({ w, result: res, outDir: dir, ctxBase: { hop: 3, round: 0, subject: w.subject }, runUrl: 'https://run', dry: false, gh });
+
+test('a first capture turns the start comment into the evidence comment, publishes two images, and sets the status', async () => {
+  const gh = fakeApply({ comments: [startComment(50)] });
+  await applyRun(gh, { agent: 'verify', start: 50, subject: subjectOf(SHA) }, result, captureDir());
+  assert.equal(gh.comments.length, 1);
+  const body = gh.comments[0].body;
+  assert.equal(gh.comments[0].id, 50, 'the start comment is the one that carries the result');
+  assert.ok(body.includes(evidenceMarker(9, SHA)));
+  assert.match(body, /skid-factory:hop=3 agent=verify/);
+  assert.equal(body.split('![').length - 1, 2, 'one image per uploaded file');
+  assert.match(body, /^- ✅ The skid docks/m);
+  assert.match(body, /^- ⚠️ Boost drifts left/m);
+  assert.match(body, /^- ➖ Reset works/m);
+  assert.equal(gh.assets.length, 2);
+  const status = gh.statuses.find((s) => s.context === STATUS.verify);
+  assert.equal(status.state, 'success');
+  assert.equal(status.description, 'Evidence: 1 matched, 1 not matched, 1 not capturable; 2 dropped');
+  assert.ok(gh.calls.includes('GET /repos/{repo}/issues/3'), 'the brief is read for its criteria');
+});
+
+test('a new head edits the same evidence comment in place, removes the start comment, and drops the old head\'s images', async () => {
+  const gh = fakeApply({ comments: [startComment(50)] });
+  const dir = captureDir();
+  await applyRun(gh, { agent: 'verify', start: 50, subject: subjectOf(SHA) }, result, dir);
+  gh.head = NEW;
+  gh.comments.push(startComment(70));
+  await applyRun(gh, { agent: 'verify', start: 70, subject: subjectOf(NEW) }, result, dir);
+  assert.equal(gh.comments.length, 1, 'one evidence comment; the second run\'s start comment is gone');
+  assert.equal(gh.comments[0].id, 50, 'the evidence comment is edited, not replaced');
+  assert.ok(gh.comments[0].body.includes(evidenceMarker(9, NEW)));
+  assert.equal(gh.comments[0].body.includes(evidenceMarker(9, SHA)), false);
+  assert.ok(gh.calls.includes('DELETE /repos/{repo}/issues/comments/70'));
+  assert.equal(gh.assets.some((a) => a.name.includes(sha12(SHA))), false, 'the old head\'s images are removed');
+  assert.equal(gh.assets.filter((a) => a.name.includes(sha12(NEW))).length, 2);
+});
+
+test('a head that moved while verify ran drops the result: the start comment says so, and nothing else is posted', async () => {
+  const gh = fakeApply({ comments: [startComment(50)] });
+  gh.head = NEW;
+  await applyRun(gh, { agent: 'verify', start: 50, subject: subjectOf(SHA) }, result, captureDir());
+  assert.match(gh.comments[0].body, /result dropped: pull request #9 moved/);
+  assert.equal(gh.statuses.length, 0);
+  assert.equal(gh.comments.some((c) => c.body.includes('skid-factory:evidence')), false);
+  assert.equal(gh.assets.length, 0);
+});
+
+test('a skipped verify sets the status to Skipped with its reason and never touches the release', async () => {
+  const gh = fakeApply({ comments: [startComment(50)] });
+  await applyRun(gh, { agent: 'verify', start: 50, subject: subjectOf(SHA), skip: 'docs only' }, { status: 'skipped', reason: 'docs only', summary_markdown: 'Not captured: docs only.' }, captureDir());
+  assert.deepEqual(gh.statuses.map((s) => [s.context, s.state, s.description]), [[STATUS.verify, 'success', 'Skipped: docs only']]);
+  assert.equal(gh.calls.some((c) => /releases/.test(c)), false);
+  assert.equal(gh.comments.some((c) => c.body.includes('skid-factory:evidence')), false);
+});
+
+test('no evidence sets an error status that says why, with no images and no evidence comment', async () => {
+  const gh = fakeApply({ comments: [startComment(50)] });
+  await applyRun(gh, { agent: 'verify', start: 50, subject: subjectOf(SHA) }, { status: 'no-evidence', reason: 'Unreal MCP is not available', summary_markdown: 'Nothing was captured.' }, captureDir());
+  const st = gh.statuses.find((s) => s.context === STATUS.verify);
+  assert.equal(st.state, 'error');
+  assert.match(st.description, /^No evidence: Unreal MCP is not available/);
+  assert.equal(gh.assets.length, 0);
+  assert.equal(gh.comments.some((c) => c.body.includes('skid-factory:evidence')), false);
+});
+
+// ---------- close hooks, through the same function cmdRoute calls ----------
+test('closing a pull request deletes only its evidence images and notes it once; a push and a missing client do nothing', async () => {
+  const comments = [{ id: 7, body: `Evidence\n${evidenceMarker(9, SHA)}` }];
+  const gh = fakeRelease({ comments });
+  gh.assets.push({ id: 1, name: `pr-9-${sha12(SHA)}-a.png` }, { id: 2, name: 'pr-10-bbbbbbbbbbbb-b.png' });
+  const errs = console.error; console.error = () => {};
+  try {
+    await closeHooks(gh, 'pull_request', { action: 'synchronize', pull_request: { number: 9 } });
+    assert.equal(gh.assets.length, 2, 'a push leaves the images alone');
+    await closeHooks(null, 'pull_request', { action: 'closed', pull_request: { number: 9 } });
+    await closeHooks(gh, 'pull_request', { action: 'closed', pull_request: { number: 9 } });
+  } finally { console.error = errs; }
+  assert.deepEqual(gh.assets.map((a) => a.name), ['pr-10-bbbbbbbbbbbb-b.png']);
+  assert.equal(comments[0].body.split(EVIDENCE_REMOVED_NOTE).length, 2, 'the removal is noted once');
+});
+
+test('the CLI closes a pull request through closeHooks, after routing', () => {
+  const src = readFileSync(new URL('../factory/cli.mjs', import.meta.url), 'utf8');
+  assert.ok(src.includes('await closeHooks(gh, event, payload);'));
 });

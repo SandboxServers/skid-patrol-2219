@@ -24,6 +24,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 # The game-side capture hook. Flip to $true only when the hook exists and is verified deterministic.
+# Until then this refusal is the true state, not a bug: the factory does not call this script while
+# VERIFY_ENABLED is false (factory/lib/config.mjs), so no run reaches the refusal and no model call is paid for.
 $HookBuilt = $false
 $refusal = 'frame-indexed input replay and capture need a game-side hook (not built yet; see docs/factory.md#verify)'
 

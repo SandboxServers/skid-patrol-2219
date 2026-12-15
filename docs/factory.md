@@ -41,7 +41,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
 | `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor | Windows |
 | Factory CI succeeded | the factory builds and captures perf; perf-sentinel runs only to explain a regression | Windows |
-| `verify.requested` dispatch (after the reviewers, perf, tests and CI are green on a head commit) | verify (captures evidence; a route-decided skip stays on hosted and sets the status without a model) | Windows editor, or hosted when skipped |
+| `verify.requested` dispatch (after the reviewers, perf, tests and CI are green on a head commit). Off in this build: `VERIFY_ENABLED = false` in `factory/lib/config.mjs`, so nothing is dispatched and the route ignores one | verify (captures evidence; a route-decided skip stays on hosted and sets the status without a model) | Windows editor, or hosted when skipped |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
@@ -109,7 +109,7 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 - `factory/originality` is success when the PR touches story or art-brief paths;
 - no blocking factory review thread is open (see Review threads);
 - the latest Factory CI run for that exact commit concluded `success` (checked directly, and linked in the announcement).
-- `factory/verify` is set: success, or an error whose description begins `No evidence:`. Verify is advisory, so a "No evidence" result still pings, with the reason in bold. The ping links the evidence comment and lists any `not_matched` criteria in bold (see [Verify](#verify)).
+- While verify is on (`VERIFY_ENABLED`), `factory/verify` is set: success, or an error whose description begins `No evidence:`. Verify is advisory, so a "No evidence" result still pings, with the reason in bold. The ping links the evidence comment and lists any `not_matched` criteria in bold (see [Verify](#verify)). While verify is off (this build), the ping does not wait for `factory/verify` and has no verify line.
 
 The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
@@ -132,9 +132,11 @@ The `factory/perf` status comes from evidence, never from an agent. After Factor
 
 ## Verify
 
-Verify is the screenshot and GIF proof on a factory PR, posted before a human is pinged. It is advisory: `factory/verify` is never a required check, and a PR with no evidence still goes to review (the ping says so in bold). The logic lives in `factory/lib/verify.mjs` (pure), `evidence.mjs` (file vetting), `evidence-gh.mjs` (release upload and cleanup), `verify-gh.mjs` (the request), and `scripts/unreal/capture.ps1`.
+Verify is the screenshot and GIF proof on a factory PR, posted before a human is pinged. It is advisory: `factory/verify` is never a required check, and a PR with no evidence still goes to review (the ping says so in bold).
 
-**When it runs.** After code-reviewer, originality-reviewer, perf and test-engineer have applied on a head commit and Factory CI is green, `requestVerifyIfGreen` sets `factory/verify` to pending and dispatches `verify.requested` with the PR, head ref, head SHA, hop and round. It is asked once per commit: if a `factory/verify` status already exists for that SHA, nothing is sent. The route then refuses a dispatch whose SHA is no longer the head (stale), or on a closed, halted or forked PR, or on a branch that is neither `factory/*` nor opted in with `autofix`.
+**Status: gated off in this build.** `VERIFY_ENABLED` in `factory/lib/config.mjs` is `false` until the game-side capture hook exists. While it is false, `requestVerifyIfGreen` returns before any GitHub read, `apply` sends no `verify.requested`, the route ignores that event, and the ready ping does not wait for `factory/verify`. The code and its tests below are kept and run with the gate forced on, so the path is exercised before it is switched on. The capture acceptance criteria (a `capture.ps1` run by hand that writes a manifest, same-seed determinism, and a real flight-PR run with inline images) are **not met**. They wait on the game-side hook, which is to be filed as its own systems issue by a human. The logic lives in `factory/lib/verify.mjs` (pure), `evidence.mjs` (file vetting), `evidence-gh.mjs` (release upload and cleanup), `verify-gh.mjs` (the request), and `scripts/unreal/capture.ps1`.
+
+**When it runs (when the gate is on).** After code-reviewer, originality-reviewer, perf and test-engineer have applied on a head commit and Factory CI is green, `requestVerifyIfGreen` sets `factory/verify` to pending and dispatches `verify.requested` with the PR, head ref, head SHA, hop and round. It is asked once per commit: if a `factory/verify` status already exists for that SHA, nothing is sent. The route then refuses a dispatch whose SHA is no longer the head (stale), or on a closed, halted or forked PR, or on a branch that is neither `factory/*` nor opted in with `autofix`.
 
 **Skips are decided by the route, not a model.** `verifySkipReason` checks, in order: a factory follow-up PR (`factory/pr-<n>-*`); docs only; story only (captured by story review, not the game); harness only (`factory/`, `tests/`, `plugins/`, `docs/`, `.github/`, non-Unreal scripts, root markdown and JSON); a chore with no runtime change; a pinned brief with no acceptance criteria to capture. A skipped run sets `factory/verify` to success with `Skipped: <reason>` on the hosted lane, so the status is always set. An unknown file list counts as capturable.
 
@@ -142,11 +144,11 @@ Verify is the screenshot and GIF proof on a factory PR, posted before a human is
 
 **Tolerance for screenshots.** A future determinism check will compare two runs of one capture by their per-shot hashes (`sameSimState`). The threshold, to be confirmed on a real capture: a shot matches when its mean per-channel difference is at most 2/255 and at most 0.5% of pixels differ by more than 8/255. Nothing enforces this yet, because no capture has been run.
 
-**Game-side hook: not built.** Frame-indexed input replay and capture need a hook in the game that the factory does not yet have. `capture.ps1 -Preflight` refuses with a `REASON:` line and exits 2, so verify posts `No evidence: <reason>` with no model call. Until the hook exists, every PR that is not skipped gets that error. This is a human decision (see the brief's open questions).
+**Game-side hook: not built.** Frame-indexed input replay and capture need a hook in the game that the factory does not yet have. `capture.ps1 -Preflight` refuses with a `REASON:` line and exits 2. With the gate on, verify would post `No evidence: <reason>` with no model call, and every PR that is not skipped would get that error. The gate keeps that from happening in this build. Building the hook is a human decision: it needs a systems issue and plan, which a human files.
 
 **Limits.** At most 8 files per PR, 1.5 MB per PNG, 6 MB per GIF, GIFs up to 8 s at 12 fps or slower, 640 px wide. `vetEvidence` checks the actual bytes (PNG and GIF signatures, GIF frame delays), not the file name, and names every file it drops. Files are untrusted: apply validates and uploads them and never runs them.
 
-**Where the evidence goes.** Images are uploaded to a single prerelease tagged `factory-evidence`, which does not match the `v*` release tag. Names are `pr-<n>-<sha12>-<stem>.<ext>`. A new head prunes that PR's older-head files; closing the PR deletes its files (`cleanupOnClose`) and adds a note to its evidence comment. Other PRs' files are never touched. The evidence comment is posted for each run with a `pr=<n> sha=` marker and is not edited in place.
+**Where the evidence goes.** Images are uploaded to a single prerelease tagged `factory-evidence`, which does not match the `v*` release tag. Names are `pr-<n>-<sha12>-<stem>.<ext>`. A new head prunes that PR's older-head files; closing the PR deletes its files (`cleanupOnClose`) and adds a note to its evidence comment. Other PRs' files are never touched. A PR has one evidence comment, marked `pr=<n> sha=<head>`. A new head edits that comment in place, so the images and text it shows are always the latest head's, and the run's own start comment is deleted once its result lives there. The first run turns its start comment into the evidence comment.
 
 **Ready gate.** `factory/verify` counts as done when it is success or an error whose description begins `No evidence:`. A pending or missing status keeps the ping waiting. The ping links the evidence comment and lists the `not_matched` lines in bold under "Look at these before merging".
 

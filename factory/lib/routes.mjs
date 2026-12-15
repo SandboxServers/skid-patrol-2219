@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
@@ -276,6 +276,8 @@ export function route(event, payload, ctx = {}) {
       return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
     }
     if (payload.action === 'verify.requested') {
+      // Inert while the capture hook is missing (VERIFY_ENABLED): nothing is woken, however the dispatch arrived.
+      if (!(ctx.verifyEnabled ?? VERIFY_ENABLED)) return { wake: [], ignore: 'verify is off until the game-side capture hook exists' };
       // Sent by apply once a PR's reviewers, perf, CI and tests are green on this commit. Verify runs only
       // for a factory branch (or an opted-in PR) whose live head is still that commit.
       const info = ctx.pr;
