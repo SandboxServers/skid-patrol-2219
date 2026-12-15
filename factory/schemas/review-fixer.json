@@ -1,0 +1,4 @@
+{"type":"object","additionalProperties":false,"required":["status","body_markdown"],
+ "properties":{
+  "status":{"type":"string","enum":["ready","blocked"]},
+  "body_markdown":{"type":"string","maxLength":20000}}}

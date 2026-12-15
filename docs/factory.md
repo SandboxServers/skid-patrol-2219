@@ -223,3 +223,7 @@ node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build 
 ```
 
 Tests: `npm test` covers routing, hops, gates, effects, push targets, schemas, guards, story validation and roster consistency. Lint workflows with `actionlint`.
+
+## The review-fix loop for human branches
+
+Label a pull request `factory:autofix` and the factory treats its branch like its own: when a reviewer blocks it, the **review-fixer** (sonnet, medium, Windows lane) fixes the blocking points, the factory pushes to that branch, and the reviewers look again. The human is pinged (the ready ping) only once every lens status and Factory CI pass on the same commit. Without the label, human branches are untouched. The factory never pushes `main`, forks, or unlabelled branches; five agent hops halt the thread (`factory:halted`) and ping you. The label is read live on each wake, so removing it stops the loop.

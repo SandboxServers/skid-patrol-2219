@@ -9,7 +9,7 @@
 // The signal is a review request plus a comment that @mentions the reviewers, so GitHub notifies them
 // (GitHub Mobile pushes both). A marker per head commit keeps it to one signal per commit.
 
-import { STATUS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME } from './config.mjs';
+import { STATUS, LABELS, ORIGINALITY_PATHS, CI_WORKFLOW_NAME } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
 
 export const readyMarker = (sha) => `<!-- skid-factory:ready sha=${sha} -->`;
@@ -33,7 +33,8 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci }) {
   const no = (reason) => ({ ready: false, reason });
   if (!pr || pr.state !== 'open') return no('pull request is not open');
   if (pr.draft) return no('draft pull request');
-  if (!isFactoryBranch(pr.head?.ref ?? '')) return no('not a factory branch; its human author already knows');
+  const optedIn = (pr.labels ?? []).some((l) => (l.name ?? l) === LABELS.autofix);
+  if (!isFactoryBranch(pr.head?.ref ?? '') && !optedIn) return no(`not a factory branch and not labelled ${LABELS.autofix}; its human author already knows`);
   if ((pr.labels ?? []).some((l) => (l.name ?? l) === 'factory:halted')) return no('halted');
   if (!reviewers.length) return no('FACTORY_REVIEWERS is not set');
   const sha = pr.head.sha;
