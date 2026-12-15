@@ -23,6 +23,7 @@ export const LABELS = {
   duplicate: 'duplicate',
   blocker: 'blocker',
   playtest: 'playtest',
+  factoryChanges: 'factory:changes',
   // On the bulk-fix issue that collects non-blocking nits. Never agent-applied: the issue is opened by apply.
   nits: 'factory:nits',
 };
@@ -40,6 +41,9 @@ export const AGENT_LABEL_ALLOW = [/^kind:/, /^area:/, /^priority:/, /^severity:/
 
 /** Paths whose changes wake the originality reviewer. */
 export const ORIGINALITY_PATHS = [/^Content\/Data\/Story\//, /^docs\/art-briefs\//, /^docs\/story\//];
+
+/** Paths that change the factory itself: its code, workflows, agents, hooks and runner setup. A PR touching them is flagged for closer human review. */
+export const FACTORY_PATHS = [/^factory\//, /^\.github\//, /^plugins\/skid-factory\//, /^\.claude\//, /^scripts\/setup\//, /^tests\//, /^docs\/factory\.md$/, /^docs\/originality\//, /^package\.json$/, /^\.mcp\.json$/, /^CLAUDE\.md$/, /^AGENTS\.md$/];
 
 /** Paths whose tests are node:test (npm test), not Unreal: a PR touching only these is tested on a hosted runner. */
 export const HARNESS_PATHS = [/^factory\//, /^plugins\//, /^scripts\/(?!unreal\/)/, /^tests\//, /^docs\//, /^\.github\//, /^\.claude\//, /^[^/]+\.(md|json)$/];

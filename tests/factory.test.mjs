@@ -513,6 +513,18 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: ['vibes'] }] }).length);
 });
 
+test('ready for review: factory-level changes get a label and a closer-review warning', async () => {
+  const { readyPlan } = await import('../factory/lib/ready.mjs');
+  const ok = (context) => ({ context, state: 'success', description: 'ok' });
+  const base = { pr: { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-9', sha: 'abc123def4567890' }, labels: [] }, statuses: [ok('factory/code-review'), ok('factory/perf')], comments: [], reviewers: ['me'], ci: { name: 'Factory CI', conclusion: 'success' } };
+  const hit = readyPlan({ ...base, files: ['Source/x.cpp', '.github/workflows/factory.yml'] });
+  assert.match(hit.effects.find((e) => e.op === 'comment').body, /changes the factory itself/);
+  assert.deepEqual(hit.effects.find((e) => e.op === 'addLabels').labels, ['factory:changes']);
+  const miss = readyPlan({ ...base, files: ['Source/x.cpp'] });
+  assert.ok(!miss.effects.some((e) => e.op === 'addLabels'));
+  assert.doesNotMatch(miss.effects.find((e) => e.op === 'comment').body, /factory itself/);
+});
+
 test('ready for review: announced once per head commit when every factory status is green', async () => {
   const { readyPlan, reviewersFrom, readyMarker } = await import('../factory/lib/ready.mjs');
   const pr = { number: 8, state: 'open', draft: false, head: { ref: 'factory/issue-5', sha: 'abc123def4567890' }, labels: [] };
@@ -864,6 +876,38 @@ test('comments end with next steps: what is automatic and what needs a person', 
   assert.match(bad, /halt the chain/);
   const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
+
+test('ready for review: factory-level path matching, existing label and file list truncation', async () => {
+  const { readyPlan } = await import('../factory/lib/ready.mjs');
+  const { FACTORY_PATHS } = await import('../factory/lib/config.mjs');
+  const ok = (context) => ({ context, state: 'success', description: 'ok' });
+  const base = { pr: { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-9', sha: 'abc123def4567890' }, labels: [] }, statuses: [ok('factory/code-review'), ok('factory/perf')], comments: [], reviewers: ['me'], ci: { name: 'Factory CI', conclusion: 'success' } };
+  const isFactory = (f) => FACTORY_PATHS.some((re) => re.test(f));
+  for (const f of ['factory/cli.mjs', '.github/workflows/a.yml', 'plugins/skid-factory/agents/x.md', '.claude/settings.json', 'scripts/setup/install.ps1', 'CLAUDE.md', 'AGENTS.md']) assert.ok(isFactory(f), f);
+  for (const f of ['tests/factory.test.mjs', 'package.json', '.mcp.json', 'docs/factory.md', 'docs/originality/denylist.json']) assert.ok(isFactory(f), f);
+  for (const f of ['Source/SkidPatrol/x.cpp', 'docs/CLAUDE.md', 'docs/design/README.md', 'scripts/unreal/test.ps1', 'Content/Data/Story/a.csv']) assert.ok(!isFactory(f), f);
+
+  // already labelled (object or string form): no duplicate label, warning still posted
+  for (const labels of [[{ name: 'factory:changes' }], ['factory:changes']]) {
+    const r = readyPlan({ ...base, pr: { ...base.pr, labels }, files: ['factory/cli.mjs'] });
+    assert.ok(!r.effects.some((e) => e.op === 'addLabels'));
+    assert.match(r.effects.find((e) => e.op === 'comment').body, /changes the factory itself/);
+  }
+
+  // more than five files: count is total, list is capped with an ellipsis
+  const many = Array.from({ length: 7 }, (_, i) => `factory/f${i}.mjs`);
+  const body = readyPlan({ ...base, files: many }).effects.find((e) => e.op === 'comment').body;
+  assert.match(body, /touches 7 factory-level file/);
+  assert.match(body, /`factory\/f4\.mjs`, …/);
+  assert.doesNotMatch(body, /f5\.mjs/);
+});
+
+test('every factory:* label in LABELS has a LABEL_SPECS entry so labels sync gives it a colour', async () => {
+  const { LABELS } = await import('../factory/lib/config.mjs');
+  const { LABEL_SPECS } = await import('../factory/lib/labels.mjs');
+  const names = new Set(LABEL_SPECS.map((l) => l.name));
+  for (const v of Object.values(LABELS).filter((v) => v.startsWith('factory:'))) assert.ok(names.has(v), v);
 });
 
 test('a dispatch names its PR for the file list on review.changes and build.failed alike', () => {
