@@ -826,3 +826,33 @@ test('comments end with next steps: what is automatic and what needs a person', 
   const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
 });
+
+test('ready for review: factory-level path matching, existing label and file list truncation', async () => {
+  const { readyPlan } = await import('../factory/lib/ready.mjs');
+  const { FACTORY_PATHS } = await import('../factory/lib/config.mjs');
+  const ok = (context) => ({ context, state: 'success', description: 'ok' });
+  const base = { pr: { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-9', sha: 'abc123def4567890' }, labels: [] }, statuses: [ok('factory/code-review'), ok('factory/perf')], comments: [], reviewers: ['me'], ci: { name: 'Factory CI', conclusion: 'success' } };
+  const isFactory = (f) => FACTORY_PATHS.some((re) => re.test(f));
+  for (const f of ['factory/cli.mjs', '.github/workflows/a.yml', 'plugins/skid-factory/agents/x.md', '.claude/settings.json', 'scripts/setup/install.ps1', 'CLAUDE.md', 'AGENTS.md']) assert.ok(isFactory(f), f);
+  for (const f of ['Source/SkidPatrol/x.cpp', 'docs/CLAUDE.md', 'scripts/unreal/test.ps1', 'tests/factory.test.mjs', 'Content/Data/Story/a.csv']) assert.ok(!isFactory(f), f);
+
+  // already labelled (object or string form): no duplicate label, warning still posted
+  for (const labels of [[{ name: 'factory:changes' }], ['factory:changes']]) {
+    const r = readyPlan({ ...base, pr: { ...base.pr, labels }, files: ['factory/cli.mjs'] });
+    assert.ok(!r.effects.some((e) => e.op === 'addLabels'));
+    assert.match(r.effects.find((e) => e.op === 'comment').body, /changes the factory itself/);
+  }
+
+  // more than five files: count is total, list is capped with an ellipsis
+  const many = Array.from({ length: 7 }, (_, i) => `factory/f${i}.mjs`);
+  const body = readyPlan({ ...base, files: many }).effects.find((e) => e.op === 'comment').body;
+  assert.match(body, /touches 7 factory-level file/);
+  assert.match(body, /`factory\/f4\.mjs`, …/);
+  assert.doesNotMatch(body, /f5\.mjs/);
+});
+
+test('setup-app requests workflows: write for new installs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('../factory/setup-app.mjs', import.meta.url), 'utf8');
+  assert.match(src, /default_permissions:\s*\{[^}]*workflows: 'write'/);
+});
