@@ -666,6 +666,7 @@ test('autofix is on by default for authorized authors and off with factory:no-au
   const { autofixOn, autofixUsers } = await import('../factory/lib/config.mjs');
   const env = { FACTORY_REVIEWERS: 'Cadacious' };
   assert.deepEqual(autofixUsers(env), ['cadacious']);
+  assert.deepEqual(autofixUsers({ FACTORY_AUTOFIX_USERS: '', FACTORY_REVIEWERS: 'Cadacious' }), ['cadacious'], 'an unset repo variable reaches the job as an empty string');
   assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, env), true);
   assert.equal(autofixOn({ labels: [], author: 'stranger' }, env), false);
   assert.equal(autofixOn({ labels: ['factory:autofix'], author: 'stranger' }, env), true, 'an explicit label still opts in');

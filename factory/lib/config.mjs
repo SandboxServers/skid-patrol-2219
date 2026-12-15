@@ -49,7 +49,7 @@ export function factoryBotLogin(env = process.env) {
 
 /** Logins whose pull requests the factory fixes by default: FACTORY_AUTOFIX_USERS, else the reviewers (FACTORY_REVIEWERS). */
 export function autofixUsers(env = process.env) {
-  const list = env.FACTORY_AUTOFIX_USERS ?? env.FACTORY_REVIEWERS ?? '';
+  const list = env.FACTORY_AUTOFIX_USERS?.trim() || env.FACTORY_REVIEWERS || '';
   return String(list).split(/[\s,]+/).map((s) => s.replace(/^@/, '').toLowerCase()).filter((s) => /^[a-z0-9-]+$/.test(s));
 }
 
