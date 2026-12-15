@@ -661,3 +661,24 @@ test('factory:autofix opts a human PR into the review-fix loop, and nothing else
   assert.equal(pushPlan('review-fixer', out, { ...subject, headRef: 'main' }), null);
   assert.equal(pushPlan('cpp-implementer', { ...out, branch: 'feat/x' }, { ...subject, autofix: false }), null);
 });
+
+test('autofix is on by default for authorized authors and off with factory:no-autofix', async () => {
+  const { autofixOn, autofixUsers } = await import('../factory/lib/config.mjs');
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  assert.deepEqual(autofixUsers(env), ['cadacious']);
+  assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, env), true);
+  assert.equal(autofixOn({ labels: [], author: 'stranger' }, env), false);
+  assert.equal(autofixOn({ labels: ['factory:autofix'], author: 'stranger' }, env), true, 'an explicit label still opts in');
+  assert.equal(autofixOn({ labels: ['factory:no-autofix', 'factory:autofix'], author: 'Cadacious' }, env), false, 'opt-out wins');
+  assert.equal(autofixOn({ labels: [], author: 'Cadacious' }, { FACTORY_AUTOFIX_USERS: 'someone', FACTORY_REVIEWERS: 'Cadacious' }), false, 'the autofix list overrides the reviewers');
+  assert.equal(autofixOn({ labels: [], author: undefined }, env), false);
+});
+
+test('review.changes: an authorized author\'s PR gets a fixer with no label; the opt-out label stops it', () => {
+  process.env.FACTORY_REVIEWERS = 'Cadacious';
+  const payload = (pr) => ({ action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } });
+  const info = (over) => ({ agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true, ...over });
+  assert.equal(route('repository_dispatch', payload(5), { pr: info(), files: ['a.md'] }).wake[0]?.agent, 'review-fixer');
+  assert.equal(route('repository_dispatch', payload(5), { pr: info({ noAutofix: true }), files: [] }).wake.length, 0);
+  assert.equal(route('repository_dispatch', payload(5), { pr: info({ autofix: false }), files: [] }).wake.length, 0);
+});

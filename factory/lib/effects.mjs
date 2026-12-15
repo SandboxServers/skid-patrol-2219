@@ -60,7 +60,7 @@ export const pushTarget = (agent, out, subject) => pushPlan(agent, out, subject)
  */
 function reviewChanges(ctx, reviewer, comments) {
   const s = ctx.subject;
-  if (s.type !== 'pr' || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
+  if (s.type !== 'pr' || s.noAutofix === true || !(isFactoryBranch(s.headRef ?? '') || s.autofix === true)) return [];
   const cap = (t, n) => String(t ?? '').slice(0, n);
   return [{
     op: 'dispatch', type: 'review.changes',
