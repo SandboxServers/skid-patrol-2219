@@ -579,6 +579,27 @@ test('harness-only pull requests test on the hosted lane; game changes stay on W
   assert.equal(te([]).lane, ROSTER['test-engineer'].lane);
 });
 
+test('only Unreal or GPU work runs on the Windows box; pure code stays hosted', () => {
+  const full = { brief: { id: 1 }, plan: { id: 2 } };
+  const approve = (labels) => route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, labels) }, { env, spec: full }).wake[0];
+  // approval: the area says whether the issue touches the game
+  assert.equal(approve(['kind:chore', 'area:factory']).lane, 'hosted');
+  assert.equal(approve(['kind:chore', 'area:factory']).agent, 'cpp-implementer');
+  assert.equal(approve(['kind:chore', 'area:factory']).runs_on, undefined, 'no Windows runner labels on a hosted wake');
+  assert.equal(approve(['kind:systems', 'area:weapons']).lane, 'windows');
+  assert.equal(approve(['kind:chore']).lane, 'windows', 'no area: assume it may touch the game');
+  assert.equal(approve(['kind:content', 'area:factory']).lane, 'windows', 'the editor agent is never moved');
+  // fix rounds and build fixes follow the files the PR changes
+  const info = { agent: 'cpp-implementer', open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false };
+  const p = { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
+  const fix = (action, files) => route('repository_dispatch', { action, sender: bot, client_payload: p }, { env, pr: info, files }).wake[0];
+  for (const action of ['review.changes', 'build.failed']) {
+    assert.equal(fix(action, ['factory/lib/routes.mjs', 'tests/factory.test.mjs']).lane, 'hosted', action);
+    assert.equal(fix(action, ['factory/cli.mjs', 'Source/SkidPatrol/Foo.cpp']).lane, 'windows', action);
+    assert.equal(fix(action, []).lane, 'windows', action + ' with an unknown file list');
+  }
+});
+
 test('fix rounds: Haiku for the first four, Sonnet for the last three, then the chain halts', () => {
   const info = (agent) => ({ agent, open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false });
   const fix = (round, agent = 'cpp-implementer') => route('repository_dispatch', { action: 'review.changes', sender: bot,
