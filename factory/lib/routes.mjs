@@ -112,7 +112,7 @@ export function route(event, payload, ctx = {}) {
     }
     if (labelNames(pr).includes(LABELS.halted)) return { wake: [], ignore: 'pull request is halted' };
     if (pr.draft) return { wake: [], ignore: 'draft pull request' };
-    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha, ...(autofixOn({ labels: labelNames(pr), author: pr.user?.login }) ? { autofix: true } : {}), ...(labelNames(pr).includes(LABELS.noAutofix) ? { noAutofix: true } : {}) };
+    const subject = { type: 'pr', number: pr.number, headRef: pr.head.ref, headSha: pr.head.sha, ...(autofixOn({ labels: labelNames(pr), author: pr.user?.login }, env) ? { autofix: true } : {}), ...(labelNames(pr).includes(LABELS.noAutofix) ? { noAutofix: true } : {}) };
     const out = [];
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
