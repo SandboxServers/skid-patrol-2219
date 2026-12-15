@@ -52,6 +52,15 @@ void USkidHoverMovementComponent::SetSkidVelocity(FVector2D NewVelocity)
 	SkidState.Velocity = NewVelocity;
 }
 
+void USkidHoverMovementComponent::SetSkidHeadingDeg(float NewHeadingDeg)
+{
+	SkidState.HeadingDeg = FRotator::NormalizeAxis(NewHeadingDeg);
+	if (UpdatedComponent)
+	{
+		UpdatedComponent->SetWorldRotation(FRotator(0.f, SkidState.HeadingDeg, 0.f).Quaternion(), false, nullptr, ETeleportType::TeleportPhysics);
+	}
+}
+
 void USkidHoverMovementComponent::CaptureHoverPlane()
 {
 	USceneComponent* Root = UpdatedComponent;

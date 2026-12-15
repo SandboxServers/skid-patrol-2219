@@ -45,6 +45,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Skid")
 	void SetSkidVelocity(FVector2D NewVelocity);
 
+	/** Sets the model heading (0 = +X) and turns the root to match. For scripted launches and tests. */
+	UFUNCTION(BlueprintCallable, Category = "Skid")
+	void SetSkidHeadingDeg(float NewHeadingDeg);
+
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	FVector2D GetSkidVelocity() const { return SkidState.Velocity; }
 

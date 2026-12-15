@@ -24,6 +24,9 @@ namespace
 	{
 		UInputAction* Action = NewObject<UInputAction>(Outer);
 		Action->ValueType = ValueType;
+		// The engine default takes the highest absolute value, so W and S held together would give +1 or -1.
+		// Axis actions must sum their keys so opposing keys cancel to zero.
+		Action->AccumulationBehavior = EInputActionAccumulationBehavior::Cumulative;
 		return Action;
 	}
 }
@@ -78,8 +81,8 @@ void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* Enhan
 	EnhancedInput->BindActionValue(ThrottleAction);
 	EnhancedInput->BindActionValue(SteerAction);
 	EnhancedInput->BindActionValue(BoostAction);
-	EnhancedInput->BindAction(ResetAction, ETriggerEvent::Started, this, &ASkidPatrolPlayerController::OnResetPressed);
-	EnhancedInput->BindAction(QuitAction, ETriggerEvent::Started, this, &ASkidPatrolPlayerController::OnQuitPressed);
+	EnhancedInput->BindAction(ResetAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnResetPressed);
+	EnhancedInput->BindAction(QuitAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnQuitPressed);
 }
 
 void ASkidPatrolPlayerController::SetupInputComponent()
@@ -91,11 +94,17 @@ void ASkidPatrolPlayerController::SetupInputComponent()
 void ASkidPatrolPlayerController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
+	BuildClassicInput();
 	BindSkidActions(Cast<UEnhancedInputComponent>(InputComponent));
 
 	if (GetActiveScheme() != ESkidControlScheme::Classic)
 	{
 		UE_LOG(LogSkidControls, Log, TEXT("Modern bindings arrive in issue 3; no mapping context added."));
+		return;
+	}
+
+	if (!ClassicContext)
+	{
 		return;
 	}
 

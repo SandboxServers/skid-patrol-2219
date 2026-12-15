@@ -6,8 +6,13 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "EnhancedInputComponent.h"
+#include "GameFramework/DefaultPawn.h"
+#include "GameFramework/GameModeBase.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/SpectatorPawn.h"
 #include "InputAction.h"
+#include "InputCoreTypes.h"
+#include "SkidGameTestWorld.h"
 #include "SkidPatrolGameMode.h"
 #include "SkidPatrolHUD.h"
 #include "SkidPatrolPlayerController.h"
@@ -19,62 +24,25 @@
 
 namespace
 {
-	/**
-	 * Transient game world for possession tests: no map, no GPU, no LocalPlayer. Enhanced Input
-	 * mapping-context counts need a LocalPlayer, so those are checked in PIE, not here.
-	 */
-	struct FPossessionWorld
+	constexpr float HoverStartZ = 200.f;
+
+	/** A real game world: floor, PlayerStart, game mode, LocalPlayer, controller and pawn from RestartPlayer. */
+	bool StartGameWorld(FSkidGameWorld& W)
 	{
-		FPossessionWorld()
-		{
-			World = UWorld::CreateWorld(EWorldType::Game, false);
-			FWorldContext& Context = GEngine->CreateNewWorldContext(EWorldType::Game);
-			Context.SetCurrentWorld(World);
-			World->InitializeActorsForPlay(FURL());
-			World->BeginPlay();
-		}
+		W.SpawnFloor();
+		W.SpawnPlayerStart(FVector(0.f, 0.f, HoverStartZ));
+		return W.Start();
+	}
 
-		~FPossessionWorld()
+	int32 CountActors(UWorld* World, UClass* Class)
+	{
+		int32 Count = 0;
+		for (TActorIterator<AActor> It(World, Class); It; ++It)
 		{
-			if (World)
-			{
-				GEngine->DestroyWorldContext(World);
-				World->DestroyWorld(false);
-			}
+			++Count;
 		}
-
-		ASkidPatrolPlayerController* SpawnController()
-		{
-			return World->SpawnActor<ASkidPatrolPlayerController>();
-		}
-
-		ASkidPawn* SpawnSkid()
-		{
-			return World->SpawnActor<ASkidPawn>(ASkidPawn::StaticClass(), FVector(0.f, 0.f, 200.f), FRotator::ZeroRotator);
-		}
-
-		int32 CountPawns() const
-		{
-			int32 Count = 0;
-			for (TActorIterator<APawn> It(World); It; ++It)
-			{
-				++Count;
-			}
-			return Count;
-		}
-
-		int32 CountSkids() const
-		{
-			int32 Count = 0;
-			for (TActorIterator<ASkidPawn> It(World); It; ++It)
-			{
-				++Count;
-			}
-			return Count;
-		}
-
-		UWorld* World = nullptr;
-	};
+		return Count;
+	}
 
 	/** Checks one binding per skid action on the controller's current input component. */
 	bool CheckOneBindingEach(FAutomationTestBase& Test, const ASkidPatrolPlayerController& PC, const TCHAR* Stage)
@@ -85,6 +53,7 @@ namespace
 		{
 			bOk &= Test.TestEqual(FString::Printf(TEXT("%s: one binding per action"), Stage), PC.CountBindingsFor(Action), 1);
 		}
+		bOk &= Test.TestEqual(FString::Printf(TEXT("%s: mapping context present once"), Stage), PC.CountActiveMappingContexts(), 1);
 		return bOk;
 	}
 }
@@ -111,73 +80,130 @@ bool FSkidPossessionClassicOverride::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPossessionOneSkid, "SkidPatrol.Game.Possession.OneSkid", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidPossessionOneSkid::RunTest(const FString& Parameters)
 {
-	FPossessionWorld W;
-	ASkidPatrolPlayerController* PC = W.SpawnController();
-	ASkidPawn* Skid = W.SpawnSkid();
-	if (!TestNotNull(TEXT("controller and skid spawn"), PC) || !TestNotNull(TEXT("skid spawns"), Skid))
+	TestTrue(TEXT("game mode DefaultPawnClass is ASkidPawn"), GetDefault<ASkidPatrolGameMode>()->DefaultPawnClass.Get() == ASkidPawn::StaticClass());
+
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartGameWorld(W)))
 	{
 		return false;
 	}
 
-	PC->Possess(Skid);
-	TestTrue(TEXT("controller possesses the skid"), PC->GetPawn() == Skid);
-	TestEqual(TEXT("exactly one skid in the world"), W.CountSkids(), 1);
-	TestEqual(TEXT("no default or spectator pawn"), W.CountPawns(), 1);
-	TestTrue(TEXT("game mode DefaultPawnClass is ASkidPawn"), GetDefault<ASkidPatrolGameMode>()->DefaultPawnClass.Get() == ASkidPawn::StaticClass());
+	TestNotNull(TEXT("the world runs the skid game mode"), Cast<ASkidPatrolGameMode>(W.World->GetAuthGameMode()));
+	TestNotNull(TEXT("the controller possesses an ASkidPawn"), Cast<ASkidPawn>(W.Controller->GetPawn()));
+	TestTrue(TEXT("the pawn is exactly ASkidPawn"), W.Controller->GetPawn()->GetClass() == ASkidPawn::StaticClass());
+	TestEqual(TEXT("exactly one skid in the world"), CountActors(W.World, ASkidPawn::StaticClass()), 1);
+	TestEqual(TEXT("exactly one pawn in the world"), CountActors(W.World, APawn::StaticClass()), 1);
+	TestEqual(TEXT("no default or spectator pawn"), CountActors(W.World, ADefaultPawn::StaticClass()) + CountActors(W.World, ASpectatorPawn::StaticClass()), 0);
 	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPossessionBindingsOnce, "SkidPatrol.Game.Possession.BindingsOnce", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidPossessionBindingsOnce::RunTest(const FString& Parameters)
 {
-	FPossessionWorld W;
-	ASkidPatrolPlayerController* PC = W.SpawnController();
-	ASkidPawn* Skid = W.SpawnSkid();
-	if (!TestNotNull(TEXT("controller and skid spawn"), PC) || !TestNotNull(TEXT("skid spawns"), Skid))
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartGameWorld(W)))
 	{
 		return false;
 	}
+	ASkidPatrolPlayerController* PC = W.Controller;
+	APawn* Skid = PC->GetPawn();
 
-	PC->Possess(Skid);
-	UEnhancedInputComponent* EnhancedInput = NewObject<UEnhancedInputComponent>(PC);
-	PC->BindSkidActions(EnhancedInput);
-	PC->BindSkidActions(EnhancedInput); // a second call must not bind again
 	TestNotNull(TEXT("Classic mapping context exists"), PC->GetClassicContext());
 	CheckOneBindingEach(*this, *PC, TEXT("first possession"));
 
-	PC->UnPossess();
-	PC->Possess(Skid);
-	CheckOneBindingEach(*this, *PC, TEXT("re-possession"));
-	TestTrue(TEXT("re-possession keeps the same pawn"), PC->GetPawn() == Skid);
+	// The real OnPossess path: remove the context, add it again. Twice, to catch stacking.
+	for (int32 Round = 1; Round <= 2; ++Round)
+	{
+		PC->UnPossess();
+		PC->Possess(Skid);
+		TestTrue(TEXT("re-possession keeps the same pawn"), PC->GetPawn() == Skid);
+		CheckOneBindingEach(*this, *PC, *FString::Printf(TEXT("re-possession %d"), Round));
+	}
+	TestEqual(TEXT("still one skid"), CountActors(W.World, ASkidPawn::StaticClass()), 1);
 	return true;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPossessionResetKeepsBindings, "SkidPatrol.Game.Possession.ResetKeepsBindings", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidPossessionResetKeepsBindings::RunTest(const FString& Parameters)
 {
-	FPossessionWorld W;
-	ASkidPatrolPlayerController* PC = W.SpawnController();
-	ASkidPawn* Skid = W.SpawnSkid();
-	if (!TestNotNull(TEXT("controller and skid spawn"), PC) || !TestNotNull(TEXT("skid spawns"), Skid))
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartGameWorld(W)))
 	{
 		return false;
 	}
-
-	PC->Possess(Skid);
-	UEnhancedInputComponent* EnhancedInput = NewObject<UEnhancedInputComponent>(PC);
-	PC->BindSkidActions(EnhancedInput);
+	ASkidPatrolPlayerController* PC = W.Controller;
+	ASkidPawn* Skid = Cast<ASkidPawn>(PC->GetPawn());
+	if (!TestNotNull(TEXT("skid pawn"), Skid))
+	{
+		return false;
+	}
 	CheckOneBindingEach(*this, *PC, TEXT("before reset"));
 
-	const FVector Before = Skid->GetActorLocation();
-	Skid->GetSkidMovement()->SetSkidVelocity(FVector2D(1000.f, 0.f));
-	PC->OnResetPressed();
+	// Ten separate presses of R through the key mapping: one reset each.
+	for (int32 Press = 1; Press <= 10; ++Press)
+	{
+		Skid->GetSkidMovement()->SetSkidVelocity(FVector2D(1000.f, 0.f));
+		W.SetKey(EKeys::R, true);
+		W.Tick(1);
+		W.SetKey(EKeys::R, false);
+		W.Tick(1);
+		TestEqual(*FString::Printf(TEXT("press %d fires one reset"), Press), Skid->ResetCount, Press);
+	}
 
-	TestEqual(TEXT("reset was requested once"), Skid->ResetCount, 1);
+	// Holding R for 30 frames is one more reset, not 30.
+	W.SetKey(EKeys::R, true);
+	W.Tick(30);
+	W.SetKey(EKeys::R, false);
+	W.Tick(2);
+	TestEqual(TEXT("holding R fires exactly one reset"), Skid->ResetCount, 11);
+
 	TestTrue(TEXT("reset keeps the same pawn"), PC->GetPawn() == Skid);
-	TestEqual(TEXT("one skid after reset"), W.CountSkids(), 1);
-	TestTrue(TEXT("reset keeps location"), Skid->GetActorLocation().Equals(Before, 0.01f));
-	TestTrue(TEXT("reset zeroes velocity"), Skid->GetSkidMovement()->GetSkidVelocity() == FVector2D::ZeroVector);
-	CheckOneBindingEach(*this, *PC, TEXT("after reset"));
+	TestEqual(TEXT("one skid after resets"), CountActors(W.World, ASkidPawn::StaticClass()), 1);
+	TestEqual(TEXT("one pawn after resets"), CountActors(W.World, APawn::StaticClass()), 1);
+	TestTrue(TEXT("resets zero velocity"), Skid->GetSkidMovement()->GetSkidVelocity() == FVector2D::ZeroVector);
+	CheckOneBindingEach(*this, *PC, TEXT("after resets"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPossessionOpposingKeys, "SkidPatrol.Game.Possession.OpposingKeysCancel", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidPossessionOpposingKeys::RunTest(const FString& Parameters)
+{
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartGameWorld(W)))
+	{
+		return false;
+	}
+	ASkidPawn* Skid = Cast<ASkidPawn>(W.Controller->GetPawn());
+	if (!TestNotNull(TEXT("skid pawn"), Skid))
+	{
+		return false;
+	}
+	USkidHoverMovementComponent* Move = Skid->GetSkidMovement();
+
+	// Control: W alone drives forward and D alone turns, so the keys reach the model at all.
+	W.SetKey(EKeys::W, true);
+	W.SetKey(EKeys::D, true);
+	W.Tick(30);
+	const float Driven = Move->GetSpeed();
+	const float Turned = Move->GetHeadingDeg();
+	TestTrue(FString::Printf(TEXT("W alone drives (%.1f cm/s)"), Driven), Driven > 10.f);
+	TestTrue(FString::Printf(TEXT("D alone turns (%.1f deg)"), Turned), FMath::Abs(Turned) > 1.f);
+	W.SetKey(EKeys::W, false);
+	W.SetKey(EKeys::D, false);
+
+	Move->ResetInPlace();
+	Move->SetSkidHeadingDeg(0.f);
+	const FVector Before = Skid->GetActorLocation();
+
+	// W+S and A+D together must sum to zero, not let one key win.
+	W.SetKey(EKeys::W, true);
+	W.SetKey(EKeys::S, true);
+	W.SetKey(EKeys::A, true);
+	W.SetKey(EKeys::D, true);
+	W.Tick(60);
+	TestTrue(FString::Printf(TEXT("W+S gives no thrust (speed %.2f)"), Move->GetSpeed()), Move->GetSpeed() < 0.5f);
+	TestTrue(FString::Printf(TEXT("A+D gives no turn (heading %.2f)"), Move->GetHeadingDeg()), FMath::Abs(Move->GetHeadingDeg()) < 0.01f);
+	TestTrue(TEXT("the skid did not move"), FVector::Dist(Before, Skid->GetActorLocation()) < 1.f);
 	return true;
 }
 
