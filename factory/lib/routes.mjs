@@ -1,8 +1,9 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
+import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
 
 /** Agent roster: lane and model per the design doc. */
@@ -22,6 +23,7 @@ export const ROSTER = {
   'playtest-analyst':     { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
   'release-captain':      { lane: 'windows', model: 'sonnet', effort: 'low' },
   'docs-keeper':          { lane: 'cloud',   model: 'sonnet', effort: 'medium' },
+  'verify':               { lane: 'windows', model: 'sonnet', effort: 'medium' },
   // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
   'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
 };
@@ -85,11 +87,11 @@ const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string
 /** The issue's recognized kinds (kind:<k> labels with k in KINDS). */
 export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).map((l) => l.slice(5)).filter((k) => KINDS.includes(k));
 /**
- * Windows-lane agents that need the one editor or the whole machine to themselves: content-builder drives the
- * editor over MCP, perf-sentinel measures frame time. They run on the `unreal` runner, one at a time. Everything
- * else on the Windows box only compiles and runs tests, so it takes any `unreal-build` runner.
+ * Windows-lane agents that need an editor to themselves: content-builder drives the editor over MCP, verify
+ * captures from one. They run on an `unreal-editor` runner, one at a time. Everything else on the Windows box
+ * only compiles and runs tests, so it takes any `unreal-build` runner.
  */
-export const EDITOR_AGENTS = new Set(['content-builder']);
+export const EDITOR_AGENTS = new Set(['content-builder', 'verify']);
 /** perf-sentinel measures frame time, so it takes only the first runner (label unreal), never a second editor slot. */
 export const PERF_AGENTS = new Set(['perf-sentinel']);
 export const RUNNER_LABELS = {
@@ -272,6 +274,24 @@ export function route(event, payload, ctx = {}) {
       }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
       return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
+    }
+    if (payload.action === 'verify.requested') {
+      // Inert while the capture hook is missing (VERIFY_ENABLED): nothing is woken, however the dispatch arrived.
+      if (!(ctx.verifyEnabled ?? VERIFY_ENABLED)) return { wake: [], ignore: 'verify is off until the game-side capture hook exists' };
+      // Sent by apply once a PR's reviewers, perf, CI and tests are green on this commit. Verify runs only
+      // for a factory branch (or an opted-in PR) whose live head is still that commit.
+      const info = ctx.pr;
+      if (!p.pr) return { wake: [], ignore: 'verify.requested without a pull request' };
+      if (!isFactoryBranch(String(p.head_ref ?? '')) && info?.autofix !== true) return { wake: [], ignore: `pull request #${p.pr} is not a factory branch or opted in` };
+      const why = livePrRefusal(p, info);
+      if (why) return { wake: [], ignore: why };
+      // Skips are decided here from the file list and the branch, never by a model. A skipped run still
+      // reports, on the hosted lane, so the status is set and the ready check can proceed.
+      const skip = verifySkipReason({ files: ctx.files ?? [], branch: p.head_ref, pinned: ctx.pinned === true });
+      const prSubject = { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha };
+      return { wake: [skip
+        ? wake('verify', prSubject, { data: p, lane: 'hosted', skipCapture: true, skip })
+        : wake('verify', prSubject, { data: p })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };

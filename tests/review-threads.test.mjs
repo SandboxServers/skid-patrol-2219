@@ -458,7 +458,7 @@ test('a blocking thread open keeps a PR from being announced ready; a nit does n
   const pr = { number: 8, state: 'open', draft: false, head: { ref: 'factory/issue-54', sha: 'abc123def4567890' }, labels: [], user: { login: 'Cadacious' } };
   const args = {
     pr,
-    statuses: [{ context: STATUS.codeReview, state: 'success', description: 'ok' }, { context: STATUS.perf, state: 'success', description: 'ok' }],
+    statuses: [{ context: STATUS.codeReview, state: 'success', description: 'ok' }, { context: STATUS.perf, state: 'success', description: 'ok' }, { context: STATUS.verify, state: 'success', description: 'ok' }],
     files: [], comments: [], reviewers: ['Cadacious'], ci: { conclusion: 'success', status: 'completed' },
   };
   const blocked = readyPlan({ ...args, threads: [thread()] });

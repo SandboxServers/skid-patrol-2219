@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed]
   repository_dispatch:
-    types: [build.failed, playtest.reported, review.changes, session.summary]
+    types: [build.failed, playtest.reported, review.changes, session.summary, verify.requested]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]
@@ -41,7 +41,7 @@ jobs:
     # decides everything itself (the if only saves a job). The comment text is read by the CLI, never by run:.
     if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/amend')
     permissions:
-      contents: read
+      contents: write        # fallback token only: deletes a closed PR's evidence images from the factory-evidence release (route runs trusted default-branch code, no agent)
       issues: write          # fallback token only: halt labels and comments
       pull-requests: read
     outputs:
@@ -204,7 +204,7 @@ jobs:
       # Stops only an editor that ensure-mcp.ps1 started itself; yours is left alone. A live editor
       # holds the module DLLs and would block the next compile.
       - name: Stop the editor we started
-        if: always() && matrix.wake.agent == 'content-builder'
+        if: always() && (matrix.wake.agent == 'content-builder' || matrix.wake.agent == 'verify')
         run: pwsh -NoProfile -File scripts/unreal/ensure-mcp.ps1 -Stop
       - name: Collect binary assets for Lore
         if: always()

@@ -41,6 +41,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
 | `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor | Windows |
 | Factory CI succeeded | the factory builds and captures perf; perf-sentinel runs only to explain a regression | Windows |
+| `verify.requested` dispatch (after the reviewers, perf, tests and CI are green on a head commit). Off in this build: `VERIFY_ENABLED = false` in `factory/lib/config.mjs`, so nothing is dispatched and the route ignores one | verify (captures evidence; a route-decided skip stays on hosted and sets the status without a model) | Windows editor, or hosted when skipped |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
@@ -108,6 +109,7 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 - `factory/originality` is success when the PR touches story or art-brief paths;
 - no blocking factory review thread is open (see Review threads);
 - the latest Factory CI run for that exact commit concluded `success` (checked directly, and linked in the announcement).
+- While verify is on (`VERIFY_ENABLED`), `factory/verify` is set: success, or an error whose description begins `No evidence:`. Verify is advisory, so a "No evidence" result still pings, with the reason in bold. The ping links the evidence comment and lists any `not_matched` criteria in bold (see [Verify](#verify)). While verify is off (this build), the ping does not wait for `factory/verify` and has no verify line.
 
 The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
@@ -127,6 +129,30 @@ The `factory/perf` status comes from evidence, never from an agent. After Factor
 - **Anything else**, or no report at all: an error. An agent's number is never a fallback.
 
 **Routine results call no model.** Within budget or not measured, the factory writes the report itself (`perfReport` in `effects.mjs`; `run.json` shows `model_calls: 0`). perf-sentinel is called only on a regression, to name the top costs and the likely cause in the change.
+
+## Verify
+
+Verify is the screenshot and GIF proof on a factory PR, posted before a human is pinged. It is advisory: `factory/verify` is never a required check, and a PR with no evidence still goes to review (the ping says so in bold).
+
+**Status: gated off in this build.** `VERIFY_ENABLED` in `factory/lib/config.mjs` is `false` until the game-side capture hook exists. While it is false, `requestVerifyIfGreen` returns before any GitHub read, `apply` sends no `verify.requested`, the route ignores that event, and the ready ping does not wait for `factory/verify`. The code and its tests below are kept and run with the gate forced on, so the path is exercised before it is switched on. The capture acceptance criteria (a `capture.ps1` run by hand that writes a manifest, same-seed determinism, and a real flight-PR run with inline images) are **not met**. They wait on the game-side hook, which is to be filed as its own systems issue by a human. The logic lives in `factory/lib/verify.mjs` (pure), `evidence.mjs` (file vetting), `evidence-gh.mjs` (release upload and cleanup), `verify-gh.mjs` (the request), and `scripts/unreal/capture.ps1`.
+
+**When it runs (when the gate is on).** After code-reviewer, originality-reviewer, perf and test-engineer have applied on a head commit and Factory CI is green, `requestVerifyIfGreen` sets `factory/verify` to pending and dispatches `verify.requested` with the PR, head ref, head SHA, hop and round. It is asked once per commit: if a `factory/verify` status already exists for that SHA, nothing is sent. The route then refuses a dispatch whose SHA is no longer the head (stale), or on a closed, halted or forked PR, or on a branch that is neither `factory/*` nor opted in with `autofix`.
+
+**Skips are decided by the route, not a model.** `verifySkipReason` checks, in order: a factory follow-up PR (`factory/pr-<n>-*`); docs only; story only (captured by story review, not the game); harness only (`factory/`, `tests/`, `plugins/`, `docs/`, `.github/`, non-Unreal scripts, root markdown and JSON); a chore with no runtime change; a pinned brief with no acceptance criteria to capture. A skipped run sets `factory/verify` to success with `Skipped: <reason>` on the hosted lane, so the status is always set. An unknown file list counts as capturable.
+
+**The capture contract** (`validateCapture`, `factory/schemas/verify.json`). A capture names a `/Game/` map, an integer seed, `fixed_fps` 60, resolution `1280x720`, up to 2000 inputs, and 1 to 24 shots. Each shot has exactly one trigger (`at_frame` or `at_event`), a unique name, and the criterion it shows. Up to two clips may run, at most 480 frames (8 s). Every acceptance criterion from the approved brief must be covered by a shot or a clip, or be reported as not capturable. Verdicts are `matched`, `not_matched` or `not_capturable`; a `not_matched` is flagged in the ready ping, and the factory does not treat it as a failure.
+
+**Tolerance for screenshots.** A future determinism check will compare two runs of one capture by their per-shot hashes (`sameSimState`). The threshold, to be confirmed on a real capture: a shot matches when its mean per-channel difference is at most 2/255 and at most 0.5% of pixels differ by more than 8/255. Nothing enforces this yet, because no capture has been run.
+
+**Game-side hook: not built.** Frame-indexed input replay and capture need a hook in the game that the factory does not yet have. `capture.ps1 -Preflight` refuses with a `REASON:` line and exits 2. With the gate on, verify would post `No evidence: <reason>` with no model call, and every PR that is not skipped would get that error. The gate keeps that from happening in this build. Building the hook is a human decision: it needs a systems issue and plan, which a human files.
+
+**Limits.** At most 8 files per PR, 1.5 MB per PNG, 6 MB per GIF, GIFs up to 8 s at 12 fps or slower, 640 px wide. `vetEvidence` checks the actual bytes (PNG and GIF signatures, GIF frame delays), not the file name, and names every file it drops. Files are untrusted: apply validates and uploads them and never runs them.
+
+**Where the evidence goes.** Images are uploaded to a single prerelease tagged `factory-evidence`, which does not match the `v*` release tag. Names are `pr-<n>-<sha12>-<stem>.<ext>`. A new head prunes that PR's older-head files; closing the PR deletes its files (`cleanupOnClose`) and adds a note to its evidence comment. Other PRs' files are never touched. A PR has one evidence comment, marked `pr=<n> sha=<head>`. A new head edits that comment in place, so the images and text it shows are always the latest head's, and the run's own start comment is deleted once its result lives there. The first run turns its start comment into the evidence comment.
+
+**Ready gate.** `factory/verify` counts as done when it is success or an error whose description begins `No evidence:`. A pending or missing status keeps the ping waiting. The ping links the evidence comment and lists the `not_matched` lines in bold under "Look at these before merging".
+
+**Security.** Evidence comes from the agent's own run, so it is untrusted. The route job has `contents: write` only to delete a closed PR's evidence images; it runs default-branch code and no agent. The agent job runs on the Windows editor lane with a read-only token.
 
 ## Approved contract
 
@@ -204,7 +230,7 @@ Windows work splits in two by what it needs. `ROSTER` lanes stay `hosted`/`windo
 
 | Pool | Labels | Takes | Count |
 |---|---|---|---|
-| Editor | `windows, unreal-editor, unreal-build` (slot 1 also `unreal`) | content-builder: its own editor over MCP on port 8000 + slot, on that runner's own checkout. Slot 1 alone takes perf-sentinel | one per slot; each also takes build work when free |
+| Editor | `windows, unreal-editor, unreal-build` (slot 1 also `unreal`) | content-builder and verify: its own editor over MCP on port 8000 + slot, on that runner's own checkout. Slot 1 alone takes perf-sentinel. verify never takes the perf runner | one per slot; each also takes build work when free |
 | Build | `windows, unreal-build` | the `unreal` CI job and compile-only agents: review-fixer, test-engineer, cpp-implementer, build-doctor, release-captain | as many as CPU and disk allow |
 
 Add an editor slot with `-Role editor -Slot 2 -Dir C:\actions-runner\editor-2 -Name $env:COMPUTERNAME-editor-2 -AsService`: it writes `SKID_MCP_PORT=8002` into the runner's `.env` (restart the runner after editing it). Editors share the GPU, the engine's derived-data cache and UnrealBuildTool's mutex, and each slot loads the project from its own checkout, so they never edit the same files; `ensure-mcp.ps1` refuses a port answered by an editor on another checkout. Existing slot 1 needs the label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-editor'` and `SKID_MCP_PORT=8001` (the default). Register extra build runners with `pwsh scripts/setup/register-runner.ps1 -Role build -Dir C:\actions-runner\build-2 -Name $env:COMPUTERNAME-build-2 -AsService` (elevated). Each needs its own folder and `SKID_LORE_WORKSPACE` set and synced (`lore sync`). Compiles of the same engine share UnrealBuildTool's mutex (`-WaitMutex`), so two builds serialize at link time but tests and agent thinking overlap. The existing runner needs the extra label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-build'`.

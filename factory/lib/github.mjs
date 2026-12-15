@@ -50,13 +50,26 @@ export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKE
     }
     return out;
   }
+  /** Raw upload to a release's upload_url (binary body), for release assets. */
+  async function upload(uploadUrl, name, bytes, contentType) {
+    const url = `${String(uploadUrl).replace(/\{[^}]*\}$/, '')}?name=${encodeURIComponent(name)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': contentType, 'user-agent': 'skid-factory' },
+      body: bytes,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error(`upload ${name} -> ${res.status}: ${data?.message ?? text}`);
+    return data;
+  }
   /** GraphQL: the REST host's /graphql endpoint. Errors in the body are thrown, not returned. */
   async function gql(query, variables = {}) {
     const out = await req('POST', '/graphql', { query, variables });
     if (out?.errors?.length) throw new Error(`graphql: ${out.errors.map((e) => e.message).join('; ')}`);
     return out?.data ?? {};
   }
-  return { repo, req, paged, gql };
+  return { repo, req, paged, upload, gql };
 }
 
 export const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
@@ -226,6 +239,12 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
         await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
       case 'updateComment':
         await gh.req('PATCH', `/repos/{repo}/issues/comments/${e.id}`, { body: e.body }); break;
+      case 'deleteComment':
+        // Removes a step's own start comment once its result lives in another comment. A failure is logged: the
+        // result is already posted, and a leftover start comment is only untidy.
+        try { await gh.req('DELETE', `/repos/{repo}/issues/comments/${e.id}`); }
+        catch (err) { note(`could not delete comment ${e.id}: ${err.message}`); }
+        break;
       case 'addLabels':
         if (e.labels.length) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/labels`, { labels: e.labels }); break;
       case 'removeLabel':

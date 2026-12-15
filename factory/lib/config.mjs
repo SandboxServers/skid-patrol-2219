@@ -59,7 +59,37 @@ export const STATUS = {
   codeReview: 'factory/code-review',
   originality: 'factory/originality',
   perf: 'factory/perf',
+  // Advisory: verify's evidence is proof for the human, never a stand-in for the tests. Do not make it required.
+  verify: 'factory/verify',
 };
+
+/**
+ * Verify is built but gated off. Its capture needs a game-side hook (fixed-step simulation, frame-indexed input
+ * replay and shot capture) that does not exist yet: scripts/unreal/capture.ps1 refuses, so a woken verify could
+ * only ever report "No evidence". While this is false: route ignores verify.requested, apply sends none, and the
+ * ready ping does not wait for factory/verify. Turn it on only once the hook exists and is verified deterministic
+ * (docs/factory.md#verify). Tests exercise the enabled path by passing `verifyEnabled: true` explicitly.
+ */
+export const VERIFY_ENABLED = false;
+
+/**
+ * Limits on the evidence verify publishes (screenshots and short GIFs). Enforced by apply, never trusted
+ * from the agent. The release is one rolling prerelease; the tag must never match `v*` (that tag wakes
+ * release-captain).
+ */
+export const EVIDENCE = {
+  release: 'factory-evidence',
+  pngBytes: 1.5 * 1024 * 1024,
+  gifBytes: 6 * 1024 * 1024,
+  gifSeconds: 8,
+  gifFps: 12,
+  gifWidth: 640,
+  perPrFiles: 8,
+  perPrBytes: 20 * 1024 * 1024,
+};
+
+/** Paths a capture can show: game code, config, plugins and game content (not story CSVs). */
+export const VERIFY_PATHS = [/^Source\//, /^Config\//, /^Plugins\//, /^Content\/(?!Data\/Story\/)/];
 
 /** The factory's own GitHub App bot login (the only bot actor the factory listens to). */
 export function factoryBotLogin(env = process.env) {

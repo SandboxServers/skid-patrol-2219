@@ -5,12 +5,17 @@
 //   - the latest Factory CI run for that exact commit succeeded (checked directly, not inferred),
 //   - factory/perf is success (a "Not measured" success during bootstrap is named as such),
 //   - factory/originality is success if the PR touches story or art-brief paths (absent otherwise is fine,
-//     but a failure or pending one is not).
+//     but a failure or pending one is not),
+//   - when verify is on (VERIFY_ENABLED): factory/verify is success (evidence captured), or an error that says
+//     "No evidence:" (the capture was not possible and the ping says so). Pending or absent means verify has not
+//     finished: wait for it. While verify is off, the ping does not wait for it and says nothing about it.
+// The ping links the evidence comment for the commit and names what a reviewer must look at (⚠️ rows).
 // The signal is a review request plus a comment that @mentions the reviewers, so GitHub notifies them
 // (GitHub Mobile pushes both). A marker per head commit keeps it to one signal per commit.
 
-import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, autofixOn } from './config.mjs';
+import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, VERIFY_ENABLED, autofixOn } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
+import { verifyStatusOk, flaggedLines, evidenceMarker } from './verify.mjs';
 import { readThreads } from './github.mjs';
 import { blockingOpen } from './threads.mjs';
 
@@ -29,10 +34,11 @@ export function reviewersFrom(env = process.env) {
  * @param {string[]} comments bodies of the PR's comments
  * @param {string[]} reviewers logins to notify
  * @param {{ conclusion: string|null, status?: string, html_url?: string }|null} ci the latest Factory CI run for the head commit
- * @param {object[]} threads the PR's review threads (threads.mjs); a blocking factory thread still open means not ready
+ * @param {{ url?: string, flagged?: string[] }} [evidence] the evidence comment for this commit: its link and its ⚠️ lines
+ * @param {boolean} [verifyOn] whether verify is enabled; when false, factory/verify is neither awaited nor shown
  * @returns {{ ready: false, reason: string } | { ready: true, effects: object[] }}
  */
-export function readyPlan({ pr, statuses, files, comments, reviewers, ci, threads = [] }) {
+export function readyPlan({ pr, statuses, files, comments, reviewers, ci, evidence, threads = [], verifyOn = VERIFY_ENABLED }) {
   const no = (reason) => ({ ready: false, reason });
   if (!pr || pr.state !== 'open') return no('pull request is not open');
   if (pr.draft) return no('draft pull request');
@@ -46,8 +52,10 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, thread
   const need = [STATUS.codeReview, STATUS.perf];
   if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) need.push(STATUS.originality);
   else if (by.has(STATUS.originality)) need.push(STATUS.originality);
-  const waiting = need.filter((c) => by.get(c)?.state !== 'success');
-  if (waiting.length) return no(`waiting on ${waiting.map((c) => `${c} (${by.get(c)?.state ?? 'not set'})`).join(', ')}`);
+  const verify = by.get(STATUS.verify);
+  const waiting = need.filter((c) => by.get(c)?.state !== 'success').map((c) => [c, by.get(c)?.state]);
+  if (verifyOn && !verifyStatusOk(verify?.state, verify?.description)) waiting.push([STATUS.verify, verify?.state]);
+  if (waiting.length) return no(`waiting on ${waiting.map(([c, st]) => `${c} (${st ?? 'not set'})`).join(', ')}`);
   const open = blockingOpen(threads);
   if (open.length) return no(`blocking review thread open (${open.length}): ${open.map((t) => `${t.path}:${t.line ?? '?'}`).slice(0, 3).join(', ')}`);
   if (!ci) return no(`no ${CI_WORKFLOW_NAME} run for ${sha.slice(0, 12)}`);
@@ -56,18 +64,29 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, thread
 
   const factoryFiles = files.filter((f) => FACTORY_PATHS.some((re) => re.test(f)));
   const lines = need.map((c) => { const s = by.get(c); return `- **${c}**: ${s.description ?? 'success'}${s.target_url ? ` ([run](${s.target_url}))` : ''}`; });
+  if (verifyOn) lines.push(verifyLine(verify));
+  const flagged = evidence?.flagged ?? [];
   const body = [
     `${reviewers.map((r) => `@${r}`).join(' ')} **Ready for your review.** The factory has finished with this pull request at \`${sha.slice(0, 12)}\`:`,
     lines.join('\n'),
     ...(factoryFiles.length ? [`⚠️ **This changes the factory itself, so review it more closely than a game change.** It touches ${factoryFiles.length} factory-level file(s) (${factoryFiles.slice(0, 5).map((f) => `\`${f}\``).join(', ')}${factoryFiles.length > 5 ? ', …' : ''}): routing, workflows, agents, permissions and runner setup decide what the factory can do and who it trusts, and the factory's own reviewers can be wrong about their own rules. Read the diff, not just the summary.`] : []),
+    evidence?.url ? `Evidence for this commit: [screenshots and GIFs](${evidence.url}). Evidence supplements the tests; it does not replace them.` : '',
+    flagged.length ? `**Look at these before merging** (the capture did not show them working):\n\n${flagged.map((l) => `- **${l}**`).join('\n')}` : '',
     `${CI_WORKFLOW_NAME} passed on this commit${ci.html_url ? ` ([run](${ci.html_url}))` : ''}.${unmeasured ? ' **Performance was not measured**, so this says nothing about frame time.' : ''} Review, then merge or request changes; the factory never merges.`,
     readyMarker(sha),
-  ].join('\n\n');
+  ].filter(Boolean).join('\n\n');
   return { ready: true, effects: [
     ...(factoryFiles.length && !(pr.labels ?? []).some((l) => (l.name ?? l) === LABELS.factoryChanges) ? [{ op: 'addLabels', issue: pr.number, labels: [LABELS.factoryChanges] }] : []),
     { op: 'requestReviewers', pr: pr.number, reviewers },
     { op: 'comment', issue: pr.number, body },
   ] };
+}
+
+/** The verify line of the ping: its description, in bold when a reviewer must look (a mismatch or no evidence). */
+export function verifyLine(s) {
+  const d = s.description ?? 'success';
+  const look = /^No evidence/.test(d) || /(?:^|[^\d])[1-9]\d* not matched/.test(d);
+  return `- **${STATUS.verify}**: ${look ? `**${d}**` : d}${s.target_url ? ` ([run](${s.target_url}))` : ''}`;
 }
 
 /** The newest run of one workflow among runs for a commit (a re-run counts as newer). */
@@ -76,16 +95,20 @@ export function latestRun(runs, name) {
 }
 
 /** Fetch what readyPlan needs and announce if ready. Never throws: a missed signal must not fail apply. */
-export async function announceIfReady(gh, number, { env = process.env, execute } = {}) {
+export async function announceIfReady(gh, number, { env = process.env, execute, verifyEnabled = VERIFY_ENABLED } = {}) {
   try {
     const pr = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
     const combined = await gh.req('GET', `/repos/{repo}/commits/${pr.head.sha}/status`);
     const files = (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
-    const comments = (await gh.paged(`/repos/{repo}/issues/${number}/comments`)).map((c) => c.body ?? '');
+    const commentObjs = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+    const comments = commentObjs.map((c) => c.body ?? '');
     const runs = await gh.req('GET', `/repos/{repo}/actions/runs?head_sha=${pr.head.sha}&per_page=50`);
     const ci = latestRun(runs?.workflow_runs ?? [], CI_WORKFLOW_NAME);
     const threads = await readThreads(gh, number);
-    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, threads });
+    // The evidence comment for this head: the ping links it and names what a reviewer must read.
+    const ev = commentObjs.findLast((c) => String(c.body ?? '').includes(evidenceMarker(number, pr.head.sha)));
+    const evidence = ev ? { url: ev.html_url, flagged: flaggedLines(ev.body) } : undefined;
+    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, evidence, threads, verifyOn: verifyEnabled });
     if (plan.ready) await execute(gh, plan.effects);
     return plan;
   } catch (e) {
