@@ -443,3 +443,12 @@ test('a sweep must work on a factory/nits- branch', () => {
   const out = { status: 'ready', branch: 'feature/nits', title: 'Nits', body_markdown: 'b', items_fixed: [K1] };
   assert.throws(() => planEffects('nit-sweeper', out, { hop: 1, subject: sweepSubject, defaultBranch: 'main', pushed: true }), /not a factory\/nits- branch/);
 });
+
+test('the bulk-fix nits issue never wakes triage when the factory opens it', () => {
+  const env = { FACTORY_BOT_LOGIN: 'skid-patrol-factory[bot]' };
+  const issue = { number: 80, title: 'Non-blocking nits (bulk fix)', labels: [{ name: LABELS.nits }] };
+  const r = route('issues', { action: 'opened', sender: { login: 'skid-patrol-factory[bot]', type: 'Bot' }, issue }, { env });
+  assert.deepEqual(r.wake, []);
+  assert.match(r.ignore, /nits issue/);
+  assert.equal(route('issues', { action: 'opened', sender: { login: 'skid-patrol-factory[bot]', type: 'Bot' }, issue: { ...issue, labels: [] } }, { env }).wake[0].agent, 'triage');
+});

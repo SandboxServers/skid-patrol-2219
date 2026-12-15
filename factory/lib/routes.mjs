@@ -150,6 +150,8 @@ export function route(event, payload, ctx = {}) {
     const labels = labelNames(issue);
     if (labels.includes(LABELS.halted)) return { wake: [], ignore: 'issue is halted; a human must remove factory:halted' };
     if (issue.pull_request) return { wake: [], ignore: 'pull request, not an issue' };
+    // The bulk-fix checklist is the factory's own bookkeeping: triage must never run on it.
+    if (labels.includes(LABELS.nits)) return { wake: [], ignore: 'the bulk-fix nits issue is not triaged' };
     const subject = { type: 'issue', number: issue.number };
 
     if (payload.action === 'opened') return { wake: [wake('triage', subject)] };
