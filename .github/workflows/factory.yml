@@ -5,6 +5,9 @@ name: Factory
 on:
   issues:
     types: [opened, labeled, closed]
+  # New comments only: a `/amend` on an issue is an amendment (factory/lib/contract.mjs). Edits are not routed.
+  issue_comment:
+    types: [created]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed]
   repository_dispatch:
@@ -14,6 +17,10 @@ on:
     types: [completed]
   push:
     tags: ['v*']
+  # The nit-sweeper's weekly sweep of the bulk-fix checklist (Mondays, 09:00 UTC), and a sweep started by hand.
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -30,6 +37,9 @@ env:
 jobs:
   route:
     runs-on: ubuntu-latest
+    # Ordinary comments never start a runner: only a comment that begins with /amend reaches route, which
+    # decides everything itself (the if only saves a job). The comment text is read by the CLI, never by run:.
+    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/amend')
     permissions:
       contents: write        # fallback token only: deletes a closed PR's evidence images from the factory-evidence release (route runs trusted default-branch code, no agent)
       issues: write          # fallback token only: halt labels and comments
@@ -74,7 +84,7 @@ jobs:
       issues: read
       pull-requests: read
     concurrency:
-      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.agent }}
+      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -145,7 +155,7 @@ jobs:
       issues: read
       pull-requests: read
     concurrency:
-      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.agent }}
+      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -227,7 +237,7 @@ jobs:
       pull-requests: write
       statuses: write
     concurrency:
-      group: factory-apply-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.agent }}
+      group: factory-apply-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
     strategy:
       fail-fast: false

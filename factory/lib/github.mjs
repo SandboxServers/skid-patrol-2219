@@ -1,6 +1,9 @@
 // Tiny GitHub REST client (Node 22 fetch, no dependencies) and the effect executor.
 
 import { execFileSync } from 'node:child_process';
+import { recordNits } from './nits.mjs';
+import { AMEND_ROLES } from './config.mjs';
+import { amendCandidate } from './contract.mjs';
 
 // Local fallbacks so the CLI works on the workstation: gh's login and the origin remote.
 function sh(cmd, args) { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } }
@@ -82,13 +85,36 @@ export async function issueContext(gh, number, { related = false } = {}) {
     labels: (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
     body: issue.body ?? '',
     // The scorecard ledger is bookkeeping for retros, not part of the conversation agents should read.
-    comments: comments.filter((c) => !String(c.body ?? '').includes('<!-- skid-factory:scorecard ')).map((c) => ({ id: c.id, author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
+    comments: comments.filter((c) => !String(c.body ?? '').includes('<!-- skid-factory:scorecard ')).map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, association: c.author_association, body: c.body ?? '', createdAt: c.created_at })),
   };
   if (related) {
     const recent = await gh.req('GET', '/repos/{repo}/issues?state=all&per_page=100&sort=created&direction=desc');
     ctx.related = recent.filter((i) => i.number !== number && !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state }));
   }
   return ctx;
+}
+
+/**
+ * Whether a login may amend an issue: a live lookup of its repository permission, against AMEND_ROLES. Any
+ * failure is no (fail closed). The legacy `permission` field (admin, write) counts too.
+ */
+export async function canAmendLive(gh, login) {
+  try {
+    const p = await gh.req('GET', `/repos/{repo}/collaborators/${encodeURIComponent(login)}/permission`);
+    return AMEND_ROLES.includes(p?.role_name) || ['admin', 'write'].includes(p?.permission);
+  } catch {
+    return false;
+  }
+}
+
+/** Permission for each distinct author of a `/amend` that passes the bot and membership pre-filter. */
+export async function resolveAmendPermissions(gh, comments) {
+  const out = new Map();
+  for (const c of comments ?? []) {
+    if (!amendCandidate(c) || out.has(c.author)) continue;
+    out.set(c.author, await canAmendLive(gh, c.author));
+  }
+  return out;
 }
 
 /** The issue a pull request implements: a closing keyword in its body, else a factory/issue-<n> branch. */
@@ -133,12 +159,14 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           if (!open) throw err;
           e.result = open;
           await gh.req('POST', `/repos/{repo}/issues/${open.number}/comments`, { body: e.body });
-          await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${open.number} updated.` });
+          if (e.issue) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${open.number} updated.` });
           break;
         }
-        await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
+        if (e.issue) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
         break;
       }
+      case 'recordNits':
+        e.result = await recordNits(gh, e.items); break;
       case 'review':
         try {
           await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: e.body, comments: e.comments });

@@ -13,6 +13,7 @@ export const LABEL_SPECS = [
   { name: LABELS.duplicate, color: 'cfd3d7', description: 'Duplicate of another issue' },
   { name: LABELS.blocker, color: 'd93f0b', description: 'Blocks the current milestone' },
   { name: LABELS.playtest, color: 'f9d0c4', description: 'Found in a playtest' },
+  { name: LABELS.nits, color: 'bfd4f2', description: 'Non-blocking nits from reviews; the nit-sweeper works them in bulk' },
   ...KINDS.map((k) => ({ name: `kind:${k}`, color: '5319e7', description: `Kind: ${k}` })),
   ...['low', 'medium', 'high', 'critical'].map((s) => ({ name: `severity:${s}`, color: 'e99695', description: `Severity: ${s}` })),
 ];
