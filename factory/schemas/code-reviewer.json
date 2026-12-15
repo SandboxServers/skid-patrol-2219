@@ -4,6 +4,10 @@
   "summary_markdown":{"type":"string","maxLength":10000},
   "contract":{"type":"array","maxItems":40,"description":"Pass 1: the rules and acceptance criteria the change must keep, each with where it is stated.","items":{"type":"object","additionalProperties":false,"required":["rule","source"],
     "properties":{"rule":{"type":"string","maxLength":400},"source":{"type":"string","maxLength":200}}}},
-  "comments":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["path","line","body","blocking","lenses"],
-    "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"body":{"type":"string","maxLength":4000},"blocking":{"type":"boolean"},
+  "comments":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["path","line","body","severity","lenses"],
+    "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"body":{"type":"string","maxLength":4000},
+      "severity":{"type":"string","enum":["blocking","nit"],"description":"blocking only with a blocking_reason; everything else is a nit."},
+      "blocking_reason":{"type":["string","null"],"enum":["breaks-build-or-criteria","correctness-bug","breaks-repo-rule","hard-to-reverse",null],"description":"For blocking: the one reason from the four in the agent prompt. Null for nits."},
+      "evidence":{"type":"string","maxLength":2000,"description":"What proves the reason: the failing criterion, the reproduction, or the rule and where it is written."},
+      "ci_covered":{"type":"boolean","description":"True when CI already fails on this defect. Such a finding is a nit unless the evidence shows otherwise."},
       "lenses":{"type":"array","minItems":1,"items":{"type":"string","enum":["contract","entry-points","bugs","rules"]}}}}}}}

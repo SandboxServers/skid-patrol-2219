@@ -16,6 +16,8 @@ export const LABELS = {
   duplicate: 'duplicate',
   blocker: 'blocker',
   playtest: 'playtest',
+  // On the bulk-fix issue that collects non-blocking nits. Never agent-applied: the issue is opened by apply.
+  nits: 'factory:nits',
 };
 
 export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];

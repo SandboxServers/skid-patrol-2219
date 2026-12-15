@@ -17,4 +17,14 @@ Make four passes over the change, in this order, all in this one run. Do not han
 
 Then dedupe. Findings from different passes that share a root cause are one comment: anchor it to the most specific line (path and new-file line number), say what breaks and why in one body, and list every pass that found it in `lenses` (`contract`, `entry-points`, `bugs`, `rules`). Return every relevant finding, blocking or not; leave out only style nits that clang-format owns.
 
-Mark a comment `blocking` when it must be fixed before merge: a broken contract rule always is. `verdict` is `pass` when nothing is blocking. In `summary_markdown`, say what you checked in each pass and what you found.
+Set `severity` on every comment. It is `blocking` only when it names one `blocking_reason`:
+- `breaks-build-or-criteria`: the build fails, or an acceptance criterion or the brief is not met. A broken contract rule is always this.
+- `correctness-bug`: wrong behaviour you can reproduce. Put the failing case in `evidence`. Without evidence it is a nit.
+- `breaks-repo-rule`: breaks a written rule in `CLAUDE.md`, `.claude/rules/` or the factory docs. Name the rule in `evidence`.
+- `hard-to-reverse`: costly to undo once merged: a data format, a public API, save files, Lore asset layout.
+
+Everything else is `severity: nit` with `blocking_reason: null`: style, naming, a clearer way, a possible future problem. Name the reason or it is a nit. A reason outside that list is a nit too.
+
+Set `ci_covered: true` only when a CI check already fails on the finding, and then `evidence` must name that check. Without evidence it becomes a nit. Only blocking comments are posted inline; nits go to the bulk-fix issue, so they never hold the PR.
+
+`verdict` is `pass` when no comment is blocking, otherwise `changes`. In `summary_markdown`, say what you checked in each pass and what you found.

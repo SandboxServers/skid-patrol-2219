@@ -21,7 +21,37 @@ export const ROSTER = {
   'playtest-analyst':     { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
   'release-captain':      { lane: 'windows', model: 'sonnet', effort: 'low' },
   'docs-keeper':          { lane: 'cloud',   model: 'sonnet', effort: 'medium' },
+  // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
+  'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
 };
+
+/** A sweep runs one group per area, biggest first, up to this many; a backlog under NIT_SPLIT_AT is one group. */
+export const NIT_GROUPS_MAX = 6;
+export const NIT_SPLIT_AT = 10;
+
+/**
+ * The nit-sweeper's wakes, from the open items of the bulk-fix issue (`ctx.nits`, read by the CLI).
+ * Items under Source/ need a compile, so their group takes the Windows lane; the rest stay hosted.
+ */
+export function routeNits(ctx = {}) {
+  const nits = ctx.nits;
+  if (!nits?.number) return { wake: [], ignore: 'there is no bulk-fix nits issue yet' };
+  const open = nits.open ?? [];
+  if (!open.length) return { wake: [], ignore: 'the nits checklist has no open items' };
+  const byArea = new Map();
+  for (const i of open) {
+    if (!byArea.has(i.area)) byArea.set(i.area, []);
+    byArea.get(i.area).push(i);
+  }
+  const groups = open.length < NIT_SPLIT_AT ? [['all', open]] : [...byArea.entries()];
+  const picked = groups.sort((a, b) => b[1].length - a[1].length).slice(0, NIT_GROUPS_MAX);
+  return {
+    wake: picked.map(([area, items]) => wake('nit-sweeper',
+      { type: 'nits', number: nits.number, area, items: items.map((i) => i.key) },
+      { data: { items: items.map((i) => ({ key: i.key, path: i.path, line: i.line ?? null, rule: i.rule, text: i.text })) }, ...(items.some((i) => /^Source\//.test(i.path)) ? { lane: 'windows' } : {}) })),
+    ...(groups.length > picked.length ? { notice: `${groups.length - picked.length} more area(s) wait for the next sweep` } : {}),
+  };
+}
 
 /** Who sent the event: a human, the factory's own app, or some other bot (ignored). */
 export function classifySender(sender, env = process.env) {
@@ -197,6 +227,9 @@ export function route(event, payload, ctx = {}) {
     if (ref.startsWith('refs/tags/v')) return { wake: [wake('release-captain', { type: 'tag', tag: ref.slice(10) })] };
     return { wake: [], ignore: 'push wakes no one' };
   }
+
+  // The weekly sweep, or a person starting one by hand: the nit-sweeper works the bulk-fix checklist.
+  if (event === 'schedule' || event === 'workflow_dispatch') return routeNits(ctx);
 
   return { wake: [], ignore: `event ${event} is not routed` };
 }
