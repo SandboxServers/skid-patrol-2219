@@ -132,29 +132,51 @@ export async function prFiles(gh, number) {
 
 /**
  * Post a review. Comments on lines in the diff go inline (each thread then anchors to its line); the rest are
- * folded into the body. A 422 on the inline post is the last resort: everything is folded and posted again.
+ * folded into the body. When GitHub refuses the review with a 422, the fallbacks run in this order, and each
+ * keeps as much of the anchoring as GitHub will take:
+ *   1. the review as asked, anchored comments inline;
+ *   2. a blocking review (REQUEST_CHANGES) on a pull request the same account opened is refused by GitHub, so
+ *      the same inline anchors go again as a COMMENT, with the verdict as a body prefix (the status check holds it);
+ *   3. only if that is refused too, every comment is folded into the body;
+ *   4. only if the folded review is refused as REQUEST_CHANGES, it is posted as a COMMENT.
  */
 async function postReview(gh, e) {
   let index = null;
   try { index = diffIndex(await gh.paged(`/repos/{repo}/pulls/${e.pr}/files`)); }
   catch (err) { note(`review on PR #${e.pr}: could not read the diff, folding every comment (${err.message})`); }
   const { inline, folded } = index ? partitionComments(e.comments, index) : { inline: [], folded: e.comments };
+  const anchors = inline.map(inlineComment);
   const body = e.body + foldSection(folded);
-  const send = (payload) => gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: payload.event, body: payload.body, comments: payload.comments });
-  try {
-    await send({ event: e.event, body, comments: inline.map(inlineComment) });
-  } catch (err) {
-    if (!/422/.test(err.message)) throw err;
-    note(`review on PR #${e.pr}: inline comments refused, folding all ${e.comments.length} into the body (${err.message})`);
-    const all = e.body + foldSection(e.comments);
-    try { await send({ event: e.event, body: all, comments: [] }); }
-    catch (err2) {
-      // GitHub refuses REQUEST_CHANGES on a pull request the same account opened (factory PRs are opened by
-      // the App). The status check carries the verdict, so post the review as a plain comment.
-      if (!/422/.test(err2.message) || e.event === 'COMMENT') throw err2;
-      await send({ event: 'COMMENT', body: `**Changes requested.**\n\n${all}`, comments: [] });
+  const verdictPrefix = '**Changes requested.**\n\n';
+  const send = (event, text, comments) => gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event, body: text, comments });
+  const refused = (err) => { if (!/422/.test(err.message)) throw err; };
+
+  // 1. As asked.
+  try { await send(e.event, body, anchors); return; }
+  catch (err) {
+    refused(err);
+    if (!anchors.length) {
+      // Nothing anchored, so this was already the folded review: only the verdict can be refused.
+      if (e.event === 'COMMENT') throw err;
+      note(`review on PR #${e.pr}: GitHub refused the ${e.event} review, posting it as a COMMENT (${err.message})`);
+      await send('COMMENT', verdictPrefix + body, []);
+      return;
     }
+    note(`review on PR #${e.pr}: GitHub refused the review with ${anchors.length} inline comment(s) (${err.message})`);
   }
+  // 2. Keep the anchors: a REQUEST_CHANGES that GitHub refuses on this pull request goes again as a COMMENT,
+  // with the verdict as a body prefix (the status check still holds it).
+  if (e.event !== 'COMMENT') {
+    try { await send('COMMENT', verdictPrefix + body, anchors); return; }
+    catch (err) { refused(err); note(`review on PR #${e.pr}: refused again as a COMMENT with its inline comments (${err.message})`); }
+  }
+  // 3. Last resort: every comment folded into the body, as the review asked.
+  const all = e.body + foldSection(e.comments);
+  note(`review on PR #${e.pr}: folding all ${e.comments.length} comment(s) into the body`);
+  try { await send(e.event, all, []); return; }
+  catch (err) { refused(err); if (e.event === 'COMMENT') throw err; }
+  // 4. The verdict cannot be carried on this pull request: post the folded review as a plain comment.
+  await send('COMMENT', verdictPrefix + all, []);
 }
 
 /** Execute planned effects in order. Returns a log of what happened. */

@@ -295,18 +295,81 @@ test('a review posts the anchorable comments inline and folds the rest into its 
   assert.doesNotMatch(post.body, /Inline one/);
 });
 
-test('a review GitHub refuses inline is posted again with everything folded, then as a comment if refused again', async () => {
+test('a blocking review GitHub refuses on this pull request keeps its inline anchors, posted as a COMMENT', async () => {
+  // The App opened the PR, so GitHub refuses REQUEST_CHANGES here. Only the verdict is refused: the anchors must land.
+  const gh = fakeGh({ files: FILES, reviewErrors: ['422 Unprocessable'] });
+  await execute(gh, [{ op: 'review', pr: 9, commitId: 'sha9', event: 'REQUEST_CHANGES', body: 'Summary.', comments: [
+    { path: 'src/a.mjs', line: 12, side: 'RIGHT', body: 'Inline.' },
+    { path: 'src/a.mjs', line: 40, side: 'RIGHT', body: 'Off the diff.' },
+  ] }]);
+  const posts = reviewPosts(gh);
+  assert.equal(posts.length, 2, 'one refused verdict, then one COMMENT');
+  assert.equal(posts[1].event, 'COMMENT');
+  assert.equal(posts[1].comments.length, 1, 'the anchorable comment stays inline');
+  assert.equal(posts[1].comments[0].path, 'src/a.mjs');
+  assert.equal(posts[1].comments[0].line, 12);
+  assert.match(posts[1].body, /^\*\*Changes requested\.\*\*/);
+  assert.match(posts[1].body, /`src\/a\.mjs:40`/, 'the off-diff comment is still folded');
+});
+
+test('the anchored comments are folded only after GitHub also refuses them as a COMMENT', async () => {
   const gh = fakeGh({ files: FILES, reviewErrors: ['422 Unprocessable', '422 Unprocessable'] });
   await execute(gh, [{ op: 'review', pr: 9, commitId: 'sha9', event: 'REQUEST_CHANGES', body: 'Summary.', comments: [
     { path: 'src/a.mjs', line: 12, side: 'RIGHT', body: 'Inline.' },
   ] }]);
   const posts = reviewPosts(gh);
   assert.equal(posts.length, 3);
+  assert.equal(posts[0].event, 'REQUEST_CHANGES');
+  assert.equal(posts[0].comments.length, 1);
+  assert.equal(posts[1].event, 'COMMENT');
+  assert.equal(posts[1].comments.length, 1);
+  assert.equal(posts[2].event, 'REQUEST_CHANGES');
+  assert.deepEqual(posts[2].comments, []);
+  assert.match(posts[2].body, /Inline\./);
+});
+
+test('a folded review GitHub refuses as REQUEST_CHANGES is posted as a COMMENT, with the verdict in the body', async () => {
+  const gh = fakeGh({ files: FILES, reviewErrors: ['422 Unprocessable', '422 Unprocessable', '422 Unprocessable'] });
+  await execute(gh, [{ op: 'review', pr: 9, commitId: 'sha9', event: 'REQUEST_CHANGES', body: 'Summary.', comments: [
+    { path: 'src/a.mjs', line: 12, side: 'RIGHT', body: 'Inline.' },
+  ] }]);
+  const posts = reviewPosts(gh);
+  assert.equal(posts.length, 4);
+  assert.equal(posts[3].event, 'COMMENT');
+  assert.deepEqual(posts[3].comments, []);
+  assert.match(posts[3].body, /^\*\*Changes requested\.\*\*/);
+  assert.match(posts[3].body, /Inline\./);
+});
+
+test('a review with nothing anchored that GitHub refuses is posted once more as a COMMENT', async () => {
+  const gh = fakeGh({ files: FILES, reviewErrors: ['422 Unprocessable'] });
+  await execute(gh, [{ op: 'review', pr: 9, commitId: 'sha9', event: 'REQUEST_CHANGES', body: 'Summary.', comments: [
+    { path: 'src/a.mjs', line: 40, side: 'RIGHT', body: 'Off the diff.' },
+  ] }]);
+  const posts = reviewPosts(gh);
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].event, 'REQUEST_CHANGES');
+  assert.equal(posts[1].event, 'COMMENT');
+  assert.match(posts[1].body, /^\*\*Changes requested\.\*\*/);
+  assert.match(posts[1].body, /Off the diff\./);
+});
+
+test('a COMMENT review refused inline is folded, and a second refusal is an error rather than a new verdict', async () => {
+  const folded = fakeGh({ files: FILES, reviewErrors: ['422 Unprocessable'] });
+  await execute(folded, [{ op: 'review', pr: 9, commitId: 'sha9', event: 'COMMENT', body: 'Summary.', comments: [
+    { path: 'src/a.mjs', line: 12, side: 'RIGHT', body: 'Inline.' },
+  ] }]);
+  const posts = reviewPosts(folded);
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].event, 'COMMENT');
   assert.deepEqual(posts[1].comments, []);
-  assert.equal(posts[1].event, 'REQUEST_CHANGES');
   assert.match(posts[1].body, /Inline\./);
-  assert.equal(posts[2].event, 'COMMENT');
-  assert.match(posts[2].body, /^\*\*Changes requested\.\*\*/);
+
+  const refused = fakeGh({ files: FILES, reviewErrors: ['422 Unprocessable', '422 Unprocessable'] });
+  await assert.rejects(execute(refused, [{ op: 'review', pr: 9, commitId: 'sha9', event: 'COMMENT', body: 'Summary.', comments: [
+    { path: 'src/a.mjs', line: 12, side: 'RIGHT', body: 'Inline.' },
+  ] }]), /422/);
+  assert.equal(reviewPosts(refused).length, 2, 'no third post after a COMMENT is refused');
 });
 
 test('when the diff cannot be read every comment is folded rather than guessed at', async () => {
