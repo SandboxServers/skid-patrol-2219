@@ -38,8 +38,14 @@ if ($Map -like '/Game/*') {
     }
 }
 $engine = Find-Engine $uproject
-$csvDir = Join-Path $root 'Saved\Profiling\CSV'
-$before = @(Get-ChildItem $csvDir -Filter *.csv -ErrorAction SilentlyContinue | ForEach-Object FullName)
+# -game on this engine writes under %LOCALAPPDATA%\UnrealEngine\<ver>\Saved, not the project's Saved (-csvOutputFolder is ignored), so watch both.
+$csvDirs = @(
+    (Join-Path $root 'Saved\Profiling\CSV'),
+    (Join-Path $env:LOCALAPPDATA 'UnrealEngine\*\Saved\Profiling\CSV')
+) | Where-Object { $_ }
+# (-Filter does not combine with a wildcard directory, so resolve the directories first.)
+function Get-Csvs { Resolve-Path $csvDirs -ErrorAction SilentlyContinue | ForEach-Object { Get-ChildItem -LiteralPath $_.Path -Filter *.csv -ErrorAction SilentlyContinue } }
+$before = @(Get-Csvs | ForEach-Object FullName)
 $frames = $Seconds * 60
 
 $code = Invoke-Native (Get-EditorCmd $engine) @(
@@ -48,7 +54,7 @@ $code = Invoke-Native (Get-EditorCmd $engine) @(
     "-csvCaptureFrames=$frames", '-ExitAfterCsvProfiling', '-ExecCmds=t.MaxFPS 0'
 )
 
-$csv = Get-ChildItem $csvDir -Filter *.csv -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.FullName } | Sort-Object LastWriteTime | Select-Object -Last 1
+$csv = Get-Csvs | Where-Object { $before -notcontains $_.FullName -and $_.Length -gt 0 } | Sort-Object LastWriteTime | Select-Object -Last 1
 if (-not $csv) {
     [ordered]@{ status = 'failed'; reason = "no CSV profile produced (editor exit $code)"; map = $Map; budget_ms = $limit } | ConvertTo-Json | Set-Content $latest
     Write-Error "No CSV profile produced (exit $code)." -ErrorAction Continue
@@ -56,7 +62,11 @@ if (-not $csv) {
 }
 
 # CSV profiles end with metadata rows; keep numeric FrameTime rows only.
-$rows = Import-Csv $csv.FullName | Where-Object { $_.FrameTime -as [double] }
+# The engine repeats some column names (e.g. FMsgLogf/FMsgLogfCount), which Import-Csv rejects: give every header a unique name.
+$lines = Get-Content $csv.FullName
+$seen = @{}
+$header = ($lines[0] -split ',') | ForEach-Object { if ($seen[$_]++) { "$_#$($seen[$_])" } else { $_ } }
+$rows = $lines | Select-Object -Skip 1 | ConvertFrom-Csv -Header $header | Where-Object { $_.FrameTime -as [double] }
 function Stat([string]$col) {
     $v = @($rows | ForEach-Object { $_.$col -as [double] } | Where-Object { $_ -ne $null } | Sort-Object)
     if (-not $v) { return $null }
