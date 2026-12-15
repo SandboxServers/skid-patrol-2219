@@ -80,14 +80,16 @@ bool FCourseLayout::RunTest(const FString& Parameters)
 	const TArray<AActor*> Walls = WithTag(*World, TEXT("Course.Wall"));
 	if (TestEqual(TEXT("One wall"), Walls.Num(), 1))
 	{
-		const FVector Size = BoundsSize(*Walls[0]);
+		FVector Size;
+		TestTrue(TEXT("Wall has primitive bounds"), BoundsSize(*Walls[0], Size));
 		TestTrue(FString::Printf(TEXT("Wall at least 60 m long (%.1f m)"), FMath::Max(Size.X, Size.Y) / 100.0), FMath::Max(Size.X, Size.Y) >= 6000.0);
 	}
 
 	const TArray<AActor*> Boxes = WithTag(*World, TEXT("Course.BrakingBox"));
 	if (TestEqual(TEXT("One braking box"), Boxes.Num(), 1))
 	{
-		const FVector Size = BoundsSize(*Boxes[0]);
+		FVector Size;
+		TestTrue(TEXT("Braking box has primitive bounds"), BoundsSize(*Boxes[0], Size));
 		const double Short = FMath::Min(Size.X, Size.Y);
 		const double Long = FMath::Max(Size.X, Size.Y);
 		TestTrue(FString::Printf(TEXT("Braking box 6 x 10 m (%.2f x %.2f m)"), Short / 100.0, Long / 100.0), FMath::IsNearlyEqual(Short, 600.0, 10.0) && FMath::IsNearlyEqual(Long, 1000.0, 10.0));
