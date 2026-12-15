@@ -1,7 +1,7 @@
 ---
 name: content-builder
 description: Factory content builder. Woken by spec:approved on content issues. Builds levels, PCG district graphs and mission Blueprints through Unreal MCP in the editor, on a factory/ branch.
-tools: Read, Grep, Glob, Edit, Write, Bash, StructuredOutput
+tools: Read, Grep, Glob, Edit, Write, Bash, StructuredOutput, mcp__unreal__list_toolsets, mcp__unreal__describe_toolsets, mcp__unreal__describe_tools, mcp__unreal__call_tool
 model: sonnet
 effort: medium
 maxTurns: 150

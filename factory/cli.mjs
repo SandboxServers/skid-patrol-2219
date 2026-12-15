@@ -257,6 +257,19 @@ async function cmdRun(a) {
     }
   }
 
+  // content-builder works through the editor's MCP server. Make sure one is serving before paying for a
+  // model call; if none can be started, stop with the reason and a blocker rather than a model that
+  // can't do the job. (Other agents never need the editor, and a live editor blocks compiles.)
+  if (agent === 'content-builder' && a.offline !== true && process.env.SKID_ENSURE_MCP !== '0') {
+    const m = spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', 'ensure-mcp.ps1')], { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    process.stdout.write(m.stdout ?? '');
+    if (m.error) return stop(`could not run scripts/unreal/ensure-mcp.ps1: ${m.error.message}`);
+    if (m.status !== 0) {
+      const why = /^REASON: (.+)$/m.exec(m.stdout ?? '')?.[1] ?? `ensure-mcp.ps1 exited ${m.status}`;
+      return stop(`Unreal MCP is not available: ${why}. Start the editor with -ModelContextProtocolStartServer (or fix the above), remove the \`blocker\` label, then remove and re-add \`spec:approved\`.`);
+    }
+  }
+
   // Windows-lane agents run on the workstation, and spec context is the project's word: only what
   // project members and the factory wrote.
   const projectOnly = (w.lane ?? ROSTER[agent]?.lane) === 'windows' || contextRole === 'spec';
