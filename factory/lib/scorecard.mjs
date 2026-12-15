@@ -7,13 +7,15 @@
 
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
-const MAX_RUNS = 200;
+const MAX_RUNS = 100;
+/** GitHub rejects comments over 65,536 characters; stay well under with the table and prose. */
+export const MAX_BODY = 60000;
 
 /** The fields of one run worth keeping. */
 export function runEntry(t) {
   const u = t.usage ?? {};
   return {
-    key: `${t.run_id ?? 'local'}:${t.agent}:${t.hop ?? 0}`,
+    key: `${t.run_id ?? `local-${t.started_at ?? ''}`}:${t.run_attempt ?? 1}:${t.agent}:${t.hop ?? 0}`,
     agent: t.agent, model: t.model, effort: t.effort, lane: t.lane ?? null, hop: t.hop ?? null, event: t.event ?? null,
     outcome: t.outcome, at: t.started_at, sha: t.subject?.head_sha ?? null,
     wall_s: Math.round((t.wall_ms ?? 0) / 100) / 10, calls: t.model_calls ?? 0, turns: t.num_turns ?? 0,
@@ -22,10 +24,20 @@ export function runEntry(t) {
   };
 }
 
+/** The ledger travels inside an HTML comment, so nothing in it may close the comment or open a tag. */
+export const ledgerMarker = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')} -->`;
+
 export function parseLedger(body) {
   const m = LEDGER_RE.exec(body ?? '');
   if (!m) return { v: 1, runs: [] };
   try { const l = JSON.parse(m[1]); return { v: 1, runs: Array.isArray(l.runs) ? l.runs : [] }; } catch { return { v: 1, runs: [] }; }
+}
+
+/** Combine ledgers (duplicate cards, a racing writer): each run once, oldest first. */
+export function mergeLedgers(...ledgers) {
+  const seen = new Map();
+  for (const l of ledgers) for (const r of l.runs) if (!seen.has(r.key)) seen.set(r.key, r);
+  return { v: 1, runs: [...seen.values()].sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(-MAX_RUNS) };
 }
 
 /** Add a run, once: a re-delivered job must not count twice. */
@@ -72,7 +84,7 @@ export function processFacts(facts, runs) {
   }
   if (facts.reviews != null) out.factory_reviews = facts.reviews;
   if (facts.files != null) out.diff = `${facts.files} files, +${facts.additions ?? 0}/-${facts.deletions ?? 0}`;
-  out.fix_runs = runs.filter((r) => FIXERS.has(r.agent) || (r.event === 'review.changes' && !FIXERS.has(r.agent))).length;
+  out.fix_runs = runs.filter((r) => FIXERS.has(r.agent) || (/(^|\.)review\.changes$/.test(r.event ?? '') && !FIXERS.has(r.agent))).length;
   return out;
 }
 
@@ -91,12 +103,12 @@ export function render({ ledger, facts, subject }) {
     lines.push('');
   }
   const facts2 = [
-    ['State', p.state], [subject?.type === 'pr' ? 'Open time (h)' : 'Open time (h)', p.open_h], ['Wait for approval (h)', p.approval_wait_h],
+    ['State', p.state], ['Open time (h)', p.open_h], ['Wait for approval (h)', p.approval_wait_h],
     ['Commits (human)', p.commits != null ? `${p.commits} (${p.human_commits})` : null], ['Factory reviews', p.factory_reviews], ['Fix runs', p.fix_runs || null], ['Diff', p.diff],
   ].filter(([, v]) => v != null);
   if (facts2.length) lines.push('| Process | |', '|---|---|', ...facts2.map(([k, v]) => `| ${k} | ${cell(v)} |`), '');
   lines.push('<sub>Costs are the CLI\'s estimates. Human commits and fix runs approximate rework. Written by the factory from run telemetry and GitHub; no model was called.</sub>');
-  lines.push(`<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger)} -->`);
+  lines.push(ledgerMarker(ledger));
   return lines.join('\n');
 }
 

@@ -68,7 +68,8 @@ export async function issueContext(gh, number, { related = false } = {}) {
     association: issue.author_association,
     labels: (issue.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)),
     body: issue.body ?? '',
-    comments: comments.map((c) => ({ id: c.id, author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
+    // The scorecard ledger is bookkeeping for retros, not part of the conversation agents should read.
+    comments: comments.filter((c) => !String(c.body ?? '').includes('<!-- skid-factory:scorecard ')).map((c) => ({ id: c.id, author: c.user?.login, association: c.author_association, body: c.body ?? '' })),
   };
   if (related) {
     const recent = await gh.req('GET', '/repos/{repo}/issues?state=all&per_page=100&sort=created&direction=desc');
@@ -97,6 +98,8 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
     switch (e.op) {
       case 'comment':
         await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
+      case 'updateComment':
+        await gh.req('PATCH', `/repos/{repo}/issues/comments/${e.id}`, { body: e.body }); break;
       case 'addLabels':
         if (e.labels.length) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/labels`, { labels: e.labels }); break;
       case 'removeLabel':
