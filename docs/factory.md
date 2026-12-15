@@ -15,7 +15,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | Harness plugin | `plugins/skid-factory/` | Agents, skills and hooks. The same plugin loads at your desk, in Actions and in cloud tasks. |
 | Factory CLI | `factory/cli.mjs` | `route`, `run`, `bundle`, `push`, `apply`, `dispatch`, `labels`. No npm dependencies. |
 | Routing table | `factory/lib/routes.mjs` | Which event wakes which agent, on which lane, with which model and effort (`ROSTER`). |
-| Hop counter | `factory/lib/hop.mjs` | `<!-- skid-factory:hop=N agent=X -->` in every factory write; halt after `MAX_HOPS` (5). |
+| Hop counter | `factory/lib/hop.mjs` | `<!-- skid-factory:hop=N agent=X -->` in every factory write; halt after `MAX_HOPS` (5) steps; a PR's fix rounds are capped separately at 7 (`round=N`). |
 | Output schemas | `factory/schemas/<agent>.json` | Each agent's structured result. Validated before anything is written. |
 | Effects | `factory/lib/effects.mjs` | Turns a result into GitHub writes. Pure, so it is unit-tested; filters labels to an allowlist. |
 | Workflows | `.github/workflows/factory.yml`, `factory-ci.yml`, `release.yml` | The event bus wiring. |
@@ -38,7 +38,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), `kind:systems`/`bug`/`chore` cpp-implementer (Windows). Refused, with a comment saying why, unless the issue has exactly one kind, no `blocker`, a design brief, and (systems) a module plan | |
 | PR opened / ready | test-engineer (Windows; hosted when every changed file is harness: `factory/`, `plugins/`, `tests/`, `docs/`, `.github/`, non-Unreal `scripts/`, root `.md`/`.json`; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
 | PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
-| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR, one model tier up if it runs on Haiku | its lane |
+| `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
 | `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor | Windows |
 | Factory CI succeeded | the factory builds and captures perf; perf-sentinel runs only to explain a regression | Windows |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
@@ -72,7 +72,7 @@ The check runs after each of those agents applies its result (`factory/lib/ready
 
 A blocking result never just sits on a pull request:
 
-- **Factory PRs** (`factory/` head branch). When code-reviewer blocks, originality-reviewer finds a beat too close, or perf-sentinel measures a regression, `apply` posts the review and status and then sends a `review.changes` dispatch carrying the blocking points. `route` reads the PR's first hop marker to find which implementer opened it, and wakes that agent on the PR's branch. It fixes the points, commits, and the factory pushes to the same PR (fast-forward only). The push wakes the reviewers again. Each round costs two hops (fix and re-review), so `MAX_HOPS` allows two fix rounds before the PR halts for a human. A perf capture that could not run is an infrastructure error and does not wake anyone.
+- **Factory PRs** (`factory/` head branch). When code-reviewer blocks, originality-reviewer finds a beat too close, or perf-sentinel measures a regression, `apply` posts the review and status and then sends a `review.changes` dispatch carrying the blocking points. `route` reads the PR's first hop marker to find which implementer opened it, and wakes that agent on the PR's branch. It fixes the points, commits, and the factory pushes to the same PR (fast-forward only). The push wakes the reviewers again. Each fix round restarts the hop count at 1 (see Fix rounds below), so the PR halts for a human after `MAX_FIX_ROUNDS` (7) rounds, not after five steps in all. A perf capture that could not run is an infrastructure error and does not wake anyone.
 - **Human PRs**. The factory never pushes a human's branch. When test-engineer adds tests or build-doctor commits a fix, the factory pushes it to `factory/pr-<n>-tests` or `factory/pr-<n>-fix` and opens a pull request into the human's branch; merge it to take the commits. Review comments on a human PR are for the human.
 
 ## Perf truth
@@ -111,9 +111,9 @@ While an issue or PR is open the apply job only adds each run (stopped ones too)
 
 For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
-## Fix rounds escalate
+## Fix rounds
 
-A `review.changes` fix round for an implementer that runs on Haiku runs on Sonnet instead (same effort). A first attempt is cheap; a model that already missed once gets one step more capability for the fix.
+A blocking review starts a **fix round**, by either fixer: the implementer on a `factory/` branch, the review-fixer on an opted-in human PR. A PR gets up to `MAX_FIX_ROUNDS` (7). Rounds 1 to 4 run on Haiku and rounds 5 to 7 on Sonnet (`HAIKU_FIX_ROUNDS`, `fixModel()` in `routes.mjs`), at each agent's own effort. A round follows the reviewer's exact findings, so it starts cheap; a fix that Haiku could not land in four rounds gets the stronger model. The round count rides on every factory marker (`round=N`) and in the `review.changes` payload. Each round restarts the hop count at 1, so the five-step cap applies inside a round, and the seven-round cap applies to the PR. When the rounds are used up the PR gets `factory:halted` and a comment; remove the label to allow more.
 
 ## Run transcripts
 
@@ -142,7 +142,7 @@ This repository is public, so hosted runner minutes are free; what the factory s
 - **Perf is measured only for PRs that touch runtime paths** (`PERF_PATHS` in config.mjs: `Source/`, `Config/`, `Plugins/`, non-story `Content/`, `.uproject`, `lore-manifest.json`, the perf budget, `scripts/unreal/`). Other PRs get `factory/perf` = "Not affected" on the hosted lane: no build, no capture, no model, no Claude install.
 - **Commits on main are not measured again.** Their PR was. Take a baseline by hand with `perf.ps1`.
 - **A model is woken for perf only on a regression.**
-- **No loop can run away.** Comments and commit statuses don't trigger workflows. Label and PR events from the factory carry the hop count (cap 5). The only repository dispatch comes from CI's failure report. The ready-for-review ping carries a per-commit marker, so it posts once per commit.
+- **No loop can run away.** Comments and commit statuses don't trigger workflows. Label and PR events from the factory carry the hop count (cap 5 per chain, restarting each fix round) and the round (cap 7), so a PR is bounded at 7 × 5 = 35 agent steps. The only repository dispatch comes from CI's failure report. The ready-for-review ping carries a per-commit marker, so it posts once per commit.
 - **Runs queue, they don't cancel**: concurrency is per thread and agent on the agent and apply jobs.
 
 ## Runner pools
@@ -151,10 +151,10 @@ Windows work splits in two by what it needs. `ROSTER` lanes stay `hosted`/`windo
 
 | Pool | Labels | Takes | Count |
 |---|---|---|---|
-| Editor | `windows, unreal, unreal-build` | content-builder (editor over MCP on port 8001), perf-sentinel (needs an idle box), and any build work when free | exactly one |
+| Editor | `windows, unreal-editor, unreal-build` (slot 1 also `unreal`) | content-builder: its own editor over MCP on port 8000 + slot, on that runner's own checkout. Slot 1 alone takes perf-sentinel | one per slot; each also takes build work when free |
 | Build | `windows, unreal-build` | the `unreal` CI job and compile-only agents: review-fixer, test-engineer, cpp-implementer, build-doctor, release-captain | as many as CPU and disk allow |
 
-Register extra build runners with `pwsh scripts/setup/register-runner.ps1 -Role build -Dir C:\actions-runner\build-2 -Name $env:COMPUTERNAME-build-2 -AsService` (elevated). Each needs its own folder and `SKID_LORE_WORKSPACE` set and synced (`lore sync`). Compiles of the same engine share UnrealBuildTool's mutex (`-WaitMutex`), so two builds serialize at link time but tests and agent thinking overlap. The existing runner needs the extra label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-build'`.
+Add an editor slot with `-Role editor -Slot 2 -Dir C:\actions-runner\editor-2 -Name $env:COMPUTERNAME-editor-2 -AsService`: it writes `SKID_MCP_PORT=8002` into the runner's `.env` (restart the runner after editing it). Editors share the GPU, the engine's derived-data cache and UnrealBuildTool's mutex, and each slot loads the project from its own checkout, so they never edit the same files; `ensure-mcp.ps1` refuses a port answered by an editor on another checkout. Existing slot 1 needs the label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-editor'` and `SKID_MCP_PORT=8001` (the default). Register extra build runners with `pwsh scripts/setup/register-runner.ps1 -Role build -Dir C:\actions-runner\build-2 -Name $env:COMPUTERNAME-build-2 -AsService` (elevated). Each needs its own folder and `SKID_LORE_WORKSPACE` set and synced (`lore sync`). Compiles of the same engine share UnrealBuildTool's mutex (`-WaitMutex`), so two builds serialize at link time but tests and agent thinking overlap. The existing runner needs the extra label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-build'`.
 
 ## Isolating the Windows lane
 
@@ -244,4 +244,4 @@ Tests: `npm test` covers routing, hops, gates, effects, push targets, schemas, g
 
 ## The review-fix loop for human branches
 
-The factory fixes human pull requests too, by default for authorized authors: the logins in `FACTORY_AUTOFIX_USERS`, or, when that is unset, `FACTORY_REVIEWERS` (today, you). When a reviewer blocks such a PR, the **review-fixer** (sonnet, medium, Windows lane) fixes the blocking points, the factory pushes to that branch, and the reviewers look again. The human is pinged (the ready ping) only once every lens status and Factory CI pass on the same commit. **Opt out** by labelling the PR `factory:no-autofix`: nothing is pushed to its branch and a blocking review waits for you (this also stops fixes on `factory/` branches). Anyone else's PR is untouched unless someone with triage rights adds `factory:autofix`. The factory never pushes `main` or forks; five agent hops halt the thread (`factory:halted`) and ping you. Labels and author are read live on each wake, so changing them stops or starts the loop. The same switch lets test-engineer and build-doctor commit to the branch itself instead of opening a `factory/pr-<n>-*` PR.
+The factory fixes human pull requests too, by default for authorized authors: the logins in `FACTORY_AUTOFIX_USERS`, or, when that is unset, `FACTORY_REVIEWERS` (today, you). When a reviewer blocks such a PR, the **review-fixer** (Windows lane; Haiku for fix rounds 1–4, Sonnet for 5–7, medium effort) fixes the blocking points, the factory pushes to that branch, and the reviewers look again. The human is pinged (the ready ping) only once every lens status and Factory CI pass on the same commit. **Opt out** by labelling the PR `factory:no-autofix`: nothing is pushed to its branch and a blocking review waits for you (this also stops fixes on `factory/` branches). Anyone else's PR is untouched unless someone with triage rights adds `factory:autofix`. The factory never pushes `main` or forks; a chain halts after five agent hops, and a PR after seven fix rounds (worst case 7 × 5 = 35 agent steps), with `factory:halted` and ping you. Labels and author are read live on each wake, so changing them stops or starts the loop. The same switch lets test-engineer and build-doctor commit to the branch itself instead of opening a `factory/pr-<n>-*` PR.

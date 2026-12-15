@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 
 /** Agent roster: lane and model per the design doc. */
@@ -39,9 +39,15 @@ export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).m
  * editor over MCP, perf-sentinel measures frame time. They run on the `unreal` runner, one at a time. Everything
  * else on the Windows box only compiles and runs tests, so it takes any `unreal-build` runner.
  */
-export const EDITOR_AGENTS = new Set(['content-builder', 'perf-sentinel']);
-export const RUNNER_LABELS = { editor: ['self-hosted', 'windows', 'unreal'], build: ['self-hosted', 'windows', 'unreal-build'] };
-export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : 'build'];
+export const EDITOR_AGENTS = new Set(['content-builder']);
+/** perf-sentinel measures frame time, so it takes only the first runner (label unreal), never a second editor slot. */
+export const PERF_AGENTS = new Set(['perf-sentinel']);
+export const RUNNER_LABELS = {
+  editor: ['self-hosted', 'windows', 'unreal-editor'],
+  perf: ['self-hosted', 'windows', 'unreal'],
+  build: ['self-hosted', 'windows', 'unreal-build'],
+};
+export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : PERF_AGENTS.has(agent) ? 'perf' : 'build'];
 
 const wake = (agent, subject, extra = {}) => {
   const w = { agent, ...ROSTER[agent], subject, ...extra };
@@ -52,11 +58,12 @@ const wake = (agent, subject, extra = {}) => {
 const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
 
 /**
- * A narrow model gets one attempt. When its work is blocked in review, the fix round runs on Sonnet:
- * a second Haiku pass at the same problem is the expensive path.
+ * The model for a fix round. The first HAIKU_FIX_ROUNDS rounds run on Haiku, because a round follows the
+ * reviewer's exact findings; the later ones run on Sonnet, which is what a fix that Haiku could not land
+ * needs. Applies to both fixers.
  */
-export function escalation(agent) {
-  return /haiku/.test(ROSTER[agent]?.model ?? '') ? { model: 'sonnet' } : {};
+export function fixModel(round) {
+  return { model: round <= HAIKU_FIX_ROUNDS ? 'haiku' : 'sonnet' };
 }
 
 /**
@@ -158,14 +165,16 @@ export function route(event, payload, ctx = {}) {
       // Several reviewers can block the same push; once a fix lands, the others' feedback is stale.
       const why = livePrRefusal(p, info);
       if (why) return { wake: [], ignore: why };
+      const round = (Number(p.round) || 0) + 1;
+      if (round > MAX_FIX_ROUNDS) return { wake: [], ignore: `pull request #${p.pr} has used its ${MAX_FIX_ROUNDS} fix rounds`, roundsExhausted: true };
       if (!factoryBranch) {
         // Opted-in human PR: a fixer commits to its branch. Harness-only changes need no Unreal box.
         const files = ctx.files ?? [];
         const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
-        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...(harnessOnly ? { lane: 'hosted' } : {}) })] };
+        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...(harnessOnly ? { lane: 'hosted' } : {}) })] };
       }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
-      return { wake: [wake(info.agent, subject, { data: p, ...escalation(info.agent) })] };
+      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round) })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };

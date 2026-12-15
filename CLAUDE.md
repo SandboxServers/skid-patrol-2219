@@ -85,7 +85,7 @@ Flow: issue → **triage** → `needs-spec` → **spec-writer** (→ `needs-plan
 
 Approval pins the brief and plan by hash; later runs get them whole and stop if either was edited. Results for a PR that moved are dropped. Each run writes `run.json` telemetry.
 
-Safety: a chain stops after 5 hops (`factory:halted`); only humans can approve specs or merge; forks never reach the self-hosted runner; only the factory GitHub App's bot can continue a chain.
+Safety: a chain stops after 5 hops, and a PR after 7 fix rounds (`factory:halted`); only humans can approve specs or merge; forks never reach the self-hosted runner; only the factory GitHub App's bot can continue a chain.
 
 Dry-run any step locally: `node factory/cli.mjs apply --agent triage --wake '<json>' --result result.json --dry-run`.
 

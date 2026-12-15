@@ -16,13 +16,13 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { route, classifySender, ROSTER, kindsOf } from './lib/routes.mjs';
-import { incomingHop, nextHop, marker, latestHop, parseMarkers } from './lib/hop.mjs';
+import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
 import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, PERF_PATHS, autofixOn } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -94,6 +94,18 @@ async function cmdRoute(a) {
     return;
   }
 
+  if (decision.roundsExhausted) {
+    const msg = `Factory halted: this pull request has used its ${MAX_FIX_ROUNDS} fix rounds. A person should look at the remaining review comments, then remove \`${LABELS.halted}\` to allow more.`;
+    summary(msg);
+    if (gh && threadNumber) await execute(gh, [
+      { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+      { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', MAX_FIX_ROUNDS)}` },
+    ]);
+    setOutput('wake', []);
+    setOutput('count', '0');
+    return;
+  }
+
   if (!decision.wake.length) {
     summary(`No agent woken: ${decision.ignore}`);
     // A refusal a human caused and needs to fix (an approval the factory cannot act on) is said on the thread.
@@ -106,21 +118,29 @@ async function cmdRoute(a) {
   const senderIsHuman = classifySender(payload.sender) === 'human';
   const dispatchHop = event === 'repository_dispatch' ? Number(payload.client_payload?.hop ?? 0) : undefined;
   const texts = !senderIsHuman && dispatchHop === undefined && threadNumber && gh ? await threadTexts(gh, threadNumber) : [];
-  const hop = nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
+  // A blocking review starts a fix round: the round count goes up and the hop count restarts at 1, so a
+  // PR is capped at MAX_FIX_ROUNDS rounds rather than at five steps in all.
+  const isFix = event === 'repository_dispatch' && payload.action === 'review.changes';
+  const rawRound = event === 'repository_dispatch' ? Number(payload.client_payload?.round ?? 0) : undefined;
+  // A malformed round (NaN, negative, fractional) counts as 0 rather than poisoning the cap.
+  const dispatchRound = rawRound === undefined ? undefined : Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : 0;
+  const inRound = senderIsHuman ? 0 : dispatchRound ?? (threadNumber && gh ? latestRound(texts.length ? texts : await threadTexts(gh, threadNumber)) : 0);
+  const round = isFix ? inRound + 1 : inRound;
+  const hop = isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
 
   if (hop === null) {
     const msg = `Factory halted: this chain has run ${MAX_HOPS} agent steps without a human. Remove \`${LABELS.halted}\` and act to restart it.`;
     summary(msg);
     if (gh && threadNumber) await execute(gh, [
       { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
-      { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory')}` },
+      { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', round)}` },
     ]);
     setOutput('wake', []);
     setOutput('count', '0');
     return;
   }
 
-  let wake = decision.wake.map((w) => ({ ...w, hop, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
+  let wake = decision.wake.map((w) => ({ ...w, hop, round, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
   if (approving && spec?.brief) {
     // Pin what the human approved. Later runs on this issue and its PRs verify against this comment.
     const contract = { brief: { id: spec.brief.id, sha256: spec.brief.sha256 }, plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null };
@@ -453,7 +473,7 @@ async function cmdApply(a) {
   const outDir = dirname(resultPath) || '.';
   const dry = Boolean(a['dry-run']);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
-  const ctxBase = { hop: w.hop, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
+  const ctxBase = { hop: w.hop, round: w.round ?? 0, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
 
   const stopFile = join(outDir, 'stop.json');
   if (!existsSync(resultPath) && existsSync(stopFile)) {
@@ -549,7 +569,11 @@ async function cmdDispatch(a) {
   if (!Number.isInteger(payload.hop)) {
     // A CI failure on an agent's push continues that chain's hop count; a human's push starts at 0.
     const actor = a.actor ? { login: String(a.actor), type: String(a.actor).endsWith('[bot]') ? 'Bot' : 'User' } : null;
-    if (a.thread && actor && classifySender(actor) !== 'human') payload.hop = latestHop(await threadTexts(gh, Number(a.thread)));
+    if (a.thread && actor && classifySender(actor) !== 'human') {
+      const texts = await threadTexts(gh, Number(a.thread));
+      payload.hop = latestHop(texts);
+      if (!Number.isInteger(payload.round)) payload.round = latestRound(texts);
+    }
     else payload.hop = Number(process.env.SKID_FACTORY_HOP ?? 0);
   }
   await execute(gh, [{ op: 'dispatch', type: a.type, payload }]);
