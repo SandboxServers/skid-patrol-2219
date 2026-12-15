@@ -13,6 +13,7 @@
 #include "SkidPawn.h"
 #include "SkidPracticeDrone.h"
 #include "SkidWeaponHeat.h"
+#include "UObject/UnrealType.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -59,11 +60,16 @@ namespace
 		}
 	};
 
-	bool StartFireWorld(FSkidGameWorld& W)
+	bool StartFireWorldAt(FSkidGameWorld& W, float StartZ)
 	{
 		W.SpawnFloor();
-		W.SpawnPlayerStart(FVector(0.f, 0.f, FireStartZ));
+		W.SpawnPlayerStart(FVector(0.f, 0.f, StartZ));
 		return W.Start();
+	}
+
+	bool StartFireWorld(FSkidGameWorld& W)
+	{
+		return StartFireWorldAt(W, FireStartZ);
 	}
 
 	int32 CountDrones(UWorld* World)
@@ -138,6 +144,62 @@ bool FSkidFireFeedbackDistinct::RunTest(const FString& Parameters)
 	TestEqual(TEXT("one destroyed event"), Tally.Destroyed, 1);
 	TestTrue(TEXT("at least one overheat over the kill"), Tally.Overheat >= 1);
 	TestTrue(FString::Printf(TEXT("at least 30 shots (%d)"), Tally.ShotFired), Tally.ShotFired >= 30);
+	TestEqual(TEXT("one ShotFired per accepted shot"), Tally.ShotFired, Combat->GetShotCount());
+	TestEqual(TEXT("one WeaponReady for each Overheat"), Tally.WeaponReady, Tally.Overheat);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidFireDroneRegisteredAsTarget, "SkidPatrol.Game.Fire.DroneRegisteredAsTarget", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidFireDroneRegisteredAsTarget::RunTest(const FString& Parameters)
+{
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartFireWorld(W)))
+	{
+		return false;
+	}
+	USkidCombatComponent* Combat = W.Controller->GetCombat();
+	ASkidPracticeDrone* Drone = FindDrone(W.World);
+	if (!TestNotNull(TEXT("combat component"), Combat) || !TestNotNull(TEXT("drone"), Drone))
+	{
+		return false;
+	}
+
+	// One tick of fire is one hit (shield 112). Five and a half quiet seconds later the shield has regenerated past
+	// 112 only if the combat component steps this drone. A drone with no registered target never regenerates.
+	W.SetKey(EKeys::SpaceBar, true);
+	W.Tick(1);
+	W.SetKey(EKeys::SpaceBar, false);
+	W.Tick(330);
+	TestTrue(FString::Printf(TEXT("the drone regenerated its shield (%.2f)"), Drone->GetDamageState().Shield), Drone->GetDamageState().Shield > 112.5f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidFireDronePlacedAtLiftedHover, "SkidPatrol.Game.Fire.DronePlacedAtLiftedHover", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidFireDronePlacedAtLiftedHover::RunTest(const FString& Parameters)
+{
+	// A PlayerStart at Z 30 over a floor at Z 0 is too low, so the hover plane is lifted above the start. The drone
+	// must follow the lifted plane, or the shot line would pass under its collision sphere.
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartFireWorldAt(W, 30.f)))
+	{
+		return false;
+	}
+	ASkidPawn* Skid = Cast<ASkidPawn>(W.Controller->GetPawn());
+	ASkidPracticeDrone* Drone = FindDrone(W.World);
+	if (!TestNotNull(TEXT("skid"), Skid) || !TestNotNull(TEXT("drone"), Drone))
+	{
+		return false;
+	}
+	const USkidHoverMovementComponent* Move = Skid->GetSkidMovement();
+	TestTrue(TEXT("the hover plane was lifted above the start"), Move->IsHoverPlaneCaptured() && Move->GetHoverZ() > 31.f);
+	TestNearlyEqual(TEXT("drone sits at the lifted hover height"), static_cast<float>(Drone->GetActorLocation().Z), Move->GetHoverZ(), 1.f);
+
+	// A shot from the lifted skid must land on the drone.
+	W.SetKey(EKeys::SpaceBar, true);
+	W.Tick(1);
+	W.SetKey(EKeys::SpaceBar, false);
+	W.Tick(1);
+	TestTrue(TEXT("a shot from the lifted skid hits the drone"), Drone->GetDamageState().Shield < Drone->GetDamageSpec().MaxShield);
 	return true;
 }
 
@@ -231,6 +293,29 @@ bool FSkidFireResetClearsAll::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("reset restores drone shield"), Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield, 1e-3f);
 	TestNearlyEqual(TEXT("reset restores drone armour"), Drone->GetDamageState().Armour, Drone->GetDamageSpec().MaxArmour, 1e-3f);
 	TestEqual(TEXT("still one drone after reset"), CountDrones(W.World), 1);
+
+	// Ten rounds of fire and reset leave one drone, one weapon state and one combat component.
+	for (int32 Round = 0; Round < 10; ++Round)
+	{
+		W.SetKey(EKeys::SpaceBar, true);
+		W.Tick(12);
+		W.SetKey(EKeys::SpaceBar, false);
+		W.Tick(1);
+		W.SetKey(EKeys::R, true);
+		W.Tick(1);
+		W.SetKey(EKeys::R, false);
+		W.Tick(1);
+	}
+	TestEqual(TEXT("ten resets: one drone"), CountDrones(W.World), 1);
+	TestNearlyEqual(TEXT("ten resets: heat cleared"), Combat->GetHeat().Heat, 0.f, 1e-3f);
+	TestFalse(TEXT("ten resets: not overheated"), Combat->GetHeat().bOverheated);
+	TestNearlyEqual(TEXT("ten resets: shield full"), Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield, 1e-3f);
+	TestFalse(TEXT("ten resets: drone not destroyed"), Drone->IsDestroyed());
+	TestFalse(TEXT("ten resets: no live visuals"), Drone->HasLiveVisuals());
+
+	TArray<USkidCombatComponent*> Combats;
+	W.Controller->GetPawn()->GetComponents(Combats);
+	TestEqual(TEXT("ten resets: one combat component on the pawn"), Combats.Num(), 1);
 	return true;
 }
 
@@ -327,6 +412,18 @@ bool FSkidFireHudReadsLiveState::RunTest(const FString& Parameters)
 
 	const float ShieldFill = ASkidPatrolHUD::FillFraction(Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield);
 	TestTrue(FString::Printf(TEXT("drone shield bar drops after hits (%.3f)"), ShieldFill), ShieldFill < 1.f);
+
+	// The HUD keeps no copy of heat or damage: no property of the HUD class holds either struct.
+	bool bMirrored = false;
+	for (TFieldIterator<FStructProperty> It(ASkidPatrolHUD::StaticClass()); It; ++It)
+	{
+		const FString StructName = It->Struct ? It->Struct->GetName() : FString();
+		if (StructName.Contains(TEXT("SkidWeaponHeat")) || StructName.Contains(TEXT("SkidDamageState")))
+		{
+			bMirrored = true;
+		}
+	}
+	TestFalse(TEXT("the HUD holds no mirrored heat or damage struct"), bMirrored);
 	return true;
 }
 

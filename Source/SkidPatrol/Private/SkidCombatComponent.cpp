@@ -99,6 +99,22 @@ void USkidCombatComponent::HandleFixedStep(float StepSeconds, int64 StepIndex)
 {
 	++StepsSeen;
 
+	// Fallback placement: a drone spawned before the skid's hover plane was known sits at the PlayerStart height until
+	// the first step that knows the plane. It is placed before this step's shot, so the shot meets it.
+	if (StepSource.IsValid() && StepSource->IsHoverPlaneCaptured())
+	{
+		for (const TWeakObjectPtr<ASkidPracticeDrone>& Target : Targets)
+		{
+			if (ASkidPracticeDrone* Drone = Target.Get())
+			{
+				if (!Drone->IsPlacedAtHover())
+				{
+					Drone->PlaceAtHover(StepSource->GetHoverZ());
+				}
+			}
+		}
+	}
+
 	// The tap latch counts on the first step of a frame only; later steps in that frame see the held state.
 	const bool bFirstOfFrame = bFirstStepPending;
 	bFirstStepPending = false;

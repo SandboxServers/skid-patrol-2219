@@ -78,8 +78,11 @@ public:
 	/** The spec the model is using. The HUD and tests read this, never DamageSpec directly. */
 	const FSkidDamageSpec& GetDamageSpec() const { return Model.Spec; }
 
-	/** Moves the drone to the skid's hover height, keeping its X and Y. */
+	/** Moves the drone to the skid's hover height, keeping its X and Y. Marks the drone placed. */
 	void PlaceAtHover(float HoverZ);
+
+	/** True once PlaceAtHover has run for this drone. Used to place a drone spawned before the hover plane was known. */
+	bool IsPlacedAtHover() const { return bPlacedAtHover; }
 
 private:
 	void ApplyVisibility();
@@ -119,4 +122,5 @@ private:
 	FLinearColor FlashColor = FLinearColor::White;
 	FVector2D KickDirection = FVector2D(1.f, 0.f);
 	float KickOffsetCm = 0.f;
+	bool bPlacedAtHover = false;
 };

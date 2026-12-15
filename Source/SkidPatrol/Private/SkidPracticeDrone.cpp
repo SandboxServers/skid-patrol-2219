@@ -171,6 +171,7 @@ void ASkidPracticeDrone::PlaceAtHover(float HoverZ)
 {
 	const FVector Here = GetActorLocation();
 	SetActorLocation(FVector(Here.X, Here.Y, HoverZ));
+	bPlacedAtHover = true;
 }
 
 void ASkidPracticeDrone::ResetDrone()
