@@ -25,14 +25,15 @@ namespace
 		return W.Start();
 	}
 
-	/** Eight bindings, one each, and exactly one mapping context active. */
+	/** Nine actions, one binding each (fire has two: value plus Started), and exactly one mapping context active. */
 	bool BindingsIntact(FAutomationTestBase& Test, const ASkidPatrolPlayerController& PC, const TCHAR* Stage)
 	{
 		const TArray<UInputAction*> Actions = PC.GetSkidActions();
-		bool bOk = Test.TestEqual(FString::Printf(TEXT("%s: eight skid actions"), Stage), Actions.Num(), 8);
+		bool bOk = Test.TestEqual(FString::Printf(TEXT("%s: nine skid actions"), Stage), Actions.Num(), 9);
 		for (const UInputAction* Action : Actions)
 		{
-			bOk &= Test.TestEqual(FString::Printf(TEXT("%s: one binding per action"), Stage), PC.CountBindingsFor(Action), 1);
+			const int32 Expected = Action == PC.GetFireAction() ? 2 : 1;
+			bOk &= Test.TestEqual(FString::Printf(TEXT("%s: expected bindings per action"), Stage), PC.CountBindingsFor(Action), Expected);
 		}
 		bOk &= Test.TestEqual(FString::Printf(TEXT("%s: one mapping context active"), Stage), PC.CountActiveMappingContexts(), 1);
 		return bOk;

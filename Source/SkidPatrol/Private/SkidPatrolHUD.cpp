@@ -5,6 +5,9 @@
 #include "SkidPatrolPlayerController.h"
 #include "SkidPawn.h"
 #include "SkidHoverMovementComponent.h"
+#include "SkidCombatComponent.h"
+#include "SkidPracticeDrone.h"
+#include "SkidCombatFeedbackPresenter.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -69,6 +72,120 @@ void ASkidPatrolHUD::DrawHUD()
 	DrawShadowed(Canvas, Hint, FVector2D((Canvas->ClipX - HintW) * 0.5f, Canvas->ClipY - Margin - HintH), FLinearColor::White, Font, Scale);
 
 	DrawAimReticle(PC, Scale);
+	DrawWeaponHeat(PC, Scale, Font);
+	DrawDroneBars(PC, Scale, Font);
+}
+
+void ASkidPatrolHUD::DrawWeaponHeat(ASkidPatrolPlayerController* PC, float Scale, UFont* Font)
+{
+	const USkidCombatComponent* Combat = PC ? PC->GetCombat() : nullptr;
+	if (!Combat)
+	{
+		return;
+	}
+	const FSkidWeaponSpec& Spec = Combat->GetSpec();
+	const FSkidWeaponHeat& Heat = Combat->GetHeat();
+
+	const float Width = 280.f * Scale;
+	const float Height = 14.f * Scale;
+	const float X = BaseMargin * Scale;
+	const float Y = Canvas->ClipY - BaseMargin * Scale - Height;
+
+	const FLinearColor Track(0.1f, 0.1f, 0.12f, 0.8f);
+	const FLinearColor FillColor = Heat.bOverheated ? FLinearColor(1.f, 0.35f, 0.1f) : FLinearColor(0.2f, 0.9f, 1.f);
+	const FLinearColor FrameColor = Heat.bOverheated ? FLinearColor(1.f, 0.6f, 0.2f) : FLinearColor(0.5f, 0.5f, 0.5f);
+	DrawRect(Track, X, Y, Width, Height);
+	DrawRect(FillColor, X, Y, Width * HeatFill(Heat, Spec), Height);
+
+	// Presentation pulses from the feedback presenter: a flash on overheat, a tick when the lock clears.
+	const USkidCombatFeedbackPresenter* Presenter = PC->GetPawn() ? PC->GetPawn()->FindComponentByClass<USkidCombatFeedbackPresenter>() : nullptr;
+	if (Presenter && Presenter->GetOverheatFlashSeconds() > 0.f)
+	{
+		DrawRect(FLinearColor(1.f, 0.9f, 0.6f, 0.6f), X, Y, Width, Height);
+	}
+
+	// The lock clears when the bar drops to this notch.
+	const float NotchX = X + Width * RestartNotch(Spec);
+	DrawLine(NotchX, Y, NotchX, Y + Height, FLinearColor::White, 1.f);
+
+	if (Presenter && Presenter->GetReadyTickSeconds() > 0.f)
+	{
+		const float TickX = X + Width + 2.f * Scale;
+		DrawLine(TickX, Y - 3.f * Scale, TickX, Y + Height + 3.f * Scale, FLinearColor::White, 2.f * Scale);
+	}
+
+	// A locked weapon gets a second frame outside the first.
+	auto Frame = [this](float FX, float FY, float FW, float FH, const FLinearColor& Color)
+	{
+		DrawLine(FX, FY, FX + FW, FY, Color, 1.f);
+		DrawLine(FX, FY + FH, FX + FW, FY + FH, Color, 1.f);
+		DrawLine(FX, FY, FX, FY + FH, Color, 1.f);
+		DrawLine(FX + FW, FY, FX + FW, FY + FH, Color, 1.f);
+	};
+	Frame(X, Y, Width, Height, FrameColor);
+	if (Heat.bOverheated)
+	{
+		const float Pad = 3.f * Scale;
+		Frame(X - Pad, Y - Pad, Width + 2.f * Pad, Height + 2.f * Pad, FrameColor);
+	}
+
+	const FString Text = FormatOverheat(Heat.bOverheated, Heat.GetReadyInSeconds(Spec));
+	if (!Text.IsEmpty())
+	{
+		DrawShadowed(Canvas, Text, FVector2D(X, Y - 26.f * Scale), FrameColor, Font, Scale);
+	}
+}
+
+void ASkidPatrolHUD::DrawDroneBars(ASkidPatrolPlayerController* PC, float Scale, UFont* Font)
+{
+	const ASkidPatrolGameMode* Mode = EffectiveGameMode(this);
+	const ASkidPracticeDrone* Drone = Mode ? Mode->GetPracticeDrone() : nullptr;
+	if (!PC || !Drone)
+	{
+		return;
+	}
+
+	const FString Status = DroneStatusText(Drone->GetWreckSecondsRemaining());
+	if (!Status.IsEmpty())
+	{
+		float TextW = 0.f;
+		float TextH = 0.f;
+		Canvas->TextSize(Font, Status, TextW, TextH, Scale, Scale);
+		DrawShadowed(Canvas, Status, FVector2D((Canvas->ClipX - TextW) * 0.5f, BaseMargin * Scale * 3.f), FLinearColor(1.f, 0.6f, 0.2f), Font, Scale);
+	}
+
+	// Bars float above the drone while it is alive.
+	if (Drone->IsDestroyed())
+	{
+		return;
+	}
+	FVector2D Anchor = FVector2D::ZeroVector;
+	if (!PC->ProjectWorldLocationToScreen(Drone->GetActorLocation() + FVector(0.f, 0.f, 150.f), Anchor, false))
+	{
+		return;
+	}
+
+	const FSkidDamageState& State = Drone->GetDamageState();
+	const FSkidDamageSpec& Spec = Drone->GetDamageSpec();
+	const float W = 160.f * Scale;
+	const float H = 6.f * Scale;
+	const float X = Anchor.X - W * 0.5f;
+	const float ShieldY = Anchor.Y;
+	const float ArmourY = Anchor.Y + H + 3.f * Scale;
+	const FLinearColor Track(0.1f, 0.1f, 0.12f, 0.8f);
+
+	DrawRect(Track, X, ShieldY, W, H);
+	DrawRect(FLinearColor(0.4f, 0.9f, 1.f), X, ShieldY, W * FillFraction(State.Shield, Spec.MaxShield), H);
+	DrawRect(Track, X, ArmourY, W, H);
+	const float ArmourFill = FillFraction(State.Armour, Spec.MaxArmour);
+	DrawRect(FLinearColor(0.95f, 0.6f, 0.2f), X, ArmourY, W * ArmourFill, H);
+
+	// A break mark on the armour bar once it has taken damage.
+	if (State.Armour < Spec.MaxArmour)
+	{
+		const float BreakX = X + W * ArmourFill;
+		DrawLine(BreakX - 3.f * Scale, ArmourY + H + 2.f * Scale, BreakX + 3.f * Scale, ArmourY - 2.f * Scale, FLinearColor(1.f, 0.6f, 0.2f), 1.f);
+	}
 }
 
 void ASkidPatrolHUD::DrawAimReticle(ASkidPatrolPlayerController* PC, float Scale)
@@ -145,9 +262,44 @@ FString ASkidPatrolHUD::ControlsHintFor(ESkidControlScheme Scheme)
 {
 	if (Scheme == ESkidControlScheme::Classic)
 	{
-		return TEXT("W/S thrust·reverse   A/D turn   Shift boost-drift   Tab scheme   R reset   Esc quit");
+		return TEXT("W/S thrust·reverse   A/D turn   Shift boost-drift   Space fire   Tab scheme   R reset   Esc quit");
 	}
-	return TEXT("WASD move   Mouse/RS aim   Shift boost-drift   Tab scheme   R reset   Esc quit");
+	return TEXT("WASD move   Mouse/RS aim   Shift boost-drift   Space fire   Tab scheme   R reset   Esc quit");
+}
+
+float ASkidPatrolHUD::FillFraction(float Value, float Max)
+{
+	if (Max <= 0.f)
+	{
+		return 0.f;
+	}
+	return FMath::Clamp(Value / Max, 0.f, 1.f);
+}
+
+float ASkidPatrolHUD::HeatFill(const FSkidWeaponHeat& Heat, const FSkidWeaponSpec& Spec)
+{
+	return FillFraction(Heat.Heat, Spec.Sanitized().MaxHeat);
+}
+
+float ASkidPatrolHUD::RestartNotch(const FSkidWeaponSpec& Spec)
+{
+	return Spec.Sanitized().RestartFraction;
+}
+
+FString ASkidPatrolHUD::FormatOverheat(bool bOverheated, float ReadyInSeconds)
+{
+	if (!bOverheated || ReadyInSeconds <= 0.f)
+	{
+		return FString();
+	}
+	// Round up to the tenth. The small guard stops an exact tenth such as 1.2 s from reading as 1.3 s.
+	const int32 Tenths = FMath::Max(1, FMath::CeilToInt(ReadyInSeconds * 10.f - 0.001f));
+	return FString::Printf(TEXT("OVERHEAT  READY IN %d.%d s"), Tenths / 10, Tenths % 10);
+}
+
+FString ASkidPatrolHUD::DroneStatusText(float WreckSecondsRemaining)
+{
+	return WreckSecondsRemaining > 0.f ? TEXT("DRONE DOWN") : FString();
 }
 
 const ASkidPatrolPlayerController* ASkidPatrolHUD::OwnerController() const

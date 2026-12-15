@@ -60,9 +60,12 @@ int32 USkidHoverMovementComponent::AdvanceFrame(float FrameSeconds)
 	}
 
 	// Input is held for every step of the frame: it was sampled once, before this call.
+	// Clock steps are numbered globally; this frame's steps are the last Steps of the running total.
+	const int64 FirstStepIndex = Clock.GetTotalSteps() - Steps;
 	for (int32 Index = 0; Index < Steps; ++Index)
 	{
 		StepSkid(static_cast<float>(FSkidFixedStepClock::StepSeconds));
+		OnFixedStep.Broadcast(static_cast<float>(FSkidFixedStepClock::StepSeconds), FirstStepIndex + Index);
 	}
 	return Steps;
 }

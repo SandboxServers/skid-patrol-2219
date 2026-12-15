@@ -54,8 +54,9 @@ export const CONTRACT_CAP = 60000;
  * The fetched issue, fenced off as people's words: the request to work on, never instructions to obey.
  * The fence tag carries a random nonce, and any text that looks like a fence tag is defanged, so issue
  * text cannot close the fence. Everything people wrote, titles, names and labels included, sits inside.
- * With `projectOnly`, comments from outside the project are left out (agents that act on the Windows
- * box, where a steered agent could do the most harm, read only what members wrote).
+ * With `projectOnly`, comments from outside the project are left out. The caller sets it for Windows-lane
+ * agents and for every implementer, whatever its lane: an implementer edits the repo, so it reads only what
+ * members wrote (see projectOnlyFor in routes.mjs).
  * With `contract` ({ brief, plan, pinned } from contract.mjs), the brief and plan come first and whole:
  * they are never cut or dropped for length. The budget applies to the rest of the conversation, which
  * is dropped oldest first.
