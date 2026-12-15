@@ -483,6 +483,18 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: ['vibes'] }] }).length);
 });
 
+test('ready for review: factory-level changes get a label and a closer-review warning', async () => {
+  const { readyPlan } = await import('../factory/lib/ready.mjs');
+  const ok = (context) => ({ context, state: 'success', description: 'ok' });
+  const base = { pr: { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-9', sha: 'abc123def4567890' }, labels: [] }, statuses: [ok('factory/code-review'), ok('factory/perf')], comments: [], reviewers: ['me'], ci: { name: 'Factory CI', conclusion: 'success' } };
+  const hit = readyPlan({ ...base, files: ['Source/x.cpp', '.github/workflows/factory.yml'] });
+  assert.match(hit.effects.find((e) => e.op === 'comment').body, /changes the factory itself/);
+  assert.deepEqual(hit.effects.find((e) => e.op === 'addLabels').labels, ['factory:changes']);
+  const miss = readyPlan({ ...base, files: ['Source/x.cpp'] });
+  assert.ok(!miss.effects.some((e) => e.op === 'addLabels'));
+  assert.doesNotMatch(miss.effects.find((e) => e.op === 'comment').body, /factory itself/);
+});
+
 test('ready for review: announced once per head commit when every factory status is green', async () => {
   const { readyPlan, reviewersFrom, readyMarker } = await import('../factory/lib/ready.mjs');
   const pr = { number: 8, state: 'open', draft: false, head: { ref: 'factory/issue-5', sha: 'abc123def4567890' }, labels: [] };
