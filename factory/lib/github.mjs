@@ -1,6 +1,7 @@
 // Tiny GitHub REST client (Node 22 fetch, no dependencies) and the effect executor.
 
 import { execFileSync } from 'node:child_process';
+import { recordNits } from './nits.mjs';
 import { AMEND_ROLES } from './config.mjs';
 import { amendCandidate } from './contract.mjs';
 
@@ -145,12 +146,14 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           if (!open) throw err;
           e.result = open;
           await gh.req('POST', `/repos/{repo}/issues/${open.number}/comments`, { body: e.body });
-          await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${open.number} updated.` });
+          if (e.issue) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${open.number} updated.` });
           break;
         }
-        await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
+        if (e.issue) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
         break;
       }
+      case 'recordNits':
+        e.result = await recordNits(gh, e.items); break;
       case 'review':
         try {
           await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: e.body, comments: e.comments });

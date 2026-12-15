@@ -18,7 +18,9 @@ import { createHash } from 'node:crypto';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
-import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
+import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
+import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, resolveAmendPermissions } from './lib/github.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
@@ -93,7 +95,10 @@ async function cmdRoute(a) {
   const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
   // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
   if (gh) await finalizeOnClose(gh, event, payload);
-  const decision = route(event, payload, { files, pr, spec, amend });
+  if (gh) await settleSweep(gh, event, payload);
+  // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
+  const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
+  const decision = route(event, payload, { files, pr, spec, amend, nits });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -189,6 +194,34 @@ async function cmdRoute(a) {
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+}
+
+/** The open items of the bulk-fix issue, for the nit-sweeper's routing; undefined when there is no issue yet. */
+async function openNits(gh) {
+  const issue = await findNitsIssue(gh);
+  if (!issue) return undefined;
+  return { number: issue.number, open: readNits(issue.body).items.filter((i) => !i.checked) };
+}
+
+/** The number of the bulk-fix issue, or undefined. A read that fails must not fail the review that asked. */
+async function nitsNumber(gh) {
+  try { return (await findNitsIssue(gh))?.number; } catch (e) { console.error(`bulk-fix issue not read: ${e.message}`); return undefined; }
+}
+
+/**
+ * A merged nit-sweeper pull request ticks the items it fixed on the bulk-fix issue. The branch must be
+ * this repository's own, since a fork's pull request body is not ours to trust.
+ */
+async function settleSweep(gh, event, payload) {
+  const pr = payload.pull_request;
+  if (event !== 'pull_request' || payload.action !== 'closed' || !pr?.merged || !/^factory\/nits-/.test(pr.head?.ref ?? '')) return;
+  if (pr.head?.repo?.full_name !== payload.repository?.full_name) return;
+  const keys = fixedIds(pr.body);
+  if (!keys.length) return;
+  try {
+    const r = await settleNits(gh, keys, pr.number);
+    summary(r ? `ticked ${keys.length} item(s) on the bulk-fix issue #${r.number}` : 'no bulk-fix issue to tick');
+  } catch (e) { console.error(`nits not ticked: ${e.message}`); }
 }
 
 /**
@@ -547,6 +580,21 @@ async function cmdFinish(a) {
   await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
 }
 
+/** The reviewers whose findings can be non-blocking nits for the bulk-fix issue. */
+const REVIEWERS_WITH_NITS = new Set(['code-reviewer', 'originality-reviewer']);
+
+/**
+ * The scorecard's review counts: blocking, nits, demoted and each blocking reason, as the policy judged
+ * them. Written beside the run's telemetry, so the scorecard can total them with the rest of the run.
+ */
+function recordFindings(outDir, agent, result) {
+  const f = join(outDir, 'run.json');
+  if (!existsSync(f)) return;
+  const list = agent === 'code-reviewer' ? result.comments : result.findings;
+  const findings = findingCounts(judgeFindings(list ?? [], agent));
+  writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
+}
+
 async function cmdApply(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -574,10 +622,12 @@ async function cmdApply(a) {
   // pushed.json is written by `push` in this job when it pushed the agent's commits.
   const pushedFile = join(outDir, 'pushed.json');
   const pushed = existsSync(pushedFile) ? readJson(pushedFile) : null;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: dry ? undefined : Boolean(pushed) });
+  const gh = dry ? null : client();
+  // A review says where its nits went: the bulk-fix issue's number, when it exists yet.
+  const nitsIssue = gh && REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: dry ? undefined : Boolean(pushed) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-  const gh = client();
   const stale = await staleReason(gh, w.subject, pushed?.sha);
   if (stale) {
     summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
@@ -585,6 +635,7 @@ async function cmdApply(a) {
     await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
   }
+  if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   await scorecard(gh, w.subject, outDir);
@@ -601,6 +652,9 @@ const git = (args, opts = {}) => {
   return (r.stdout ?? '').trim();
 };
 
+/** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
+const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
+
 /** Agent job: package the agent's commits (only what origin lacks) for the trusted apply job. */
 function cmdBundle(a) {
   const w = parseWake(a);
@@ -613,6 +667,12 @@ function cmdBundle(a) {
   if (!plan) { summary(`${agent}: nothing to push`); return; }
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  if (agent === 'nit-sweeper') {
+    // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
+    const touched = git(['log', '--name-only', '--format=', `refs/heads/${plan.local}`, '--not', '--remotes=origin']).split('\n').filter(Boolean);
+    const refused = [...new Set(touched.filter((f) => SWEEP_REFUSED.some((re) => re.test(f))))];
+    if (refused.length) throw new Error(`nit-sweeper may not change ${refused.join(', ')}: story data and binary assets are not swept`);
+  }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
 }
@@ -635,7 +695,7 @@ async function cmdPush(a) {
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
   // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
-  const fastForwardOnly = plan.local === plan.remote && w.subject?.type === 'pr';
+  const fastForwardOnly = plan.local === plan.remote && pushMode(agent, w.subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
   const sha = git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));

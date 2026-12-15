@@ -44,7 +44,31 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+| weekly schedule or manual `workflow_dispatch` of `factory.yml`, while the `factory:nits` issue has open items | nit-sweeper, one run per area group (at most six; a group touching `Source/` runs on the Windows lane so it can compile) | hosted, or Windows |
 | `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
+
+## What blocks a PR
+
+A finding blocks a pull request only when it names one of four reasons. Anything else is a nit, and nits never hold a PR.
+
+| Reason | Blocks when |
+|---|---|
+| `breaks-build-or-criteria` | the build fails, or an acceptance criterion or the brief is not met |
+| `correctness-bug` | the behaviour is wrong and the reviewer can reproduce it; the failing case is the evidence, and without it the finding is a nit |
+| `breaks-repo-rule` | it breaks a written rule in `CLAUDE.md`, `.claude/rules/` or the factory docs; the reviewer names the rule |
+| `hard-to-reverse` | it is costly to undo once merged: a data format, a public API, save files, the Lore asset layout |
+
+The originality reviewer may block on `breaks-repo-rule` only: a denylisted term, a named character, or a beat that copies TD2192's expression. A resemblance that is close in spirit but copies no expression is a nit.
+
+The reviewer proposes and `apply` disposes. A finding is demoted to a nit, and the review says why, when it:
+
+- names no reason, or a reason outside the list for its reviewer ("name the reason or it is a nit");
+- is a `correctness-bug` with no evidence;
+- is marked `ci_covered` (a CI check already fails on it) with no evidence that names the check.
+
+The verdict is recomputed from what survives, so a `changes` verdict with no blocking findings still passes. The policy lives in `factory/lib/policy.mjs`.
+
+Nits are never posted inline. They go to one open issue labelled `factory:nits` (the bulk-fix issue), as a checklist grouped by area. Each item keeps its file, line, rule and the reviewer's text. It is keyed by a hash of path, rule and text, so a nit raised again is merged, not repeated. A weekly run, or a manual `workflow_dispatch`, wakes nit-sweeper. It takes up to six area groups and opens one pull request per group it fixes, on a `factory/nits-` branch, with a `<!-- skid-factory:nits-fixed [...] -->` marker listing the keys it fixed. When that pull request merges, those keys are ticked off the checklist. A sweep that changes Story data or a binary asset is refused when the bundle is made.
 
 ## How code review works
 
@@ -55,7 +79,7 @@ code-reviewer reviews against the spec. For a PR that closes an issue (a closing
 3. **Bug checklist:** crashes, lifetimes, DeltaTime, replication, races.
 4. **Repo rules:** CLAUDE.md, `.claude/rules/`, and factory safety.
 
-It dedupes findings that share a root cause into one comment, tagged with every pass that found it, and returns all relevant findings, blocking or not. A broken contract rule is always blocking, even if a code comment documents it. `apply` merges any comments still left on the same line. The review body carries the contract under a fold, so humans can check what the change was held to.
+It dedupes findings that share a root cause into one comment, tagged with every pass that found it. `apply` then judges each finding against [What blocks a PR](#what-blocks-a-pr) and merges any left on the same line. Only blocking findings are posted inline; nits go to the bulk-fix issue. A broken contract rule is blocking, even if a code comment documents it, since it names the `breaks-build-or-criteria` reason. The review body carries the contract under a fold, so humans can check what the change was held to.
 
 ## Ready for review
 
@@ -140,7 +164,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Issue text is fenced.** `cli.mjs run` fetches the issue for agents woken on one and passes the prompt on stdin. The text goes inside a fence whose tag carries a random per-run nonce, and anything in it that looks like the tag is defanged. Titles, names, labels and other issues' titles sit inside the fence too, and the whole block is capped at 40,000 characters, dropping the oldest comments first.
 - **Windows-lane agents and implementers read only project voices.** Agents on the workstation (implementers, test-engineer, build-doctor, perf-sentinel, release-captain) and every implementer, hosted or not (cpp-implementer, content-builder, story-writer; they can change `factory/` and `.github/`), are woken only by humans with write access or by the factory. Their prompt leaves out comments from anyone who isn't an owner, member, collaborator or the factory bot. Hosted agents that only read or review still see every comment. This narrows, but does not close, the injection path: the agent could still fetch the thread itself. If that isn't enough, the options are to keep an allowlist on that lane or to sandbox the runner.
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
-- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label.
+- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label. `factory:nits` is not on the list: only the factory sets it, on the bulk-fix issue it creates.
 - **One run per thread and agent**: the agent and apply jobs carry `concurrency` keyed on the issue or PR and the agent, so runs of one agent on one thread queue in order. There is no workflow-level group: GitHub keeps only one pending run per group and cancels the others, which dropped the `needs-spec` wake when triage added three labels at once.
 - **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
 
@@ -186,6 +210,7 @@ Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes p
 | perf-sentinel wakes on `check_run` success | Wakes on `workflow_run` of **Factory CI** | Check runs created by Actions do not trigger workflows. |
 | Lore for code and binaries | Binaries in Lore; code and text on GitHub, both in the same folder | The factory uses GitHub as its event bus. Agents can't submit to Lore (it has no write path that goes through `apply`), so content-builder's assets travel in the run artifact and a human submits them. |
 | perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
+| One concurrency group per bulk-fix issue (`factory-nits`) | No shared group. Nits are recorded and settled by read-modify-write on the issue: re-read to check `updated_at`, write, then verify the items are present; three attempts (`factory/lib/nits.mjs`). | GitHub keeps one pending run per group and cancels the rest, so a shared group would drop nits in a burst, the fault the per-thread groups avoid. The window between the verify read and another writer's write is not closed: a nit lost there is not re-filed automatically. |
 
 ## Setting it up
 

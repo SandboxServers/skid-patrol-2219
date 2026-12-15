@@ -374,7 +374,7 @@ test('SkidPatrol.Factory.Review.UnmetAmendmentBlocks: a blocking amendment findi
   const fx = planEffects('code-reviewer', {
     verdict: 'changes', summary_markdown: 'S',
     contract: [{ rule: 'Amendment 123456 keeps the drone slow', source: 'amendment 123456' }],
-    comments: [{ path: 'Source/Drone.cpp', line: 12, body: 'Speed is unchanged, so amendment 123456 is not met.', blocking: true, lenses: ['contract'] }],
+    comments: [{ path: 'Source/Drone.cpp', line: 12, body: 'Speed is unchanged, so amendment 123456 is not met.', severity: 'blocking', blocking_reason: 'breaks-build-or-criteria', lenses: ['contract'] }],
   }, ctx);
   const review = fx.find((f) => f.op === 'review');
   assert.equal(review.event, 'REQUEST_CHANGES');

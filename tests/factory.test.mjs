@@ -269,7 +269,7 @@ test('perfReport writes the routine result without a model', () => {
 
 test('a blocking review on a factory branch dispatches review.changes; a human branch does not', () => {
   const ctx = (headRef) => ({ hop: 2, subject: { type: 'pr', number: 9, headRef, headSha: 'sha9' } });
-  const cr = { verdict: 'changes', summary_markdown: 'S', comments: [{ path: 'a.cpp', line: 3, body: 'leak', blocking: true }, { path: 'b.cpp', line: 1, body: 'nit', blocking: false }] };
+  const cr = { verdict: 'changes', summary_markdown: 'S', comments: [{ path: 'a.cpp', line: 3, body: 'leak', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }, { path: 'b.cpp', line: 1, body: 'nit', severity: 'nit', blocking_reason: null }] };
   const d = planEffects('code-reviewer', cr, ctx('factory/issue-9')).find((f) => f.op === 'dispatch');
   assert.equal(d.type, 'review.changes');
   assert.deepEqual({ pr: d.payload.pr, head_ref: d.payload.head_ref, hop: d.payload.hop, reviewer: d.payload.reviewer }, { pr: 9, head_ref: 'factory/issue-9', hop: 2, reviewer: 'code-reviewer' });
@@ -277,7 +277,7 @@ test('a blocking review on a factory branch dispatches review.changes; a human b
   assert.equal(planEffects('code-reviewer', cr, ctx('steve/feature')).some((f) => f.op === 'dispatch'), false);
   const pass = { verdict: 'pass', summary_markdown: 'S', comments: [] };
   assert.equal(planEffects('code-reviewer', pass, ctx('factory/issue-9')).some((f) => f.op === 'dispatch'), false);
-  const orig = { verdict: 'block', summary_markdown: 'S', findings: [{ path: 'Content/Data/Story/D.csv', line: 2, too_close_to: 'x', why: 'y', suggestion: 'z' }] };
+  const orig = { verdict: 'block', summary_markdown: 'S', findings: [{ path: 'Content/Data/Story/D.csv', line: 2, too_close_to: 'x', why: 'y', suggestion: 'z', severity: 'blocking', blocking_reason: 'breaks-repo-rule' }] };
   assert.equal(planEffects('originality-reviewer', orig, ctx('factory/issue-9')).find((f) => f.op === 'dispatch').payload.reviewer, 'originality-reviewer');
   const over = planEffects('perf-sentinel', { within_budget: false, frame_ms: 9, budget_ms: 8, report_markdown: 'r' }, { ...ctx('factory/issue-9'), perf: { status: 'ok', sha: 'sha9', budget_ms: 8, frame: { p95: 9 } } });
   assert.equal(over.find((f) => f.op === 'dispatch').payload.reviewer, 'perf-sentinel');
@@ -360,7 +360,7 @@ test('finishRun keeps the transcript out of the result folder, and keeps it on a
 
 test('review.changes payload is capped', () => {
   const ctx = { hop: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } };
-  const comments = Array.from({ length: 40 }, (_, i) => ({ path: `${'p'.repeat(400)}${i}`, line: i, body: 'b'.repeat(2000), blocking: true }));
+  const comments = Array.from({ length: 40 }, (_, i) => ({ path: `${'p'.repeat(400)}${i}`, line: i, body: 'b'.repeat(2000), severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }));
   const d = planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 'S', comments }, ctx).find((f) => f.op === 'dispatch');
   assert.equal(d.payload.comments.length, 25);
   assert.ok(d.payload.comments.every((c) => c.path.length <= 300 && c.body.length <= 1500));
@@ -468,19 +468,24 @@ test('code review: four lenses, findings deduped by line, lens tags and the cont
     verdict: 'changes', summary_markdown: 'S',
     contract: [{ rule: 'Armour at zero means destroyed', source: 'brief, Behaviour' }],
     comments: [
-      { path: 'a.h', line: 17, body: 'Zero-armour spec starts alive.', blocking: true, lenses: ['contract'] },
-      { path: 'a.h', line: 17, body: 'zero-armour  spec starts alive.', blocking: false, lenses: ['entry-points'] },
-      { path: 'a.h', line: 17, body: 'Default state is 0/0 yet alive.', blocking: false, lenses: ['entry-points', 'bugs'] },
-      { path: 'a.cpp', line: 3, body: 'Nit worth knowing.', blocking: false, lenses: ['bugs'] },
+      { path: 'a.h', line: 17, body: 'Zero-armour spec starts alive.', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced', lenses: ['contract'] },
+      { path: 'a.h', line: 17, body: 'zero-armour  spec starts alive.', severity: 'nit', blocking_reason: null, lenses: ['entry-points'] },
+      { path: 'a.h', line: 17, body: 'Default state is 0/0 yet alive.', severity: 'nit', blocking_reason: null, lenses: ['entry-points', 'bugs'] },
+      { path: 'a.cpp', line: 3, body: 'Nit worth knowing.', severity: 'nit', blocking_reason: null, lenses: ['bugs'] },
     ],
   };
   const review = planEffects('code-reviewer', out, ctx).find((f) => f.op === 'review');
   assert.equal(review.event, 'REQUEST_CHANGES');
-  assert.equal(review.comments.length, 2, 'same line merged; non-blocking findings still posted');
-  const [merged, nit] = review.comments;
-  assert.match(merged.body, /^\*\*Blocking:\*\* Zero-armour spec starts alive\.\n\n---\n\nDefault state is 0\/0 yet alive\./);
+  assert.equal(review.comments.length, 1, 'same line merged; only the blocking finding is inline');
+  const [merged] = review.comments;
+  assert.match(merged.body, /^\*\*Blocking \(correctness-bug\):\*\* Zero-armour spec starts alive\.\n\n---\n\nDefault state is 0\/0 yet alive\./);
+  assert.match(merged.body, /Evidence:\*\* reproduced/);
   assert.match(merged.body, /Found by: contract, entry points, bug checklist<\/sub>$/);
-  assert.doesNotMatch(nit.body, /Blocking/);
+  assert.doesNotMatch(JSON.stringify(review.comments), /Nit worth knowing/, 'nits never go inline');
+  assert.match(review.body, /1 nit recorded in the bulk-fix issue/);
+  const recorded = planEffects('code-reviewer', out, ctx).find((f) => f.op === 'recordNits');
+  assert.equal(recorded.items.length, 1);
+  assert.equal(recorded.items[0].text, 'Nit worth knowing.');
   assert.match(review.body, /<summary>Contract checked \(1\)<\/summary>[\s\S]*Armour at zero means destroyed <sub>\(brief, Behaviour\)<\/sub>/);
 });
 
@@ -501,7 +506,7 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   const { validate } = await import('../factory/lib/validate.mjs');
   const { readFileSync } = await import('node:fs');
   const schema = JSON.parse(readFileSync(new URL('../factory/schemas/code-reviewer.json', import.meta.url)));
-  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: false, lenses: ['bugs'] }] };
+  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', severity: 'nit', blocking_reason: null, lenses: ['bugs'] }] };
   assert.deepEqual(validate(schema, good), []);
   assert.ok(validate(schema, { ...good, contract: undefined }).length);
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: [] }] }).length);
@@ -647,7 +652,7 @@ test('the round rides on every marker and restarts the hop count budget per roun
   assert.equal(marker(1, 'review-fixer', 3), '<!-- skid-factory:hop=1 agent=review-fixer round=3 -->');
   assert.equal(latestRound(['body', marker(2, 'a', 2), marker(3, 'b')]), 0, 'the latest marker wins');
   assert.equal(latestRound(['body', marker(2, 'a', 2)]), 2);
-  const fx = planEffects('code-reviewer', { verdict: 'block', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'b', blocking: true }] },
+  const fx = planEffects('code-reviewer', { verdict: 'block', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'b', severity: 'blocking', blocking_reason: 'breaks-build-or-criteria' }] },
     { hop: 2, round: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } });
   assert.ok(fx.find((f) => f.op === 'dispatch').payload.round === 2);
   assert.ok(fx.filter((f) => typeof f.body === 'string' && f.body.includes('skid-factory:hop=')).every((f) => /round=2/.test(f.body)));
@@ -742,7 +747,7 @@ test('a passing re-review dismisses that agent\'s earlier changes-requested, and
   const fx = planEffects('code-reviewer', { verdict: 'pass', summary_markdown: 'ok', contract: [], comments: [] }, ctx);
   const d = fx.find((f) => f.op === 'dismissReviews');
   assert.equal(d.agent, 'code-reviewer');
-  assert.equal(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: true }] }, ctx).some((f) => f.op === 'dismissReviews'), false);
+  assert.equal(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, ctx).some((f) => f.op === 'dismissReviews'), false);
   const calls = [];
   const bot = 'skid-factory[bot]';
   const gh = {
@@ -854,10 +859,10 @@ test('comments end with next steps: what is automatic and what needs a person', 
   assert.match(spec('story'), /Needs you:\*\* review the brief, then add `spec:approved` to start story-writer/);
   assert.match(text(planEffects('architect', { module_plan_markdown: 'm', test_plan_markdown: 't' }, { hop: 2, subject: subj })), /Needs you:\*\* review the brief and this plan/);
   const pr = { type: 'pr', number: 9, headRef: 'factory/issue-5', headSha: 'abc' };
-  const bad = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 5, subject: pr }));
+  const bad = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, { hop: 5, subject: pr }));
   assert.match(bad, /implementer is woken/);
   assert.match(bad, /halt the chain/);
-  const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
+  const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
 });
 

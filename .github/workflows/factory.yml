@@ -17,6 +17,10 @@ on:
     types: [completed]
   push:
     tags: ['v*']
+  # The nit-sweeper's weekly sweep of the bulk-fix checklist (Mondays, 09:00 UTC), and a sweep started by hand.
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -80,7 +84,7 @@ jobs:
       issues: read
       pull-requests: read
     concurrency:
-      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.agent }}
+      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -151,7 +155,7 @@ jobs:
       issues: read
       pull-requests: read
     concurrency:
-      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.agent }}
+      group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
@@ -233,7 +237,7 @@ jobs:
       pull-requests: write
       statuses: write
     concurrency:
-      group: factory-apply-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.agent }}
+      group: factory-apply-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
     strategy:
       fail-fast: false

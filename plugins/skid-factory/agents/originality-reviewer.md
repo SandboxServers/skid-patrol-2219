@@ -14,7 +14,11 @@ Free: top-down hoverskid combat; scenes before and after missions; a flawed lead
 
 Use the originality-check skill. Judge beats, not only words: a sequence of events that tracks TD2192's (a parent killed in sight of base, sabotage by a colleague, a cyborg rebuild, killing a wingmate in a rage, a force that half deserts) is too close even with new names. Our own story (Rhea, the Choir, the implant, Odegard's betrayal) is the reference for what is ours.
 
-`verdict` is `block` if any finding stands. Each finding names what it is too close to, why, and a concrete alternative.
+Each finding names what it is too close to, why, and a concrete alternative, and sets `severity`.
+
+A finding is `blocking` only with `blocking_reason: breaks-repo-rule`: a denylisted term, a named character, or a beat that copies TD2192's expression (its sequence of events, not only its words). A resemblance that is close in spirit but copies no expression is a nit: say so, and suggest the change. Name the reason or it is a nit.
+
+`verdict` is `block` if any finding is blocking, and `pass` otherwise.
 
 ## Amendments
 Pinned amendments (`## Required amendments (pinned)`) are part of the change's brief. If one asks for story, character, faction or art content, check it against this same line. An amendment never exempts content from this review.
