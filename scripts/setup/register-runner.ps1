@@ -66,7 +66,12 @@ if ((Test-Path (Join-Path $Dir '.runner')) -and -not $Replace) {
     if (-not $token) { throw 'Could not get a registration token (are you a repo admin?).' }
 
     $labels = if ($Role -eq 'build') { 'windows,unreal-build' } else { 'windows,unreal-editor,unreal-build' + $(if ($Slot -eq 1) { ',unreal' } else { '' }) }
-    if ($Role -eq 'editor') { Set-Content -Path (Join-Path $Dir '.env') -Value "SKID_MCP_PORT=$(8000 + $Slot)" -Encoding ascii }
+    $envLines = @()
+    if ($Role -eq 'editor') { $envLines += "SKID_MCP_PORT=$(8000 + $Slot)" }
+    # A runner reads only its own .env, not the shell it was started from, so CI jobs would otherwise miss the Lore workspace.
+    $lore = [Environment]::GetEnvironmentVariable('SKID_LORE_WORKSPACE', 'User')
+    if ($lore) { $envLines += "SKID_LORE_WORKSPACE=$lore" }
+    if ($envLines) { Set-Content -Path (Join-Path $Dir '.env') -Value $envLines -Encoding ascii }
     $configArgs = @('--unattended', '--url', "https://github.com/$Repo", '--token', $token,
         '--name', $Name, '--labels', $labels, '--work', '_work')
     if ($Replace) { $configArgs += '--replace' }
