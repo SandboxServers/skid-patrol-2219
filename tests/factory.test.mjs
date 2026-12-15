@@ -676,12 +676,22 @@ test('autofix is on by default for authorized authors and off with factory:no-au
 });
 
 test('review.changes: an authorized author\'s PR gets a fixer with no label; the opt-out label stops it', () => {
-  process.env.FACTORY_REVIEWERS = 'Cadacious';
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
   const payload = (pr) => ({ action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } });
   const info = (over) => ({ agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true, ...over });
-  assert.equal(route('repository_dispatch', payload(5), { pr: info(), files: ['a.md'] }).wake[0]?.agent, 'review-fixer');
-  assert.equal(route('repository_dispatch', payload(5), { pr: info({ noAutofix: true }), files: [] }).wake.length, 0);
-  assert.equal(route('repository_dispatch', payload(5), { pr: info({ autofix: false }), files: [] }).wake.length, 0);
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info(), files: ['a.md'] }).wake[0]?.agent, 'review-fixer');
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ noAutofix: true }), files: [] }).wake.length, 0);
+  assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ autofix: false }), files: [] }).wake.length, 0);
+});
+
+test('pull_request: subject carries autofix for an authorized author and noAutofix for the opt-out label', () => {
+  const env = { FACTORY_REVIEWERS: 'Cadacious' };
+  const repo = { full_name: 'o/r' };
+  const ev = (labels) => ({ action: 'opened', sender: { login: 'Cadacious', type: 'User' }, repository: repo, pull_request: { number: 3, draft: false, user: { login: 'Cadacious' }, labels: labels.map((name) => ({ name })), head: { ref: 'feat/x', sha: 'a', repo } } });
+  assert.equal(route('pull_request', ev([]), { env }).wake[0].subject.autofix, true);
+  const off = route('pull_request', ev(['factory:no-autofix']), { env }).wake[0].subject;
+  assert.equal(off.noAutofix, true);
+  assert.equal(off.autofix, undefined);
 });
 
 test('scorecard: a run is counted once, rolls up per agent, and survives the comment round trip', async () => {
