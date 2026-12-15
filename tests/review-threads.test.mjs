@@ -529,3 +529,13 @@ test('apply --dry-run lists a reviewer\'s thread work from --threads without tou
   assert.equal(effects.find((e) => e.op === 'review').event, 'COMMENT');
   assert.equal(effects.find((e) => e.op === 'status').state, 'success');
 });
+
+test("the review-threads GraphQL query is syntactically balanced (the mocked client cannot catch this)", async () => {
+  const { THREADS_QUERY } = await import("../factory/lib/github.mjs");
+  let depth = 0;
+  for (const ch of THREADS_QUERY) { if (ch === "{") depth++; if (ch === "}") depth--; assert.ok(depth >= 0, "closing brace without an opening one"); }
+  assert.equal(depth, 0, "unbalanced braces");
+  let paren = 0;
+  for (const ch of THREADS_QUERY) { if (ch === "(") paren++; if (ch === ")") paren--; }
+  assert.equal(paren, 0, "unbalanced parentheses");
+});

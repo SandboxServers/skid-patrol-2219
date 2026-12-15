@@ -72,13 +72,14 @@ export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKE
   return { repo, req, paged, upload, gql };
 }
 
-const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+export const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
   repository(owner:$owner,name:$name){ pullRequest(number:$number){
     reviewThreads(first:100, after:$after){
       pageInfo{ hasNextPage endCursor }
       nodes{ id isResolved isOutdated path line originalLine startLine originalStartLine
         comments(first:50){ nodes{ databaseId author{ login } authorAssociation body createdAt commit{ oid } } } }
-  } } }`;
+  } } }
+}`;
 
 /** Every review thread on a PR, normalised (see threads.mjs). Throws when GitHub cannot be read. */
 export async function readThreads(gh, pr, bot = factoryBotLogin()) {
