@@ -54,7 +54,7 @@ export function pushPlan(agent, out, subject = {}) {
   } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
     if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
     local = subject.headRef;
-    remote = isFactoryBranch(local) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
+    remote = (isFactoryBranch(local) && subject.noAutofix !== true) || subject.autofix === true ? local : `factory/pr-${subject.number}-${agent === 'test-engineer' ? 'tests' : 'fix'}`;
   }
   if (!local || !remote) return null;
   const optedIn = subject.autofix === true && local === remote && isBranchName(remote) && !PROTECTED_BRANCHES.has(remote);

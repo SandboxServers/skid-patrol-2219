@@ -684,6 +684,19 @@ test('review.changes: an authorized author\'s PR gets a fixer with no label; the
   assert.equal(route('repository_dispatch', payload(5), { env, pr: info({ autofix: false }), files: [] }).wake.length, 0);
 });
 
+test('build.failed: the opt-out label keeps build-doctor off the branch, even a factory/ one', () => {
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = { action: 'build.failed', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 5, head_ref: 'factory/x', head_sha: 's', hop: 1, stage: 'compile', log_tail: '' } };
+  const info = { agent: null, open: true, halted: false, headRef: 'factory/x', headSha: 's', fork: false, noAutofix: true };
+  const w = route('repository_dispatch', payload, { env, pr: info }).wake[0];
+  assert.equal(w.agent, 'build-doctor');
+  assert.equal(w.subject.noAutofix, true);
+  const plan = pushPlan('build-doctor', { fixed: true }, w.subject);
+  assert.equal(plan.remote, 'factory/pr-5-fix');
+  assert.equal(plan.newPrInto, 'factory/x');
+  assert.equal(pushPlan('build-doctor', { fixed: true }, { ...w.subject, noAutofix: false }).remote, 'factory/x');
+});
+
 test('pull_request: subject carries autofix for an authorized author and noAutofix for the opt-out label', () => {
   const env = { FACTORY_REVIEWERS: 'Cadacious' };
   const repo = { full_name: 'o/r' };
