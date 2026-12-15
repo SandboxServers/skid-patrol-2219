@@ -664,7 +664,7 @@ test('factory:autofix opts a human PR into the review-fix loop, and nothing else
 
 test('editor agents run on the editor runner; other Windows agents on any build runner', async () => {
   const { runsOn } = await import('../factory/lib/routes.mjs');
-  assert.deepEqual(runsOn('content-builder'), ['self-hosted', 'windows', 'unreal']);
+  assert.deepEqual(runsOn('content-builder'), ['self-hosted', 'windows', 'unreal-editor']);
   assert.deepEqual(runsOn('perf-sentinel'), ['self-hosted', 'windows', 'unreal']);
   for (const a of ['review-fixer', 'test-engineer', 'cpp-implementer', 'build-doctor']) assert.deepEqual(runsOn(a), ['self-hosted', 'windows', 'unreal-build'], a);
 });

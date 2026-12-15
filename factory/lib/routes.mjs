@@ -39,9 +39,15 @@ export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).m
  * editor over MCP, perf-sentinel measures frame time. They run on the `unreal` runner, one at a time. Everything
  * else on the Windows box only compiles and runs tests, so it takes any `unreal-build` runner.
  */
-export const EDITOR_AGENTS = new Set(['content-builder', 'perf-sentinel']);
-export const RUNNER_LABELS = { editor: ['self-hosted', 'windows', 'unreal'], build: ['self-hosted', 'windows', 'unreal-build'] };
-export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : 'build'];
+export const EDITOR_AGENTS = new Set(['content-builder']);
+/** perf-sentinel measures frame time, so it takes only the first runner (label unreal), never a second editor slot. */
+export const PERF_AGENTS = new Set(['perf-sentinel']);
+export const RUNNER_LABELS = {
+  editor: ['self-hosted', 'windows', 'unreal-editor'],
+  perf: ['self-hosted', 'windows', 'unreal'],
+  build: ['self-hosted', 'windows', 'unreal-build'],
+};
+export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : PERF_AGENTS.has(agent) ? 'perf' : 'build'];
 
 const wake = (agent, subject, extra = {}) => {
   const w = { agent, ...ROSTER[agent], subject, ...extra };
