@@ -113,7 +113,7 @@ jobs:
         env:
           HEAD_REF: ${{ matrix.wake.subject.headRef }}
       - name: Run agent (read-only token)
-        run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json
+        run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json --max-turns 150
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ github.token }}
