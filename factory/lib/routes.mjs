@@ -34,7 +34,19 @@ export function classifySender(sender, env = process.env) {
 const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
 /** The issue's recognized kinds (kind:<k> labels with k in KINDS). */
 export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).map((l) => l.slice(5)).filter((k) => KINDS.includes(k));
-const wake = (agent, subject, extra = {}) => ({ agent, ...ROSTER[agent], subject, ...extra });
+/**
+ * Windows-lane agents that need the one editor or the whole machine to themselves: content-builder drives the
+ * editor over MCP, perf-sentinel measures frame time. They run on the `unreal` runner, one at a time. Everything
+ * else on the Windows box only compiles and runs tests, so it takes any `unreal-build` runner.
+ */
+export const EDITOR_AGENTS = new Set(['content-builder', 'perf-sentinel']);
+export const RUNNER_LABELS = { editor: ['self-hosted', 'windows', 'unreal'], build: ['self-hosted', 'windows', 'unreal-build'] };
+export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : 'build'];
+
+const wake = (agent, subject, extra = {}) => {
+  const w = { agent, ...ROSTER[agent], subject, ...extra };
+  return w.lane === 'windows' ? { ...w, runs_on: runsOn(agent) } : w;
+};
 
 /** Who implements an approved issue of each kind. */
 const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };

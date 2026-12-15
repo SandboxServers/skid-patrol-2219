@@ -22,6 +22,9 @@ param(
     [string]$Repo = 'SandboxServers/skid-patrol-2219',
     [string]$Dir = 'C:\actions-runner\skid-patrol',
     [string]$Name = "$env:COMPUTERNAME-unreal",
+    # editor: the one runner that drives the editor and measures perf (label unreal). build: compile and test
+    # only (label unreal-build); register as many as the machine can take, each with its own -Dir and -Name.
+    [ValidateSet('editor', 'build')][string]$Role = 'editor',
     [switch]$AsService,
     [switch]$Replace
 )
@@ -60,7 +63,7 @@ if ((Test-Path (Join-Path $Dir '.runner')) -and -not $Replace) {
     if (-not $token) { throw 'Could not get a registration token (are you a repo admin?).' }
 
     $configArgs = @('--unattended', '--url', "https://github.com/$Repo", '--token', $token,
-        '--name', $Name, '--labels', 'windows,unreal', '--work', '_work')
+        '--name', $Name, '--labels', $(if ($Role -eq 'build') { 'windows,unreal-build' } else { 'windows,unreal,unreal-build' }), '--work', '_work')
     if ($Replace) { $configArgs += '--replace' }
     if ($AsService) { $configArgs += '--runasservice' }
     Push-Location $Dir
