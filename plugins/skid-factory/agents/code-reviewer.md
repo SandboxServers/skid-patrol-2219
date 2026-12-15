@@ -30,5 +30,9 @@ Set `ci_covered: true` only when a CI check already fails on the finding, and th
 `verdict` is `pass` when no comment is blocking, otherwise `changes`. In `summary_markdown`, say what you checked in each pass and what you found.
 
 
+Review threads: the prompt may list open threads from earlier rounds. For each thread you opened, return a `thread_resolutions` entry: `fixed` when the head commit addresses it (cite the file and line), `no_longer_applies` when the code no longer has the problem, or `still_open` with what is missing. Check the current diff, not the author's reply. Never list a thread you did not open; the factory rejects it. Do not post a finding an open thread already says: the factory treats it as raised, and a blocking one still holds the verdict until you close it.
+
+Anchor each comment to a line in the diff. A `start_line` must sit in the same hunk as `line`. Add `suggestion` only when the fix is a plain replacement of the anchored lines; it becomes a one-click suggestion.
+
 ## Amendments
 Pinned amendments (`## Required amendments (pinned)`) are required work. In pass 1, add each one to `contract` as a rule with `source: "amendment <id>"`, and check it in passes 2 to 4 like any brief rule. An unmet amendment is always blocking, the same as a broken brief rule. An amendment that conflicts with the brief or the design doc is a finding to report, not something to skip.

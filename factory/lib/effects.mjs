@@ -4,6 +4,7 @@
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
 import { marker, withRound } from './hop.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
+import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
 import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
 import { fixedMarker } from './nits.mjs';
 
@@ -93,7 +94,7 @@ function reviewChanges(ctx, reviewer, comments) {
     op: 'dispatch', type: 'review.changes',
     payload: {
       pr: s.number, head_ref: s.headRef, head_sha: s.headSha, hop: ctx.hop, round: ctx.round ?? 0, reviewer,
-      comments: comments.slice(0, 25).map((c) => ({ path: cap(c.path, 300), line: c.line ?? null, body: cap(c.body, 1500) })),
+      comments: comments.slice(0, 25).map((c) => ({ path: cap(c.path, 300), line: c.line ?? null, body: cap(c.body, 1500), thread_id: c.thread_id ?? null })),
     },
   }];
 }
@@ -193,6 +194,91 @@ function contractNote(contract) {
   return `\n\n<details><summary>Contract checked (${contract.length})</summary>\n\n${contract.map((c) => `- ${c.rule} <sub>(${c.source})</sub>`).join('\n')}\n\n</details>`;
 }
 
+/** A reviewer's comment as the thread shows it: the blocking flag, the finding marker, and the lens footer. */
+function decorate(agent, c, reopened) {
+  const pre = c.blocking ? '**Blocking:** ' : '';
+  const lenses = agent === 'code-reviewer' && c.lenses?.length ? `\n\n<sub>Found by: ${c.lenses.map((l) => LENS_NAMES[l] ?? l).join(', ')}</sub>` : '';
+  const why = c.blocking && c.reason ? `\n\n<sub>Blocking reason: ${c.reason}${c.evidence ? `. Evidence: ${String(c.evidence).replace(/<\/?sub>/g, '')}` : ''}</sub>` : '';
+  return `${pre}${c.text}${why}\n\n${findingMarker(agent, c.lenses ?? [])}${reopened ? `\n${REOPENED_MARKER}` : ''}${lenses}`;
+}
+
+/**
+ * A reviewer's threads, decided from the PR's snapshot (`ctx.threads`, read before planning) and its findings.
+ * - Closing: the reviewer closes only the open threads it opened, and only on `fixed` or `no_longer_applies`,
+ *   with the evidence written into the thread first. `still_open` says why and leaves the thread open.
+ *   Threads it did not open, and ids not on this PR, are rejected.
+ * - Duplicates: a finding already open as a factory thread (same path, nearby line, same words) is not
+ *   posted again. It still holds the verdict while that thread is open and blocking.
+ * - Regressions: a finding this reviewer closed earlier that comes back is posted as a new, marked thread.
+ * - Verdict: passes only if the reviewer passed and no blocking finding is new, duplicated, or left open.
+ * `items` are the findings: { path, line, start_line?, code?, blocking, lenses, text }.
+ */
+export function planReview(agent, { verdict, items = [], resolutions = [] }, ctx) {
+  const pr = ctx.subject.number;
+  const snapshot = ctx.threads ?? [];
+  const ops = [];
+  const rejected = [];
+  const resolvedNow = new Set();
+  const seen = new Set();
+  let resolved = 0;
+  for (const r of resolutions) {
+    if (seen.has(r.thread_id)) continue;
+    seen.add(r.thread_id);
+    const t = snapshot.find((x) => x.id === r.thread_id);
+    if (!t || !resolvable(t, agent)) { rejected.push(`${agent} cannot close thread ${r.thread_id} on PR #${pr}: it is not an open thread this reviewer opened`); continue; }
+    const evidence = String(r.evidence ?? '').trim().slice(0, 1500);
+    if (r.status === 'still_open') { ops.push({ op: 'replyThread', pr, threadId: t.id, body: `**Still open.** ${evidence}`, by: agent }); continue; }
+    const label = r.status === 'no_longer_applies' ? 'No longer applies' : 'Fixed';
+    ops.push({ op: 'resolveThread', pr, threadId: t.id, agent, status: r.status, evidence: `**${label}.** ${evidence}` });
+    resolvedNow.add(t.id);
+    resolved++;
+  }
+  const live = snapshot.filter((t) => !resolvedNow.has(t.id));
+  const posted = [];
+  const duplicates = [];
+  for (const it of items) {
+    const dup = findDuplicate(live, { path: it.path, line: it.line, body: it.text, lenses: it.lenses ?? [] });
+    if (dup) { duplicates.push({ item: it, thread: dup }); continue; }
+    const regression = reopenedFrom(snapshot, agent, { path: it.path, body: it.text });
+    posted.push({ ...it, body: decorate(agent, it, Boolean(regression)), reopened: Boolean(regression) });
+  }
+  const held = blockingOpen(snapshot, resolvedNow);
+  const blockingNew = posted.filter((p) => p.blocking);
+  const blockingDup = duplicates.filter((d) => d.item.blocking);
+  const pass = verdict === 'pass' && blockingNew.length === 0 && blockingDup.length === 0 && held.length === 0;
+  return {
+    pass,
+    comments: posted,
+    ops,
+    rejected,
+    counts: { opened: posted.length, resolved, stillOpen: held.length, duplicates: duplicates.length },
+    // What the fixer must address: every open blocking thread (by id) plus the new blocking findings.
+    outstanding: [
+      ...held.map((t) => ({ thread_id: t.id, path: t.path, line: t.line, body: threadText(t) })),
+      ...blockingNew.map((p) => ({ thread_id: null, path: p.path, line: p.line, body: p.text })),
+    ],
+  };
+}
+
+/** A line under the summary saying what the reviewer did to the threads. Empty when there were none. */
+function threadNote({ counts }) {
+  const bits = [];
+  if (counts.opened) bits.push(`${counts.opened} new`);
+  if (counts.resolved) bits.push(`${counts.resolved} resolved`);
+  if (counts.stillOpen) bits.push(`${counts.stillOpen} blocking still open`);
+  if (counts.duplicates) bits.push(`${counts.duplicates} already open`);
+  return bits.length ? `\n\n<sub>Review threads: ${bits.join(', ')}.</sub>` : '';
+}
+
+/** A fixer's replies to the threads it was shown. Only open factory threads take a reply; the rest are noted. */
+function fixerReplies(agent, out, ctx) {
+  const pr = ctx.subject.number;
+  const open = new Set(openFactory(ctx.threads ?? []).map((t) => t.id));
+  return (out.thread_replies ?? []).map((r) => (open.has(r.thread_id)
+    ? { op: 'replyThread', pr, threadId: r.thread_id, body: `${String(r.body).trim()}\n\n<sub>reply from ${agent}</sub>`, by: agent }
+    : { op: 'note', message: `reply to thread ${r.thread_id} on PR #${pr} skipped: not an open review thread` }));
+}
+
 /** An issue has one kind: setting one removes the others (removing an absent label is a no-op). */
 const replaceKind = (n, kind) => KINDS.filter((k) => k !== kind).map((k) => ({ op: 'removeLabel', issue: n, label: `kind:${k}` }));
 
@@ -206,7 +292,8 @@ export function stopEffects(agent, stop, ctx) {
 
 /** Carry the fix round on every marker the effects write. */
 function stamp(fx, round) {
-  return round > 0 ? fx.map((e) => (typeof e.body === 'string' ? { ...e, body: withRound(e.body, round) } : e)) : fx;
+  // Thread replies are review comments, not the run's hop record: they carry no marker.
+  return round > 0 ? fx.map((e) => (typeof e.body === 'string' && e.op !== 'replyThread' ? { ...e, body: withRound(e.body, round) } : e)) : fx;
 }
 
 function stopEffectsRaw(agent, stop, ctx) {
@@ -279,6 +366,7 @@ function planEffectsRaw(agent, out, ctx) {
         } else {
           if (!pushPlan(agent, out, subject)) throw new Error(`branch "${subject.headRef}" is not a factory/ branch`);
           fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}`, auto('reviewers and Factory CI re-run on the new commit.'), /Lore/i.test(loreAssetsNote(out, ctx)) ? human('submit the listed Lore assets from the editor before merging.') : null) });
+          fx.push(...fixerReplies(agent, out, ctx));
         }
         break;
       }
@@ -305,6 +393,7 @@ function planEffectsRaw(agent, out, ctx) {
       } else {
         if (!pushPlan(agent, out, subject)) throw new Error(`pull request #${n} is not opted in (${LABELS.autofix}) or its branch cannot be pushed`);
         fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}`, auto('reviewers and Factory CI re-run on the new commit.')) });
+        fx.push(...fixerReplies(agent, out, ctx));
       }
       break;
     }
@@ -319,21 +408,27 @@ function planEffectsRaw(agent, out, ctx) {
       break;
     }
     case 'code-reviewer': {
-      // The verdict is recomputed from the judged findings: only blocking findings (with a valid reason) hold a PR.
+      // Only blocking findings (with a valid reason) open threads and hold the PR; nits go to the bulk-fix issue.
       const judged = judgeFindings(out.comments, agent);
       const merged = dedupeComments(out.comments, agent);
       const blockers = merged.filter((c) => c.severity === 'blocking');
       const nits = merged.filter((c) => c.severity !== 'blocking');
-      const pass = blockers.length === 0;
+      const plan = planReview(agent, {
+        verdict: blockers.length ? 'block' : 'pass',
+        resolutions: out.thread_resolutions ?? [],
+        items: blockers.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, code: c.suggestion, blocking: true, lenses: c.lenses ?? [], text: c.body, reason: c.blocking_reason, evidence: c.evidence })),
+      }, ctx);
+      const pass = plan.pass;
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
-        comments: blockers.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: `**Blocking (${c.blocking_reason}):** ${c.body}${c.evidence ? `\n\n**Evidence:** ${c.evidence}` : ''}${c.lenses?.length ? `\n\n<sub>Found by: ${c.lenses.map((l) => LENS_NAMES[l] ?? l).join(', ')}</sub>` : ''}` })),
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
+        comments: plan.comments.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, suggestion: c.code, side: 'RIGHT', body: c.body })),
       });
-      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking findings.' });
-      fx.push({ op: 'status', sha: subject.headSha, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking findings' : 'Blocking review comments open', targetUrl: ctx.runUrl });
-      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...blockers]));
+      fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })));
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking findings.', holdOnThreads: true });
+      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking findings' : 'Blocking review comments open', targetUrl: ctx.runUrl, holdOnThreads: true });
+      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
       fx.push(...nitEffect(n, nits.map((c) => nitItem(c, n))));
       break;
     }
@@ -342,17 +437,23 @@ function planEffectsRaw(agent, out, ctx) {
       const judged = judgeFindings(out.findings, agent);
       const blockers = judged.filter((f) => f.severity === 'blocking');
       const nits = judged.filter((f) => f.severity !== 'blocking');
-      const pass = blockers.length === 0;
       const text = (f) => `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}`;
+      const plan = planReview(agent, {
+        verdict: blockers.length ? 'block' : 'pass',
+        resolutions: out.thread_resolutions ?? [],
+        items: blockers.map((f) => ({ path: f.path, line: f.line, blocking: true, lenses: [], text: text(f), reason: 'breaks-repo-rule' })),
+      }, ctx);
+      const pass = plan.pass;
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}${demotionLine(judged)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
-        comments: blockers.map((f) => ({ path: f.path, line: f.line, side: 'RIGHT', body: `**Blocking (breaks-repo-rule):** ${text(f)}` })),
+        body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}${demotionLine(judged)}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
+        comments: plan.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: c.body })),
       });
-      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest originality review has no blocking findings.' });
-      fx.push({ op: 'status', sha: subject.headSha, context: STATUS.originality, state: pass ? 'success' : 'failure', description: pass ? 'Original' : 'A beat reads as a copy', targetUrl: ctx.runUrl });
-      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...blockers.map((f) => ({ path: f.path, line: f.line, body: text(f) }))]));
+      fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })));
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest originality review has no blocking findings.', holdOnThreads: true });
+      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.originality, state: pass ? 'success' : 'failure', description: pass ? 'Original' : 'A beat reads as a copy', targetUrl: ctx.runUrl, holdOnThreads: true });
+      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
       fx.push(...nitEffect(n, nits.map((f) => ({ path: f.path, line: f.line ?? null, rule: ruleOf(f), text: text(f), pr: n }))));
       break;
     }

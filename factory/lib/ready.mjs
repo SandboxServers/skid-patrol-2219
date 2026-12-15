@@ -15,6 +15,8 @@
 import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, autofixOn } from './config.mjs';
 import { isFactoryBranch } from './effects.mjs';
 import { verifyStatusOk, flaggedLines, evidenceMarker } from './verify.mjs';
+import { readThreads } from './github.mjs';
+import { blockingOpen } from './threads.mjs';
 
 export const readyMarker = (sha) => `<!-- skid-factory:ready sha=${sha} -->`;
 
@@ -34,7 +36,7 @@ export function reviewersFrom(env = process.env) {
  * @param {{ url?: string, flagged?: string[] }} [evidence] the evidence comment for this commit: its link and its ⚠️ lines
  * @returns {{ ready: false, reason: string } | { ready: true, effects: object[] }}
  */
-export function readyPlan({ pr, statuses, files, comments, reviewers, ci, evidence }) {
+export function readyPlan({ pr, statuses, files, comments, reviewers, ci, evidence, threads = [] }) {
   const no = (reason) => ({ ready: false, reason });
   if (!pr || pr.state !== 'open') return no('pull request is not open');
   if (pr.draft) return no('draft pull request');
@@ -52,6 +54,8 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   const waiting = need.filter((c) => by.get(c)?.state !== 'success').map((c) => [c, by.get(c)?.state]);
   if (!verifyStatusOk(verify?.state, verify?.description)) waiting.push([STATUS.verify, verify?.state]);
   if (waiting.length) return no(`waiting on ${waiting.map(([c, st]) => `${c} (${st ?? 'not set'})`).join(', ')}`);
+  const open = blockingOpen(threads);
+  if (open.length) return no(`blocking review thread open (${open.length}): ${open.map((t) => `${t.path}:${t.line ?? '?'}`).slice(0, 3).join(', ')}`);
   if (!ci) return no(`no ${CI_WORKFLOW_NAME} run for ${sha.slice(0, 12)}`);
   if (ci.conclusion !== 'success') return no(`${CI_WORKFLOW_NAME} on ${sha.slice(0, 12)} is ${ci.conclusion ?? ci.status ?? 'not finished'}`);
   const unmeasured = /^Not measured/.test(by.get(STATUS.perf)?.description ?? '');
@@ -98,10 +102,11 @@ export async function announceIfReady(gh, number, { env = process.env, execute }
     const comments = commentObjs.map((c) => c.body ?? '');
     const runs = await gh.req('GET', `/repos/{repo}/actions/runs?head_sha=${pr.head.sha}&per_page=50`);
     const ci = latestRun(runs?.workflow_runs ?? [], CI_WORKFLOW_NAME);
+    const threads = await readThreads(gh, number);
     // The evidence comment for this head: the ping links it and names what a reviewer must read.
     const ev = commentObjs.findLast((c) => String(c.body ?? '').includes(evidenceMarker(number, pr.head.sha)));
     const evidence = ev ? { url: ev.html_url, flagged: flaggedLines(ev.body) } : undefined;
-    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, evidence });
+    const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, evidence, threads });
     if (plan.ready) await execute(gh, plan.effects);
     return plan;
   } catch (e) {

@@ -20,5 +20,7 @@ A finding is `blocking` only with `blocking_reason: breaks-repo-rule`: a denylis
 
 `verdict` is `block` if any finding is blocking, and `pass` otherwise.
 
+Review threads: the prompt may list open threads from earlier rounds. For each thread you opened, return a `thread_resolutions` entry: `fixed` when the beat has been rewritten (say where), `no_longer_applies` when it no longer reads as a copy, or `still_open` with what is still too close. Never list a thread you did not open; the factory rejects it. Do not repeat a finding an open thread already says.
+
 ## Amendments
 Pinned amendments (`## Required amendments (pinned)`) are part of the change's brief. If one asks for story, character, faction or art content, check it against this same line. An amendment never exempts content from this review.

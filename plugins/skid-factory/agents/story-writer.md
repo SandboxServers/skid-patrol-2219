@@ -18,5 +18,7 @@ Return the structured result: branch, PR title, PR body with the scenes' purpose
 
 Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.
 
+The prompt also lists the open review threads by id. Answer each thread you were shown in `thread_replies`: the thread id and what you changed (name the commit) or why you did not. Do not resolve threads; the reviewer that opened one closes it once it sees the fix. Return `thread_replies` empty when there are none.
+
 ## Amendments
 Pinned amendments (`## Required amendments (pinned)`) are part of the contract. Fold each one into the scenes and say where in the PR body. Originality applies to every amendment as well.
