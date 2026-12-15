@@ -141,6 +141,16 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
           }
         }
         break;
+      case 'dismissReviews': {
+        // A passing re-review must clear this agent's earlier "changes requested", which a plain COMMENT never does.
+        const reviews = await gh.paged(`/repos/{repo}/pulls/${e.pr}/reviews`);
+        for (const rv of reviews) {
+          if (rv.state !== 'CHANGES_REQUESTED' || rv.user?.login !== e.by || !(rv.body ?? '').includes(`agent=${e.agent}`)) continue;
+          try { await gh.req('PUT', `/repos/{repo}/pulls/${e.pr}/reviews/${rv.id}/dismissals`, { message: e.message }); }
+          catch (err) { if (!/422/.test(err.message)) throw err; }   // already dismissed or not dismissable: the status still carries the verdict
+        }
+        break;
+      }
       case 'requestReviewers':
         try { await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/requested_reviewers`, { reviewers: e.reviewers }); }
         catch (err) { if (!/422/.test(err.message)) throw err; } // e.g. already reviewed or not a collaborator: the mention still notifies

@@ -661,3 +661,26 @@ test('factory:autofix opts a human PR into the review-fix loop, and nothing else
   assert.equal(pushPlan('review-fixer', out, { ...subject, headRef: 'main' }), null);
   assert.equal(pushPlan('cpp-implementer', { ...out, branch: 'feat/x' }, { ...subject, autofix: false }), null);
 });
+
+test('a passing re-review dismisses that agent\'s earlier changes-requested, and only that agent\'s', async () => {
+  process.env.FACTORY_BOT_LOGIN = 'skid-factory[bot]';
+  const ctx = { hop: 2, subject: { type: 'pr', number: 8, headRef: 'feat/x', headSha: 'sha8' } };
+  const fx = planEffects('code-reviewer', { verdict: 'pass', summary_markdown: 'ok', contract: [], comments: [] }, ctx);
+  const d = fx.find((f) => f.op === 'dismissReviews');
+  assert.equal(d.agent, 'code-reviewer');
+  assert.equal(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: true }] }, ctx).some((f) => f.op === 'dismissReviews'), false);
+  const calls = [];
+  const bot = 'skid-factory[bot]';
+  const gh = {
+    paged: async () => [
+      { id: 1, state: 'CHANGES_REQUESTED', user: { login: bot }, body: 'x <!-- skid-factory:hop=1 agent=code-reviewer -->' },
+      { id: 2, state: 'CHANGES_REQUESTED', user: { login: bot }, body: 'x <!-- skid-factory:hop=1 agent=originality-reviewer -->' },
+      { id: 3, state: 'CHANGES_REQUESTED', user: { login: 'human' }, body: 'agent=code-reviewer' },
+      { id: 4, state: 'COMMENTED', user: { login: bot }, body: 'agent=code-reviewer' },
+    ],
+    req: async (m, p) => { calls.push(`${m} ${p}`); return {}; },
+  };
+  const { execute } = await import('../factory/lib/github.mjs');
+  await execute(gh, [d]);
+  assert.deepEqual(calls, ['PUT /repos/{repo}/pulls/8/reviews/1/dismissals']);
+});
