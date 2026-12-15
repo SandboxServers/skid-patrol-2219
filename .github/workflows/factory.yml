@@ -183,6 +183,11 @@ jobs:
         run: node factory/cli.mjs bundle --wake "$env:WAKE" --result out/result.json --out out/branch.bundle
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
+      # Stops only an editor that ensure-mcp.ps1 started itself; yours is left alone. A live editor
+      # holds the module DLLs and would block the next compile.
+      - name: Stop the editor we started
+        if: always() && matrix.wake.agent == 'content-builder'
+        run: pwsh -NoProfile -File scripts/unreal/ensure-mcp.ps1 -Stop
       - name: Collect binary assets for Lore
         if: always()
         run: pwsh -NoProfile -File scripts/lore/collect-assets.ps1 -Since "$env:START" -Out out/assets
