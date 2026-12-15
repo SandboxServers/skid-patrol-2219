@@ -81,6 +81,11 @@ jobs:
       matrix:
         wake: ${{ fromJSON(needs.route.outputs.hosted) }}
     steps:
+      # Each editor runner has its own MCP port, set as SKID_MCP_PORT in the runner's .env (8000 + its slot;
+      # register-runner.ps1 -Slot writes it), so several factory editors and yours (8000) never collide. A
+      # job-level env would override it. A runner with none gets 8001.
+      - name: Default the MCP port
+        run: if (-not $env:SKID_MCP_PORT) { "SKID_MCP_PORT=8001" | Add-Content $env:GITHUB_ENV }
       # The exact commit the event named, never whatever the branch points at by now.
       - uses: actions/checkout@v4
         with:
@@ -151,10 +156,6 @@ jobs:
       fail-fast: false
       matrix:
         wake: ${{ fromJSON(needs.route.outputs.windows) }}
-    env:
-      # The factory's editor serves MCP here, so yours can keep 8000. One runner means one job at a
-      # time on this box, across every workflow, so there is never a second factory editor to collide with.
-      SKID_MCP_PORT: '8001'
     defaults:
       run:
         shell: pwsh

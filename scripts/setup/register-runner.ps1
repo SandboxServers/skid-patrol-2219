@@ -25,6 +25,9 @@ param(
     # editor: the one runner that drives the editor and measures perf (label unreal). build: compile and test
     # only (label unreal-build); register as many as the machine can take, each with its own -Dir and -Name.
     [ValidateSet('editor', 'build')][string]$Role = 'editor',
+    # Editor runners are numbered. Slot N serves Unreal MCP on port 8000+N (yours keeps 8000), and only slot 1
+    # carries the perf label, so frame-time captures never land on a second editor's runner.
+    [ValidateRange(1, 9)][int]$Slot = 1,
     [switch]$AsService,
     [switch]$Replace
 )
@@ -62,8 +65,10 @@ if ((Test-Path (Join-Path $Dir '.runner')) -and -not $Replace) {
     $token = gh api -X POST "repos/$Repo/actions/runners/registration-token" -q .token
     if (-not $token) { throw 'Could not get a registration token (are you a repo admin?).' }
 
+    $labels = if ($Role -eq 'build') { 'windows,unreal-build' } else { 'windows,unreal-editor,unreal-build' + $(if ($Slot -eq 1) { ',unreal' } else { '' }) }
+    if ($Role -eq 'editor') { Set-Content -Path (Join-Path $Dir '.env') -Value "SKID_MCP_PORT=$(8000 + $Slot)" -Encoding ascii }
     $configArgs = @('--unattended', '--url', "https://github.com/$Repo", '--token', $token,
-        '--name', $Name, '--labels', $(if ($Role -eq 'build') { 'windows,unreal-build' } else { 'windows,unreal,unreal-build' }), '--work', '_work')
+        '--name', $Name, '--labels', $labels, '--work', '_work')
     if ($Replace) { $configArgs += '--replace' }
     if ($AsService) { $configArgs += '--runasservice' }
     Push-Location $Dir

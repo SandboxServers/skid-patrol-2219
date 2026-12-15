@@ -151,10 +151,10 @@ Windows work splits in two by what it needs. `ROSTER` lanes stay `hosted`/`windo
 
 | Pool | Labels | Takes | Count |
 |---|---|---|---|
-| Editor | `windows, unreal, unreal-build` | content-builder (editor over MCP on port 8001), perf-sentinel (needs an idle box), and any build work when free | exactly one |
+| Editor | `windows, unreal-editor, unreal-build` (slot 1 also `unreal`) | content-builder: its own editor over MCP on port 8000 + slot, on that runner's own checkout. Slot 1 alone takes perf-sentinel | one per slot; each also takes build work when free |
 | Build | `windows, unreal-build` | the `unreal` CI job and compile-only agents: review-fixer, test-engineer, cpp-implementer, build-doctor, release-captain | as many as CPU and disk allow |
 
-Register extra build runners with `pwsh scripts/setup/register-runner.ps1 -Role build -Dir C:\actions-runner\build-2 -Name $env:COMPUTERNAME-build-2 -AsService` (elevated). Each needs its own folder and `SKID_LORE_WORKSPACE` set and synced (`lore sync`). Compiles of the same engine share UnrealBuildTool's mutex (`-WaitMutex`), so two builds serialize at link time but tests and agent thinking overlap. The existing runner needs the extra label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-build'`.
+Add an editor slot with `-Role editor -Slot 2 -Dir C:\actions-runner\editor-2 -Name $env:COMPUTERNAME-editor-2 -AsService`: it writes `SKID_MCP_PORT=8002` into the runner's `.env` (restart the runner after editing it). Editors share the GPU, the engine's derived-data cache and UnrealBuildTool's mutex, and each slot loads the project from its own checkout, so they never edit the same files; `ensure-mcp.ps1` refuses a port answered by an editor on another checkout. Existing slot 1 needs the label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-editor'` and `SKID_MCP_PORT=8001` (the default). Register extra build runners with `pwsh scripts/setup/register-runner.ps1 -Role build -Dir C:\actions-runner\build-2 -Name $env:COMPUTERNAME-build-2 -AsService` (elevated). Each needs its own folder and `SKID_LORE_WORKSPACE` set and synced (`lore sync`). Compiles of the same engine share UnrealBuildTool's mutex (`-WaitMutex`), so two builds serialize at link time but tests and agent thinking overlap. The existing runner needs the extra label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-build'`.
 
 ## Isolating the Windows lane
 
