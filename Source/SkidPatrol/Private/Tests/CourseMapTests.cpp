@@ -2,6 +2,7 @@
 
 #include "Engine/GameInstance.h"
 #include "Engine/Level.h"
+#include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerStart.h"
 #include "Misc/ConfigCacheIni.h"
@@ -34,11 +35,21 @@ namespace SkidPatrolCourseTest
 		return Found;
 	}
 
-	static FVector BoundsSize(const AActor& Actor)
+	/**
+	 * World-space size of an actor's primitives, valid without registration.
+	 * The package is only loaded, never added to a world, so components are not registered and
+	 * AActor::GetActorBounds would return an empty box. Axis-aligned: a rotated actor inflates it.
+	 */
+	static bool BoundsSize(const AActor& Actor, FVector& OutSize)
 	{
-		FVector Origin, Extent;
-		Actor.GetActorBounds(false, Origin, Extent);
-		return Extent * 2.0;
+		FBox Box(ForceInit);
+		TInlineComponentArray<UPrimitiveComponent*> Prims(&Actor);
+		for (const UPrimitiveComponent* Comp : Prims)
+		{
+			Box += Comp->CalcBounds(Comp->GetComponentTransform()).GetBox();
+		}
+		OutSize = Box.IsValid ? Box.GetSize() : FVector::ZeroVector;
+		return Box.IsValid != 0;
 	}
 }
 
@@ -82,7 +93,16 @@ bool FCourseLayout::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("Braking box 6 x 10 m (%.2f x %.2f m)"), Short / 100.0, Long / 100.0), FMath::IsNearlyEqual(Short, 600.0, 10.0) && FMath::IsNearlyEqual(Long, 1000.0, 10.0));
 	}
 
-	TestEqual(TEXT("One bend"), WithTag(*World, TEXT("Course.Bend")).Num(), 1);
+	const TArray<AActor*> Bends = WithTag(*World, TEXT("Course.Bend"));
+	if (TestEqual(TEXT("One bend"), Bends.Num(), 1))
+	{
+		// 90 degree bend: 12 m inner radius + 10 m channel = 22 m outer radius, so the arc's
+		// bounds are about 22 m square. An inner radius off by more than 1 m moves this past the band.
+		FVector Size;
+		TestTrue(TEXT("Bend has primitive bounds"), BoundsSize(*Bends[0], Size));
+		TestTrue(FString::Printf(TEXT("Bend 22 m square for a 12 m inner radius (%.1f x %.1f m)"), Size.X / 100.0, Size.Y / 100.0),
+			FMath::IsNearlyEqual(Size.X, 2200.0, 150.0) && FMath::IsNearlyEqual(Size.Y, 2200.0, 150.0));
+	}
 	return true;
 }
 
