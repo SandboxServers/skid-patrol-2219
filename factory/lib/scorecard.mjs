@@ -13,10 +13,13 @@ export const MAX_THREADS = 150;
 /** GitHub rejects comments over 65,536 characters; stay well under with the table and prose. */
 export const MAX_BODY = 60000;
 
-/** The fields of one run worth keeping. */
+/**
+ * The fields of one run worth keeping. The lifecycle fields (run_id, attempt, disposition, publish, queued_s,
+ * findings) are optional: they are written only when known, so entries from before they existed look the same.
+ */
 export function runEntry(t) {
   const u = t.usage ?? {};
-  return {
+  const entry = {
     key: `${t.run_id ?? `local-${t.started_at ?? ''}`}:${t.run_attempt ?? 1}:${t.agent}:${t.hop ?? 0}`,
     agent: t.agent, model: t.model, effort: t.effort, lane: t.lane ?? null, hop: t.hop ?? null, event: t.event ?? null,
     outcome: t.outcome, at: t.started_at, sha: t.subject?.head_sha ?? null,
@@ -24,6 +27,14 @@ export function runEntry(t) {
     cost: Number(t.cost_usd ?? 0), tin: u.input_tokens ?? 0, tout: u.output_tokens ?? 0,
     cread: u.cache_read_input_tokens ?? 0, cwrite: u.cache_creation_input_tokens ?? 0,
   };
+  if (t.run_id != null) entry.run_id = t.run_id;
+  if (t.run_attempt != null) entry.attempt = t.run_attempt;
+  if (t.disposition != null) entry.disposition = t.disposition;
+  if (t.disposition_reason != null) entry.disposition_reason = t.disposition_reason;
+  if (t.publish != null) entry.publish = t.publish;
+  if (t.queued_s != null) entry.queued_s = t.queued_s;
+  if (t.findings != null) entry.findings = t.findings;
+  return entry;
 }
 
 /** The ledger travels inside an HTML comment, so nothing in it may close the comment or open a tag. */
