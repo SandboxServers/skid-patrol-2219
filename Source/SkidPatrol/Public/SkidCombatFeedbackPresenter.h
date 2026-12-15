@@ -25,6 +25,10 @@ public:
 	USkidCombatFeedbackPresenter();
 
 	static constexpr float MuzzleSeconds = 0.05f;
+	/** How long the heat bar flashes when the weapon locks. */
+	static constexpr float OverheatFlashSeconds = 0.3f;
+	/** How long the ready tick shows on the heat bar when the lock clears. */
+	static constexpr float ReadyTickSeconds = 0.2f;
 
 	/** The cue set to play from. Null means silent; this is logged once at Bind. */
 	void SetCueSet(USkidCombatCueSet* InCueSet);
@@ -41,6 +45,11 @@ public:
 
 	bool IsMuzzleVisible() const;
 
+	/** Seconds left of the heat bar's overheat flash. Zero when idle. Presentation only. */
+	float GetOverheatFlashSeconds() const { return OverheatFlashRemaining; }
+	/** Seconds left of the heat bar's ready tick. Zero when idle. Presentation only. */
+	float GetReadyTickSeconds() const { return ReadyTickRemaining; }
+
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
@@ -49,6 +58,8 @@ private:
 	void ShowMuzzle();
 	void HideMuzzle();
 	void EnsureMuzzle();
+	/** Ticks only while a timer is running, so an idle presenter costs nothing. */
+	void UpdateTickEnabled();
 
 	UPROPERTY(Transient)
 	TObjectPtr<USkidCombatCueSet> CueSet;
@@ -64,5 +75,7 @@ private:
 	TMap<uint8, TWeakObjectPtr<UAudioComponent>> Playing;
 
 	float MuzzleSecondsRemaining = 0.f;
+	float OverheatFlashRemaining = 0.f;
+	float ReadyTickRemaining = 0.f;
 	bool bLoggedNoCueSet = false;
 };

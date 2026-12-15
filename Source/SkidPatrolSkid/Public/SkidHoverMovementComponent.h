@@ -81,6 +81,8 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	float GetHoverZ() const { return HoverZ; }
+	/** False until the hover plane is captured in BeginPlay. GetHoverZ is only meaningful after that. */
+	bool IsHoverPlaneCaptured() const { return bHoverPlaneCaptured; }
 
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	bool IsBoosting() const { return HeldInput.bBoostDrift; }

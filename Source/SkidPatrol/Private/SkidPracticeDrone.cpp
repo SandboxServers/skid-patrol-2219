@@ -141,9 +141,41 @@ void ASkidPracticeDrone::StepFixed(float DeltaSeconds)
 	ApplyVisibility();
 }
 
-void ASkidPracticeDrone::ResetDrone()
+void ASkidPracticeDrone::BeginPlay()
+{
+	Super::BeginPlay();
+	AdoptDamageSpec();
+}
+
+void ASkidPracticeDrone::PostLoad()
+{
+	Super::PostLoad();
+	AdoptDamageSpec();
+}
+
+#if WITH_EDITOR
+void ASkidPracticeDrone::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+	AdoptDamageSpec();
+}
+#endif
+
+void ASkidPracticeDrone::AdoptDamageSpec()
 {
 	Model.Init(DamageSpec);
+	ApplyVisibility();
+}
+
+void ASkidPracticeDrone::PlaceAtHover(float HoverZ)
+{
+	const FVector Here = GetActorLocation();
+	SetActorLocation(FVector(Here.X, Here.Y, HoverZ));
+}
+
+void ASkidPracticeDrone::ResetDrone()
+{
+	AdoptDamageSpec();
 	ClearVisuals();
 	ApplyVisibility();
 }

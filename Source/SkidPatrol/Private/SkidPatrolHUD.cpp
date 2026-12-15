@@ -7,6 +7,7 @@
 #include "SkidHoverMovementComponent.h"
 #include "SkidCombatComponent.h"
 #include "SkidPracticeDrone.h"
+#include "SkidCombatFeedbackPresenter.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -96,9 +97,22 @@ void ASkidPatrolHUD::DrawWeaponHeat(ASkidPatrolPlayerController* PC, float Scale
 	DrawRect(Track, X, Y, Width, Height);
 	DrawRect(FillColor, X, Y, Width * HeatFill(Heat, Spec), Height);
 
+	// Presentation pulses from the feedback presenter: a flash on overheat, a tick when the lock clears.
+	const USkidCombatFeedbackPresenter* Presenter = PC->GetPawn() ? PC->GetPawn()->FindComponentByClass<USkidCombatFeedbackPresenter>() : nullptr;
+	if (Presenter && Presenter->GetOverheatFlashSeconds() > 0.f)
+	{
+		DrawRect(FLinearColor(1.f, 0.9f, 0.6f, 0.6f), X, Y, Width, Height);
+	}
+
 	// The lock clears when the bar drops to this notch.
 	const float NotchX = X + Width * RestartNotch(Spec);
 	DrawLine(NotchX, Y, NotchX, Y + Height, FLinearColor::White, 1.f);
+
+	if (Presenter && Presenter->GetReadyTickSeconds() > 0.f)
+	{
+		const float TickX = X + Width + 2.f * Scale;
+		DrawLine(TickX, Y - 3.f * Scale, TickX, Y + Height + 3.f * Scale, FLinearColor::White, 2.f * Scale);
+	}
 
 	// A locked weapon gets a second frame outside the first.
 	auto Frame = [this](float FX, float FY, float FW, float FH, const FLinearColor& Color)
@@ -152,7 +166,7 @@ void ASkidPatrolHUD::DrawDroneBars(ASkidPatrolPlayerController* PC, float Scale,
 	}
 
 	const FSkidDamageState& State = Drone->GetDamageState();
-	const FSkidDamageSpec& Spec = Drone->DamageSpec;
+	const FSkidDamageSpec& Spec = Drone->GetDamageSpec();
 	const float W = 160.f * Scale;
 	const float H = 6.f * Scale;
 	const float X = Anchor.X - W * 0.5f;
@@ -264,12 +278,12 @@ float ASkidPatrolHUD::FillFraction(float Value, float Max)
 
 float ASkidPatrolHUD::HeatFill(const FSkidWeaponHeat& Heat, const FSkidWeaponSpec& Spec)
 {
-	return FillFraction(Heat.Heat, Spec.MaxHeat);
+	return FillFraction(Heat.Heat, Spec.Sanitized().MaxHeat);
 }
 
 float ASkidPatrolHUD::RestartNotch(const FSkidWeaponSpec& Spec)
 {
-	return Spec.RestartFraction;
+	return Spec.Sanitized().RestartFraction;
 }
 
 FString ASkidPatrolHUD::FormatOverheat(bool bOverheated, float ReadyInSeconds)

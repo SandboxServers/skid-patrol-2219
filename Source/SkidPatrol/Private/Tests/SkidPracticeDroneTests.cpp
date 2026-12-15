@@ -6,6 +6,7 @@
 #include "SkidGameTestWorld.h"
 #include "SkidPracticeDrone.h"
 #include "SkidPracticeDroneModel.h"
+#include "SkidPatrolHUD.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -189,8 +190,8 @@ bool FSkidDroneActorReset::RunTest(const FString& Parameters)
 	TestFalse(TEXT("the wreck stops colliding once its timer ends"), Drone->GetActorEnableCollision());
 
 	Drone->ResetDrone();
-	TestNearlyEqual(TEXT("reset restores full shield"), Drone->GetDamageState().Shield, Drone->DamageSpec.MaxShield, 1e-4f);
-	TestNearlyEqual(TEXT("reset restores full armour"), Drone->GetDamageState().Armour, Drone->DamageSpec.MaxArmour, 1e-4f);
+	TestNearlyEqual(TEXT("reset restores full shield"), Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield, 1e-4f);
+	TestNearlyEqual(TEXT("reset restores full armour"), Drone->GetDamageState().Armour, Drone->GetDamageSpec().MaxArmour, 1e-4f);
 	TestTrue(TEXT("reset restores collision"), Drone->GetActorEnableCollision());
 	TestFalse(TEXT("reset clears the wreck"), Drone->IsDestroyed());
 	TestFalse(TEXT("reset clears the hit visuals"), Drone->HasLiveVisuals());
@@ -200,6 +201,55 @@ bool FSkidDroneActorReset::RunTest(const FString& Parameters)
 		Drone->ReceiveShot(ShotDamage, FVector2D(1.f, 0.f));
 	}
 	TestEqual(TEXT("killing it again gives a second completion event"), NativeEvents, 2);
+	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidDroneCustomSpecAdopted, "SkidPatrol.Weapons.Drone.CustomSpecAdopted", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidDroneCustomSpecAdopted::RunTest(const FString& Parameters)
+{
+	FSkidGameWorld W;
+	if (!W.World->HasBegunPlay())
+	{
+		W.World->BeginPlay();
+	}
+
+	// Deferred spawn: the edited spec is in place before BeginPlay, as a placed or Blueprint drone would be.
+	const FTransform Where(FVector(0.f, 0.f, 200.f));
+	ASkidPracticeDrone* Drone = W.World->SpawnActorDeferred<ASkidPracticeDrone>(ASkidPracticeDrone::StaticClass(), Where);
+	if (!TestNotNull(TEXT("drone spawned"), Drone))
+	{
+		return false;
+	}
+	Drone->DamageSpec.MaxShield = 80.f;
+	Drone->DamageSpec.MaxArmour = 40.f;
+	Drone->FinishSpawning(Where);
+	// A bare test world may not dispatch BeginPlay to a late spawn, so dispatch it the way level load would.
+	if (!Drone->HasActorBegunPlay())
+	{
+		Drone->DispatchBeginPlay();
+	}
+	TestTrue(TEXT("drone began play"), Drone->HasActorBegunPlay());
+
+	TestNearlyEqual(TEXT("the model adopted the edited shield"), Drone->GetDamageSpec().MaxShield, 80.f, 1e-4f);
+	TestNearlyEqual(TEXT("the model adopted the edited armour"), Drone->GetDamageSpec().MaxArmour, 40.f, 1e-4f);
+
+	// One hit: the HUD shield bar must read the adopted maximum (72 of 80), not the default 120.
+	Drone->ReceiveShot(ShotDamage, FVector2D(1.f, 0.f));
+	TestNearlyEqual(TEXT("HUD shield bar reads the adopted maximum"), ASkidPatrolHUD::FillFraction(Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield), 0.9f, 1e-4f);
+
+	// 80 shield and 40 armour at 8 per hit is 10 + 5 hits, so the kill comes on hit 15, and only once.
+	int32 NativeEvents = 0;
+	Drone->OnDroneDestroyedNative.AddLambda([&NativeEvents]()
+		{ ++NativeEvents; });
+	int32 Hits = 1;
+	while (!Drone->IsDestroyed() && Hits < 100)
+	{
+		Drone->ReceiveShot(ShotDamage, FVector2D(1.f, 0.f));
+		++Hits;
+	}
+	TestEqual(TEXT("the kill comes from the edited spec, on hit 15"), Hits, 15);
+	TestEqual(TEXT("one completion event for the kill"), NativeEvents, 1);
 	return true;
 }
 

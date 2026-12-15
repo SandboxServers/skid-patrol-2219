@@ -5,6 +5,7 @@
 #include "Engine/World.h"
 #include "InputCoreTypes.h"
 #include "SkidCombatComponent.h"
+#include "SkidCombatFeedbackPresenter.h"
 #include "SkidGameTestWorld.h"
 #include "SkidHoverMovementComponent.h"
 #include "SkidPatrolHUD.h"
@@ -218,7 +219,7 @@ bool FSkidFireResetClearsAll::RunTest(const FString& Parameters)
 	W.SetKey(EKeys::SpaceBar, false);
 	W.Tick(1);
 	TestTrue(TEXT("firing left heat on the gun"), Combat->GetHeat().Heat > 0.f);
-	TestTrue(TEXT("the drone took damage before the reset"), Drone->GetDamageState().Shield < Drone->DamageSpec.MaxShield);
+	TestTrue(TEXT("the drone took damage before the reset"), Drone->GetDamageState().Shield < Drone->GetDamageSpec().MaxShield);
 
 	W.SetKey(EKeys::R, true);
 	W.Tick(1);
@@ -227,8 +228,8 @@ bool FSkidFireResetClearsAll::RunTest(const FString& Parameters)
 
 	TestTrue(FString::Printf(TEXT("reset clears heat (%.5f)"), Combat->GetHeat().Heat), FMath::Abs(Combat->GetHeat().Heat) < 1e-3f);
 	TestFalse(TEXT("reset clears the overheat lock"), Combat->GetHeat().bOverheated);
-	TestNearlyEqual(TEXT("reset restores drone shield"), Drone->GetDamageState().Shield, Drone->DamageSpec.MaxShield, 1e-3f);
-	TestNearlyEqual(TEXT("reset restores drone armour"), Drone->GetDamageState().Armour, Drone->DamageSpec.MaxArmour, 1e-3f);
+	TestNearlyEqual(TEXT("reset restores drone shield"), Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield, 1e-3f);
+	TestNearlyEqual(TEXT("reset restores drone armour"), Drone->GetDamageState().Armour, Drone->GetDamageSpec().MaxArmour, 1e-3f);
 	TestEqual(TEXT("still one drone after reset"), CountDrones(W.World), 1);
 	return true;
 }
@@ -243,11 +244,58 @@ bool FSkidFireOneDroneSpawned::RunTest(const FString& Parameters)
 	}
 	TestEqual(TEXT("one practice drone after start"), CountDrones(W.World), 1);
 
+	// The drone sits at the skid's hover height, so the shot line meets its collision.
+	ASkidPracticeDrone* Drone = FindDrone(W.World);
+	ASkidPawn* Skid = Cast<ASkidPawn>(W.Controller->GetPawn());
+	if (TestNotNull(TEXT("drone"), Drone) && TestNotNull(TEXT("skid"), Skid))
+	{
+		TestTrue(TEXT("hover plane captured"), Skid->GetSkidMovement()->IsHoverPlaneCaptured());
+		TestNearlyEqual(TEXT("drone sits at hover height"), static_cast<float>(Drone->GetActorLocation().Z), Skid->GetSkidMovement()->GetHoverZ(), 1.f);
+	}
+
 	W.SetKey(EKeys::R, true);
 	W.Tick(1);
 	W.SetKey(EKeys::R, false);
 	W.Tick(1);
 	TestEqual(TEXT("one practice drone after reset"), CountDrones(W.World), 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidFireFeedbackPulses, "SkidPatrol.Game.Fire.FeedbackPulses", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidFireFeedbackPulses::RunTest(const FString& Parameters)
+{
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartFireWorld(W)))
+	{
+		return false;
+	}
+	USkidCombatComponent* Combat = W.Controller->GetCombat();
+	USkidCombatFeedbackPresenter* Presenter = W.Controller->GetPawn() ? W.Controller->GetPawn()->FindComponentByClass<USkidCombatFeedbackPresenter>() : nullptr;
+	if (!TestNotNull(TEXT("combat component"), Combat) || !TestNotNull(TEXT("feedback presenter"), Presenter))
+	{
+		return false;
+	}
+
+	W.SetKey(EKeys::SpaceBar, true);
+	int32 Frames = 0;
+	while (!Combat->GetHeat().bOverheated && Frames < MaxFireFrames)
+	{
+		W.Tick(1);
+		++Frames;
+	}
+	TestTrue(TEXT("holding fire overheats the gun"), Combat->GetHeat().bOverheated);
+	TestTrue(TEXT("the overheat flashes the heat bar"), Presenter->GetOverheatFlashSeconds() > 0.f);
+
+	// Release, let the gun cool to the restart level, and the lock clears with a ready tick.
+	W.SetKey(EKeys::SpaceBar, false);
+	Frames = 0;
+	while (Combat->GetHeat().bOverheated && Frames < MaxFireFrames)
+	{
+		W.Tick(1);
+		++Frames;
+	}
+	TestFalse(TEXT("the gun unlocks once cooled"), Combat->GetHeat().bOverheated);
+	TestTrue(TEXT("the ready tick shows when the lock clears"), Presenter->GetReadyTickSeconds() > 0.f);
 	return true;
 }
 
@@ -277,7 +325,7 @@ bool FSkidFireHudReadsLiveState::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("heat bar fill is heat over max"), ASkidPatrolHUD::HeatFill(Heat, Spec), Heat.Heat / Spec.MaxHeat, 1e-5f);
 	TestNearlyEqual(TEXT("restart notch sits at 40 percent"), ASkidPatrolHUD::RestartNotch(Spec), 0.4f, 1e-6f);
 
-	const float ShieldFill = ASkidPatrolHUD::FillFraction(Drone->GetDamageState().Shield, Drone->DamageSpec.MaxShield);
+	const float ShieldFill = ASkidPatrolHUD::FillFraction(Drone->GetDamageState().Shield, Drone->GetDamageSpec().MaxShield);
 	TestTrue(FString::Printf(TEXT("drone shield bar drops after hits (%.3f)"), ShieldFill), ShieldFill < 1.f);
 	return true;
 }

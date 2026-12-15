@@ -162,15 +162,20 @@ void USkidCombatComponent::FireShot(int64 StepIndex)
 	FCollisionQueryParams QueryParams(FName(TEXT("SkidPracticeShot")), false);
 	QueryParams.AddIgnoredActor(Owner);
 
-	FHitResult Hit;
-	const bool bHit = World->LineTraceSingleByObjectType(Hit, Start, End, ObjectParams, QueryParams);
-	LastShotHit = bHit ? Hit.GetActor() : nullptr;
-	if (!bHit)
+	// Only the practice drone takes the shot. Other dynamic actors on the line are passed over, not hit, so a prop
+	// or another pawn cannot absorb a shot meant for the drone.
+	TArray<FHitResult> Hits;
+	World->LineTraceMultiByObjectType(Hits, Start, End, ObjectParams, QueryParams);
+	ASkidPracticeDrone* Drone = nullptr;
+	for (const FHitResult& Candidate : Hits)
 	{
-		return;
+		if (ASkidPracticeDrone* Found = Cast<ASkidPracticeDrone>(Candidate.GetActor()))
+		{
+			Drone = Found;
+			break;
+		}
 	}
-
-	ASkidPracticeDrone* Drone = Cast<ASkidPracticeDrone>(Hit.GetActor());
+	LastShotHit = Drone;
 	if (!Drone)
 	{
 		return;

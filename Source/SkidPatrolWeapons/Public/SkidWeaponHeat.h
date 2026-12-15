@@ -11,16 +11,18 @@ struct SKIDPATROLWEAPONS_API FSkidWeaponSpec
 {
 	GENERATED_BODY()
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0"))
 	float FireInterval = 0.12f;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0"))
 	float HeatPerShot = 8.f;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
+	/** Heat at which the weapon locks. Code clamps to at least 1, see Sanitized(). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "1"))
 	float MaxHeat = 100.f;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
+	/** Cooling per second. Code clamps to at least 0.01, so a lock always clears. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0.01"))
 	float CoolPerSecond = 35.f;
 	/** Fraction of MaxHeat the weapon must cool to after overheating. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0", ClampMax = "0.99"))
 	float RestartFraction = 0.4f;
 	/** Damage per accepted hit. Passed to the target's damage state; the weapon never touches shield or armour. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0"))
@@ -29,8 +31,14 @@ struct SKIDPATROLWEAPONS_API FSkidWeaponSpec
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon", meta = (ClampMin = "0"))
 	float RangeCm = 6000.f;
 
+	/**
+	 * A copy with every field clamped to a usable range. Editor clamps only reach the Details panel, so the weapon
+	 * clamps again in code: MaxHeat 0 would overheat on every shot, and CoolPerSecond 0 would lock the gun for good.
+	 */
+	FSkidWeaponSpec Sanitized() const;
+
 	/** Heat the weapon must cool to before it fires again after an overheat. */
-	float GetRestartHeat() const { return MaxHeat * RestartFraction; }
+	float GetRestartHeat() const;
 };
 
 /** What one fixed step did to the weapon. */

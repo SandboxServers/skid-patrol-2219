@@ -9,6 +9,25 @@ namespace
 	constexpr float OverheatTolerance = 1e-3f;
 }
 
+FSkidWeaponSpec FSkidWeaponSpec::Sanitized() const
+{
+	FSkidWeaponSpec Out = *this;
+	Out.FireInterval = FMath::Max(0.f, FireInterval);
+	Out.HeatPerShot = FMath::Max(0.f, HeatPerShot);
+	Out.MaxHeat = FMath::Max(1.f, MaxHeat);
+	Out.CoolPerSecond = FMath::Max(0.01f, CoolPerSecond);
+	Out.RestartFraction = FMath::Clamp(RestartFraction, 0.f, 0.99f);
+	Out.DamagePerHit = FMath::Max(0.f, DamagePerHit);
+	Out.RangeCm = FMath::Max(0.f, RangeCm);
+	return Out;
+}
+
+float FSkidWeaponSpec::GetRestartHeat() const
+{
+	const FSkidWeaponSpec Safe = Sanitized();
+	return Safe.MaxHeat * Safe.RestartFraction;
+}
+
 bool FSkidWeaponHeat::TryFire(const FSkidWeaponSpec& Spec)
 {
 	if (bOverheated || Cooldown > 0.f)
@@ -35,8 +54,10 @@ void FSkidWeaponHeat::Tick(const FSkidWeaponSpec& Spec, float DeltaSeconds)
 	}
 }
 
-FSkidWeaponStepResult FSkidWeaponHeat::Step(const FSkidWeaponSpec& Spec, float StepSeconds, bool bFireHeld)
+FSkidWeaponStepResult FSkidWeaponHeat::Step(const FSkidWeaponSpec& InSpec, float StepSeconds, bool bFireHeld)
 {
+	const FSkidWeaponSpec Spec = InSpec.Sanitized();
+	const float RestartHeat = Spec.GetRestartHeat();
 	FSkidWeaponStepResult Result;
 	const float Dt = FMath::Max(0.f, StepSeconds);
 
@@ -63,7 +84,7 @@ FSkidWeaponStepResult FSkidWeaponHeat::Step(const FSkidWeaponSpec& Spec, float S
 	}
 
 	Heat = FMath::Max(0.f, Heat - Spec.CoolPerSecond * Dt);
-	if (bOverheated && Heat <= Spec.GetRestartHeat() + OverheatTolerance)
+	if (bOverheated && Heat <= RestartHeat + OverheatTolerance)
 	{
 		bOverheated = false;
 		Result.bReadyThisStep = true;
@@ -78,9 +99,10 @@ void FSkidWeaponHeat::Reset()
 	bOverheated = false;
 }
 
-float FSkidWeaponHeat::GetReadyInSeconds(const FSkidWeaponSpec& Spec) const
+float FSkidWeaponHeat::GetReadyInSeconds(const FSkidWeaponSpec& InSpec) const
 {
-	if (!bOverheated || Spec.CoolPerSecond <= 0.f)
+	const FSkidWeaponSpec Spec = InSpec.Sanitized();
+	if (!bOverheated)
 	{
 		return 0.f;
 	}

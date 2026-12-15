@@ -180,4 +180,35 @@ bool FSkidWeaponStepReadyInSeconds::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidWeaponInvalidSpecClamped, "SkidPatrol.Weapons.Heat.InvalidSpecClamped", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidWeaponInvalidSpecClamped::RunTest(const FString& Parameters)
+{
+	FSkidWeaponSpec Spec;
+	Spec.MaxHeat = 0.f;
+	Spec.CoolPerSecond = 0.f;
+	const FSkidWeaponSpec Safe = Spec.Sanitized();
+	TestTrue(TEXT("MaxHeat is clamped to at least 1"), Safe.MaxHeat >= 1.f);
+	TestTrue(TEXT("CoolPerSecond is clamped above zero"), Safe.CoolPerSecond > 0.f);
+
+	// A zero MaxHeat must not overheat and unlock on the same step.
+	FSkidWeaponHeat W;
+	int32 SameStep = 0;
+	for (int32 Step = 0; Step < 240; ++Step)
+	{
+		const FSkidWeaponStepResult Result = W.Step(Spec, 1.f / 120.f, true);
+		if (Result.bOverheatedThisStep && Result.bReadyThisStep)
+		{
+			++SameStep;
+		}
+	}
+	TestEqual(TEXT("no step both overheats and unlocks"), SameStep, 0);
+
+	// A zero cooling rate must still report a ready time while locked, so the HUD has a reason to show.
+	FSkidWeaponHeat Locked;
+	Locked.Heat = 100.f;
+	Locked.bOverheated = true;
+	TestTrue(TEXT("a locked weapon reports a ready time"), Locked.GetReadyInSeconds(Spec) > 0.f);
+	return true;
+}
+
 #endif

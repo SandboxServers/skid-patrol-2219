@@ -163,6 +163,21 @@ void ASkidPatrolPlayerController::OnPossess(APawn* InPawn)
 
 	EnsureCombatRig(Cast<ASkidPawn>(InPawn));
 
+	// The practice drone sits at the skid's hover height, so the shot line meets its collision. The hover plane is
+	// captured when the pawn begins play, so it is known here.
+	if (ASkidPawn* Skid = Cast<ASkidPawn>(InPawn))
+	{
+		USkidHoverMovementComponent* Movement = Skid->GetSkidMovement();
+		ASkidPatrolGameMode* Mode = GetWorld() ? Cast<ASkidPatrolGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
+		if (Mode && Movement && Movement->IsHoverPlaneCaptured())
+		{
+			if (ASkidPracticeDrone* Drone = Mode->GetPracticeDrone())
+			{
+				Drone->PlaceAtHover(Movement->GetHoverZ());
+			}
+		}
+	}
+
 	// Remove first, inside ApplyContextFor, so re-possession never stacks a context.
 	ApplyContextFor(GetActiveScheme());
 }

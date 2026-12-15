@@ -63,6 +63,23 @@ public:
 	float GetKickOffsetCm() const;
 
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void BeginPlay() override;
+	virtual void PostLoad() override;
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
+
+	/**
+	 * Copies DamageSpec into the model and starts a fresh life. Runs at load, edit and BeginPlay, so a placed or
+	 * Blueprint drone with an edited DamageSpec uses that spec from the first hit.
+	 */
+	void AdoptDamageSpec();
+
+	/** The spec the model is using. The HUD and tests read this, never DamageSpec directly. */
+	const FSkidDamageSpec& GetDamageSpec() const { return Model.Spec; }
+
+	/** Moves the drone to the skid's hover height, keeping its X and Y. */
+	void PlaceAtHover(float HoverZ);
 
 private:
 	void ApplyVisibility();

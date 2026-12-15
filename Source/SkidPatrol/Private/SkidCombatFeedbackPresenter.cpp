@@ -74,6 +74,16 @@ void USkidCombatFeedbackPresenter::OnFeedback(ESkidCombatFeedback Event)
 	{
 		ShowMuzzle();
 	}
+	else if (Event == ESkidCombatFeedback::Overheat)
+	{
+		OverheatFlashRemaining = OverheatFlashSeconds;
+		UpdateTickEnabled();
+	}
+	else if (Event == ESkidCombatFeedback::WeaponReady)
+	{
+		ReadyTickRemaining = ReadyTickSeconds;
+		UpdateTickEnabled();
+	}
 	Play(Event);
 }
 
@@ -114,6 +124,9 @@ void USkidCombatFeedbackPresenter::StopAll()
 	}
 	Playing.Empty();
 	HideMuzzle();
+	OverheatFlashRemaining = 0.f;
+	ReadyTickRemaining = 0.f;
+	UpdateTickEnabled();
 }
 
 bool USkidCombatFeedbackPresenter::IsMuzzleVisible() const
@@ -129,6 +142,14 @@ void USkidCombatFeedbackPresenter::TickComponent(float DeltaTime, ELevelTick Tic
 	{
 		HideMuzzle();
 	}
+	OverheatFlashRemaining = FMath::Max(0.f, OverheatFlashRemaining - DeltaTime);
+	ReadyTickRemaining = FMath::Max(0.f, ReadyTickRemaining - DeltaTime);
+	UpdateTickEnabled();
+}
+
+void USkidCombatFeedbackPresenter::UpdateTickEnabled()
+{
+	SetComponentTickEnabled(MuzzleSecondsRemaining > 0.f || OverheatFlashRemaining > 0.f || ReadyTickRemaining > 0.f);
 }
 
 void USkidCombatFeedbackPresenter::ShowMuzzle()
@@ -139,7 +160,7 @@ void USkidCombatFeedbackPresenter::ShowMuzzle()
 		Muzzle->SetVisibility(true);
 	}
 	MuzzleSecondsRemaining = MuzzleSeconds;
-	SetComponentTickEnabled(true);
+	UpdateTickEnabled();
 }
 
 void USkidCombatFeedbackPresenter::HideMuzzle()
@@ -149,7 +170,6 @@ void USkidCombatFeedbackPresenter::HideMuzzle()
 	{
 		Muzzle->SetVisibility(false);
 	}
-	SetComponentTickEnabled(false);
 }
 
 void USkidCombatFeedbackPresenter::EnsureMuzzle()
