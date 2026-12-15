@@ -46,7 +46,7 @@ export function amendmentText(body) {
  * the live permission check. Every other association (OWNER, MEMBER, COLLABORATOR, NONE, or one the App cannot
  * see for an org member) reaches the live check, which is the only authority.
  */
-export const OUTSIDER_ROLES = new Set(['CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR']);
+export const OUTSIDER_ROLES = new Set(['FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR']);
 export const isClearOutsider = (c) => OUTSIDER_ROLES.has(c?.association);
 
 /**
