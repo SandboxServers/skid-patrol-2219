@@ -1,6 +1,16 @@
 // Tiny GitHub REST client (Node 22 fetch, no dependencies) and the effect executor.
 
 import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { factoryBotLogin } from './config.mjs';
+import { blockingOpen, diffIndex, foldSection, inlineComment, normalizeThread, partitionComments, resolvable } from './threads.mjs';
+
+/** A line for the run log and the job summary. Thread and review trouble is logged here, never fatal. */
+export function note(msg) {
+  console.error(`[factory] ${msg}`);
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (file) { try { appendFileSync(file, `- ${msg}\n`); } catch { /* no summary file: the console line is enough */ } }
+}
 
 // Local fallbacks so the CLI works on the workstation: gh's login and the origin remote.
 function sh(cmd, args) { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } }
@@ -37,7 +47,37 @@ export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKE
     }
     return out;
   }
-  return { repo, req, paged };
+  /** GraphQL: the REST host's /graphql endpoint. Errors in the body are thrown, not returned. */
+  async function gql(query, variables = {}) {
+    const out = await req('POST', '/graphql', { query, variables });
+    if (out?.errors?.length) throw new Error(`graphql: ${out.errors.map((e) => e.message).join('; ')}`);
+    return out?.data ?? {};
+  }
+  return { repo, req, paged, gql };
+}
+
+const THREADS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$after:String){
+  repository(owner:$owner,name:$name){ pullRequest(number:$number){
+    reviewThreads(first:100, after:$after){
+      pageInfo{ hasNextPage endCursor }
+      nodes{ id isResolved isOutdated path line originalLine startLine originalStartLine
+        comments(first:50){ nodes{ databaseId author{ login } authorAssociation body createdAt commit{ oid } } } }
+  } } }`;
+
+/** Every review thread on a PR, normalised (see threads.mjs). Throws when GitHub cannot be read. */
+export async function readThreads(gh, pr, bot = factoryBotLogin()) {
+  const [owner, name] = gh.repo.split('/');
+  const out = [];
+  let after = null;
+  for (let page = 0; page < 50; page++) {
+    const data = await gh.gql(THREADS_QUERY, { owner, name, number: pr, after });
+    const conn = data.repository?.pullRequest?.reviewThreads;
+    if (!conn) throw new Error(`no review threads for PR #${pr}`);
+    out.push(...conn.nodes.map((n) => normalizeThread(n, bot)));
+    if (!conn.pageInfo?.hasNextPage) break;
+    after = conn.pageInfo.endCursor;
+  }
+  return out;
 }
 
 /** Chronological texts of an issue or PR thread: body, then comments, then review bodies. */
@@ -90,9 +130,46 @@ export async function prFiles(gh, number) {
   return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
 }
 
+/**
+ * Post a review. Comments on lines in the diff go inline (each thread then anchors to its line); the rest are
+ * folded into the body. A 422 on the inline post is the last resort: everything is folded and posted again.
+ */
+async function postReview(gh, e) {
+  let index = null;
+  try { index = diffIndex(await gh.paged(`/repos/{repo}/pulls/${e.pr}/files`)); }
+  catch (err) { note(`review on PR #${e.pr}: could not read the diff, folding every comment (${err.message})`); }
+  const { inline, folded } = index ? partitionComments(e.comments, index) : { inline: [], folded: e.comments };
+  const body = e.body + foldSection(folded);
+  const send = (payload) => gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: payload.event, body: payload.body, comments: payload.comments });
+  try {
+    await send({ event: e.event, body, comments: inline.map(inlineComment) });
+  } catch (err) {
+    if (!/422/.test(err.message)) throw err;
+    note(`review on PR #${e.pr}: inline comments refused, folding all ${e.comments.length} into the body (${err.message})`);
+    const all = e.body + foldSection(e.comments);
+    try { await send({ event: e.event, body: all, comments: [] }); }
+    catch (err2) {
+      // GitHub refuses REQUEST_CHANGES on a pull request the same account opened (factory PRs are opened by
+      // the App). The status check carries the verdict, so post the review as a plain comment.
+      if (!/422/.test(err2.message) || e.event === 'COMMENT') throw err2;
+      await send({ event: 'COMMENT', body: `**Changes requested.**\n\n${all}`, comments: [] });
+    }
+  }
+}
+
 /** Execute planned effects in order. Returns a log of what happened. */
 export async function execute(gh, effects, { dryRun = false } = {}) {
   const log = [];
+  // Thread state, read live: a hold or a resolve must see what GitHub says now, not what the plan saw.
+  // null when GitHub cannot be read: each caller then refuses the thread work (or holds the status) rather than guess.
+  const threadCache = new Map();
+  const threadsOf = async (pr) => {
+    if (!threadCache.has(pr)) {
+      try { threadCache.set(pr, await readThreads(gh, pr)); }
+      catch (err) { note(`could not read the review threads of PR #${pr}: ${err.message}`); threadCache.set(pr, null); }
+    }
+    return threadCache.get(pr);
+  };
   for (const e of effects) {
     if (dryRun) { log.push({ ...e, dryRun: true }); continue; }
     switch (e.op) {
@@ -127,25 +204,41 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
         break;
       }
       case 'review':
-        try {
-          await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body: e.body, comments: e.comments });
-        } catch (err) {
-          // Inline comments on lines outside the diff are rejected; fall back to one review with them folded in.
-          if (!/422/.test(err.message)) throw err;
-          const folded = e.comments.map((c) => `- \`${c.path}:${c.line}\` ${c.body}`).join('\n');
-          const body = folded ? `${e.body}\n\n${folded}` : e.body;
-          try {
-            await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: e.event, body });
-          } catch (err2) {
-            // GitHub refuses REQUEST_CHANGES on a pull request the same account opened (factory PRs are opened by
-            // the App). The status check carries the verdict, so post the review as a plain comment.
-            if (!/422/.test(err2.message) || e.event === 'COMMENT') throw err2;
-            await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/reviews`, { commit_id: e.commitId, event: 'COMMENT', body: `**Changes requested.**\n\n${body}` });
-          }
-        }
+        await postReview(gh, e);
         break;
+      case 'note':
+        note(e.message); break;
+      case 'replyThread': {
+        // A reply lands only in a factory thread that is still open on this PR. Anything else is logged and skipped.
+        const list = await threadsOf(e.pr);
+        if (!list) { e.skipped = 'unreadable'; break; }
+        const t = list.find((x) => x.id === e.threadId);
+        if (!t) { note(`reply skipped: thread ${e.threadId} is not on PR #${e.pr}`); e.skipped = 'not-in-pr'; break; }
+        if (!t.factory || t.resolved || t.firstCommentId == null) { note(`reply skipped: thread on PR #${e.pr} is not an open factory thread`); e.skipped = 'not-open-factory'; break; }
+        try { await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/comments/${t.firstCommentId}/replies`, { body: e.body }); }
+        catch (err) { note(`reply to a thread on PR #${e.pr} failed: ${err.message}`); e.skipped = 'failed'; }
+        break;
+      }
+      case 'resolveThread': {
+        // The reviewer that opened the thread closes it, and only after its evidence is in the thread.
+        const list = await threadsOf(e.pr);
+        if (!list) { e.skipped = 'unreadable'; break; }
+        const t = list.find((x) => x.id === e.threadId);
+        if (!t || !resolvable(t, e.agent)) { note(`resolve skipped on PR #${e.pr}: ${e.agent} does not own an open factory thread ${e.threadId}`); e.skipped = 'not-owner'; break; }
+        try {
+          if (t.firstCommentId != null) await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/comments/${t.firstCommentId}/replies`, { body: e.evidence });
+          await gh.gql('mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread{ id isResolved } } }', { id: e.threadId });
+          threadCache.delete(e.pr);
+        } catch (err) { note(`resolve failed on PR #${e.pr}: ${err.message}`); e.skipped = 'failed'; }
+        break;
+      }
       case 'dismissReviews': {
         // A passing re-review must clear this agent's earlier "changes requested", which a plain COMMENT never does.
+        // A thread still blocking the PR keeps the request in place: the hold is re-checked on live threads.
+        if (e.holdOnThreads) {
+          const open = await threadsOf(e.pr);
+          if (open === null || blockingOpen(open).length) { note(`dismissal held on PR #${e.pr}: ${open === null ? 'the review threads could not be read' : 'a blocking review thread is open'}`); e.skipped = 'held'; break; }
+        }
         const reviews = await gh.paged(`/repos/{repo}/pulls/${e.pr}/reviews`);
         for (const rv of reviews) {
           if (rv.state !== 'CHANGES_REQUESTED' || rv.user?.login !== e.by || !(rv.body ?? '').includes(`agent=${e.agent}`)) continue;
@@ -158,8 +251,20 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
         try { await gh.req('POST', `/repos/{repo}/pulls/${e.pr}/requested_reviewers`, { reviewers: e.reviewers }); }
         catch (err) { if (!/422/.test(err.message)) throw err; } // e.g. already reviewed or not a collaborator: the mention still notifies
         break;
-      case 'status':
-        await gh.req('POST', `/repos/{repo}/statuses/${e.sha}`, { state: e.state, context: e.context, description: e.description.slice(0, 140), target_url: e.targetUrl }); break;
+      case 'status': {
+        // A success is held while a blocking factory thread is open, whatever the plan thought: threads are
+        // re-read here, after any resolves this run made.
+        if (e.holdOnThreads && e.state === 'success') {
+          const threads = await threadsOf(e.pr);
+          if (threads === null) { e.state = 'failure'; e.description = 'Could not read the review threads.'; note(`status ${e.context} held on PR #${e.pr}: threads unreadable`); }
+          else {
+            const open = blockingOpen(threads);
+            if (open.length) { e.state = 'failure'; e.description = `Blocking review thread open (${open.length}).`; note(`status ${e.context} held on PR #${e.pr}: ${open.length} blocking thread(s) open`); }
+          }
+        }
+        await gh.req('POST', `/repos/{repo}/statuses/${e.sha}`, { state: e.state, context: e.context, description: e.description.slice(0, 140), target_url: e.targetUrl });
+        break;
+      }
       case 'draftRelease':
         e.result = await gh.req('POST', `/repos/{repo}/releases`, { tag_name: e.tag, name: e.name, body: e.body, draft: true }); break;
       case 'dispatch':

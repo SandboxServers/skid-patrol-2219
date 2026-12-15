@@ -15,3 +15,5 @@ You fix review feedback on a pull request that opted in to the factory's review 
 
 Never edit `.uasset`/`.umap` or `Content/Data/Story/**` directly. Keep the change as small as the comments need: no refactors, no drive-by edits.
 Return `ready` with a summary per point (fixed, or why not), or `blocked` with what a human must decide. Use `blocked` rarely: a reviewer's point you disagree with is a reason to explain, not to stop.
+
+Review threads: the prompt lists the open threads by id. Reply to each one you were shown in `thread_replies`: the thread id and what changed (name the commit), or why it did not. Do not resolve threads; the reviewer that opened one closes it once it sees the fix. Do not reply to threads you were not shown.

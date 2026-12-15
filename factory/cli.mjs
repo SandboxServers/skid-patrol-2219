@@ -20,7 +20,8 @@ import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } fr
 import { validate, stripUnknown } from './lib/validate.mjs';
 import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
-import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
+import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads } from './lib/github.mjs';
+import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
@@ -213,6 +214,9 @@ const fileSha = (path) => createHash('sha256').update(readFileSync(path)).digest
 /** Agents that work against the issue a pull request implements. */
 const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
 
+/** Agents that see a pull request's review threads: reviewers close theirs, fixers answer them. */
+const THREAD_READERS = new Set(['code-reviewer', 'originality-reviewer', 'review-fixer', ...IMPLEMENTERS]);
+
 /**
  * What one run cost and did, written to out/run.json beside the result (and summarised in the job log),
  * so model and effort choices can be judged on evidence.
@@ -272,6 +276,13 @@ async function cmdRun(a) {
       } catch (e) { console.error(`could not fetch the spec for PR #${w.subject.number}: ${e.message}`); }
     }
   }
+  // Reviewers and fixers of a pull request are shown its review threads: what is open, what must be answered.
+  // A failed read leaves them out of the prompt; apply reads them again before it decides anything.
+  let threads;
+  if (a.offline !== true && w.subject?.type === 'pr' && THREAD_READERS.has(agent)) {
+    try { threads = await readThreads(client(), w.subject.number); }
+    catch (e) { console.error(`could not read the review threads of PR #${w.subject.number}; they are not in the prompt: ${e.message}`); }
+  }
   // The brief and plan go in whole, verified against the pin taken at approval. An implementer on an
   // issue cannot start without them.
   let contract;
@@ -309,7 +320,7 @@ async function cmdRun(a) {
   // Windows-lane agents run on the workstation, and spec context is the project's word: only what
   // project members and the factory wrote.
   const projectOnly = (w.lane ?? ROSTER[agent]?.lane) === 'windows' || contextRole === 'spec';
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, projectOnly, contextRole });
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, projectOnly, contextRole, threads });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -435,11 +446,32 @@ export async function staleReason(gh, subject, ownPush) {
   return null;
 }
 
-/** Fold this run's telemetry into the subject's scorecard. Measuring must never fail the job. */
-async function scorecard(gh, subject, outDir) {
+/** Fold this run's telemetry, and what it did to review threads, into the subject's scorecard. Measuring must never fail the job. */
+async function scorecard(gh, subject, outDir, events = []) {
   const f = join(outDir, 'run.json');
   if (!subject?.number || !existsSync(f)) return;
-  try { await recordRun(gh, subject, readJson(f)); } catch (e) { console.error(`scorecard not updated: ${e.message}`); }
+  try { await recordRun(gh, subject, readJson(f), { events }); } catch (e) { console.error(`scorecard not updated: ${e.message}`); }
+}
+
+/**
+ * The PR's review threads as apply sees them before it plans, or undefined for a subject with none to read.
+ * A reviewer must not decide the PR's status without knowing its threads: if they cannot be read, the run fails
+ * and the status stays pending. A fixer without them simply gets no replies.
+ */
+async function snapshotThreads(gh, subject, agent) {
+  if (subject?.type !== 'pr' || !THREAD_READERS.has(agent)) return undefined;
+  try { return await readThreads(gh, subject.number); }
+  catch (e) {
+    if (REVIEW_AGENTS.includes(agent)) throw new Error(`could not read the review threads of PR #${subject.number}; nothing was applied: ${e.message}`);
+    console.error(`could not read the review threads of PR #${subject.number}; no replies posted: ${e.message}`);
+    return undefined;
+  }
+}
+
+/** The threads after this run's effects, for the scorecard's events. Null when they cannot be read. */
+async function threadsAfter(gh, subject) {
+  try { return await readThreads(gh, subject.number); }
+  catch (e) { console.error(`review threads not re-read for the scorecard: ${e.message}`); return null; }
 }
 
 /** `scorecard --pr N | --issue N` publishes one card's roll-up now (it happens on close anyway); `scorecard report [--limit N] [--json]` adds them up for a retro. */
@@ -493,9 +525,13 @@ async function cmdApply(a) {
   // pushed.json is written by `push` in this job when it pushed the agent's commits.
   const pushedFile = join(outDir, 'pushed.json');
   const pushed = existsSync(pushedFile) ? readJson(pushedFile) : null;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: dry ? undefined : Boolean(pushed) });
-  const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
-  if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
+  if (dry) {
+    // A dry run plans against the threads in --threads (a JSON array of threads as threads.mjs normalises them), or none.
+    const threads = a.threads ? readJson(String(a.threads)) : [];
+    const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: undefined, threads });
+    console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
+    return;
+  }
   const gh = client();
   const stale = await staleReason(gh, w.subject, pushed?.sha);
   if (stale) {
@@ -504,9 +540,15 @@ async function cmdApply(a) {
     await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
   }
+  const threads = await snapshotThreads(gh, w.subject, agent);
+  const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: Boolean(pushed), threads });
+  const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
-  await scorecard(gh, w.subject, outDir);
+  // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
+  const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
+  const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
+  await scorecard(gh, w.subject, outDir, events);
   // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
   if (w.subject?.type === 'pr' && ['code-reviewer', 'originality-reviewer', 'perf-sentinel'].includes(agent)) {
     const ready = await announceIfReady(gh, w.subject.number, { execute });

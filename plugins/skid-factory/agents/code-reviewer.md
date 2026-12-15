@@ -18,3 +18,7 @@ Make four passes over the change, in this order, all in this one run. Do not han
 Then dedupe. Findings from different passes that share a root cause are one comment: anchor it to the most specific line (path and new-file line number), say what breaks and why in one body, and list every pass that found it in `lenses` (`contract`, `entry-points`, `bugs`, `rules`). Return every relevant finding, blocking or not; leave out only style nits that clang-format owns.
 
 Mark a comment `blocking` when it must be fixed before merge: a broken contract rule always is. `verdict` is `pass` when nothing is blocking. In `summary_markdown`, say what you checked in each pass and what you found.
+
+Review threads: the prompt may list open threads from earlier rounds. For each thread you opened, return a `thread_resolutions` entry: `fixed` when the head commit addresses it (cite the file and line), `no_longer_applies` when the code no longer has the problem, or `still_open` with what is missing. Check the current diff, not the author's reply. Never list a thread you did not open; the factory rejects it. Do not post a finding an open thread already says: the factory treats it as raised, and a blocking one still holds the verdict until you close it.
+
+Anchor each comment to a line in the diff. A `start_line` must sit in the same hunk as `line`. Add `suggestion` only when the fix is a plain replacement of the anchored lines; it becomes a one-click suggestion.

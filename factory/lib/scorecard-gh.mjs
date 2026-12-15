@@ -2,7 +2,8 @@
 // While work is open the comment is only the ledger (an HTML comment); closing publishes the roll-up.
 
 import { factoryBotLogin, LABELS } from './config.mjs';
-import { parseLedger, addRun, mergeLedgers, runEntry, render, aggregate, ledgerMarker, MAX_BODY, SCORECARD_TAG } from './scorecard.mjs';
+import { parseLedger, addRun, addThreadEvents, mergeLedgers, runEntry, render, aggregate, ledgerMarker, MAX_BODY, SCORECARD_TAG } from './scorecard.mjs';
+import { readThreads } from './github.mjs';
 
 /** A commit the factory made: its own bot account, or the identity its jobs commit under. */
 export function isFactoryCommit(c, bot) {
@@ -27,12 +28,18 @@ export async function fetchFacts(gh, subject, bot = factoryBotLogin()) {
     const pr = await gh.req('GET', `/repos/{repo}/pulls/${n}`);
     const commits = await gh.paged(`/repos/{repo}/pulls/${n}/commits`);
     const reviews = await gh.paged(`/repos/{repo}/pulls/${n}/reviews`);
-    return {
+    const facts = {
       kind: 'pr', created_at: pr.created_at, merged_at: pr.merged_at, closed_at: pr.closed_at,
       commits: commits.map((c) => ({ author: c.author?.login ?? c.commit?.author?.name, bot: isFactoryCommit(c, bot) })),
       reviews: reviews.filter((r) => r.user?.login === bot).length,
       files: pr.changed_files, additions: pr.additions, deletions: pr.deletions,
     };
+    // Human review threads are a count for the retro only. Reading them needs GraphQL; without it the row is left out.
+    try {
+      const threads = (await readThreads(gh, n, bot)).filter((t) => !t.factory);
+      facts.human_threads = { total: threads.length, resolved: threads.filter((t) => t.resolved).length };
+    } catch { /* the card still goes up without the row */ }
+    return facts;
   }
   const issue = await gh.req('GET', `/repos/{repo}/issues/${n}`);
   let approved_at = null;
@@ -68,12 +75,12 @@ async function bodyFor(gh, subject, bot, primary, ledger) {
  * write is checked by reading it back and retried if a racing writer overwrote it, and duplicate cards
  * (two jobs both found none) are folded into the oldest.
  */
-export async function recordRun(gh, subject, telemetry, { attempts = 3 } = {}) {
+export async function recordRun(gh, subject, telemetry, { attempts = 3, events = [] } = {}) {
   const bot = factoryBotLogin();
   const entry = runEntry(telemetry);
   for (let i = 0; i < attempts; i++) {
     const cards = await findCards(gh, subject.number, bot);
-    const ledger = addRun(mergeLedgers(...cards.map((c) => parseLedger(c.body))), entry);
+    const ledger = addThreadEvents(addRun(mergeLedgers(...cards.map((c) => parseLedger(c.body))), entry), events);
     const body = await bodyFor(gh, subject, bot, cards[0], ledger);
     if (cards[0]) await gh.req('PATCH', `/repos/{repo}/issues/comments/${cards[0].id}`, { body });
     else await gh.req('POST', `/repos/{repo}/issues/${subject.number}/comments`, { body });

@@ -14,7 +14,7 @@ import { findSpec, pinComment, latestPin, resolveContract, sha256 } from '../fac
 import { stripUnknown } from '../factory/lib/validate.mjs';
 import { mkdtempSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { MAX_HOPS, LABELS } from '../factory/lib/config.mjs';
+import { MAX_HOPS, LABELS, factoryBotLogin } from '../factory/lib/config.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]' };
@@ -415,7 +415,7 @@ test('a long thread stays inside the budget, dropping the oldest comments first'
 test('Windows-lane prompts carry only what project members and the factory wrote', () => {
   const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
     { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
-    { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
+    { author: factoryBotLogin(), association: 'NONE', body: 'keep-bot' },
     { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
   ] };
   const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
@@ -476,7 +476,7 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   const { validate } = await import('../factory/lib/validate.mjs');
   const { readFileSync } = await import('node:fs');
   const schema = JSON.parse(readFileSync(new URL('../factory/schemas/code-reviewer.json', import.meta.url)));
-  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: false, lenses: ['bugs'] }] };
+  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: false, lenses: ['bugs'] }], thread_resolutions: [] };
   assert.deepEqual(validate(schema, good), []);
   assert.ok(validate(schema, { ...good, contract: undefined }).length);
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: [] }] }).length);
@@ -700,6 +700,9 @@ test('a passing re-review dismisses that agent\'s earlier changes-requested, and
   const calls = [];
   const bot = 'skid-factory[bot]';
   const gh = {
+    repo: 'o/r',
+    // The hold re-reads the PR's threads; none are open here.
+    gql: async () => ({ repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } }),
     paged: async () => [
       { id: 1, state: 'CHANGES_REQUESTED', user: { login: bot }, body: 'x <!-- skid-factory:hop=1 agent=code-reviewer -->' },
       { id: 2, state: 'CHANGES_REQUESTED', user: { login: bot }, body: 'x <!-- skid-factory:hop=1 agent=originality-reviewer -->' },

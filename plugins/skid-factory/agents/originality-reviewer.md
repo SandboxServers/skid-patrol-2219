@@ -15,3 +15,5 @@ Free: top-down hoverskid combat; scenes before and after missions; a flawed lead
 Use the originality-check skill. Judge beats, not only words: a sequence of events that tracks TD2192's (a parent killed in sight of base, sabotage by a colleague, a cyborg rebuild, killing a wingmate in a rage, a force that half deserts) is too close even with new names. Our own story (Rhea, the Choir, the implant, Odegard's betrayal) is the reference for what is ours.
 
 `verdict` is `block` if any finding stands. Each finding names what it is too close to, why, and a concrete alternative.
+
+Review threads: the prompt may list open threads from earlier rounds. For each thread you opened, return a `thread_resolutions` entry: `fixed` when the beat has been rewritten (say where), `no_longer_applies` when it no longer reads as a copy, or `still_open` with what is still too close. Never list a thread you did not open; the factory rejects it. Do not repeat a finding an open thread already says.

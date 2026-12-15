@@ -8,6 +8,8 @@
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
 const MAX_RUNS = 100;
+/** Review threads kept per ledger: a thread is a short record, so this bounds the card well under MAX_BODY. */
+export const MAX_THREADS = 150;
 /** GitHub rejects comments over 65,536 characters; stay well under with the table and prose. */
 export const MAX_BODY = 60000;
 
@@ -29,25 +31,69 @@ export const ledgerMarker = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(
 
 export function parseLedger(body) {
   const m = LEDGER_RE.exec(body ?? '');
-  if (!m) return { v: 1, runs: [] };
-  try { const l = JSON.parse(m[1]); return { v: 1, runs: Array.isArray(l.runs) ? l.runs : [] }; } catch { return { v: 1, runs: [] }; }
+  if (!m) return { v: 1, runs: [], threads: [] };
+  try {
+    const l = JSON.parse(m[1]);
+    return { v: 1, runs: Array.isArray(l.runs) ? l.runs : [], threads: Array.isArray(l.threads) ? l.threads : [] };
+  } catch { return { v: 1, runs: [], threads: [] }; }
 }
 
-/** Combine ledgers (duplicate cards, a racing writer): each run once, oldest first. */
+/** One review thread seen twice: the earliest open and resolve rounds win, and reopened is kept if either says so. */
+const mergeThread = (a, b) => (a ? { ...a, resolved: a.resolved ?? b.resolved ?? null, reopened: Boolean(a.reopened || b.reopened) } : b);
+
+/** Combine ledgers (duplicate cards, a racing writer): each run once, oldest first; each thread once. */
 export function mergeLedgers(...ledgers) {
   const seen = new Map();
   for (const l of ledgers) for (const r of l.runs) if (!seen.has(r.key)) seen.set(r.key, r);
-  return { v: 1, runs: [...seen.values()].sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(-MAX_RUNS) };
+  const threads = new Map();
+  for (const l of ledgers) for (const t of l.threads ?? []) threads.set(t.id, mergeThread(threads.get(t.id), t));
+  return {
+    v: 1,
+    runs: [...seen.values()].sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(-MAX_RUNS),
+    threads: [...threads.values()].sort((a, b) => (a.opened ?? 0) - (b.opened ?? 0)).slice(-MAX_THREADS),
+  };
 }
 
 /** Add a run, once: a re-delivered job must not count twice. */
 export function addRun(ledger, entry) {
   const runs = ledger.runs.some((r) => r.key === entry.key) ? ledger.runs : [...ledger.runs, entry];
-  return { v: 1, runs: runs.slice(-MAX_RUNS) };
+  return { v: 1, runs: runs.slice(-MAX_RUNS), threads: ledger.threads ?? [] };
+}
+
+/**
+ * Record what one apply run did to review threads (threadEvents in threads.mjs). Idempotent: an opened thread
+ * is recorded once, and a resolve is recorded once, so a re-delivered job changes nothing.
+ */
+export function addThreadEvents(ledger, events = []) {
+  const threads = [...(ledger.threads ?? [])];
+  for (const e of events) {
+    const i = threads.findIndex((t) => t.id === e.id);
+    if (e.type === 'opened' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: e.round ?? 0, resolved: null, reopened: Boolean(e.reopened) });
+    else if (e.type === 'resolved' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: null, resolved: e.round ?? 0, reopened: false });
+    else if (e.type === 'resolved' && threads[i].resolved == null) threads[i] = { ...threads[i], resolved: e.round ?? 0 };
+  }
+  return { v: 1, runs: ledger.runs, threads: threads.slice(-MAX_THREADS) };
 }
 
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
 const r2 = (n) => Math.round(n * 100) / 100;
+
+/**
+ * Review threads, counted: how many the factory opened, how many were resolved, how many came back after
+ * a resolve, how many are still open, and the median and worst rounds from open to resolve.
+ */
+export function threadStats(threads = []) {
+  const resolved = threads.filter((t) => t.resolved != null);
+  const rounds = resolved.filter((t) => t.opened != null).map((t) => t.resolved - t.opened).sort((a, b) => a - b);
+  const mid = Math.floor(rounds.length / 2);
+  const median = rounds.length ? (rounds.length % 2 ? rounds[mid] : (rounds[mid - 1] + rounds[mid]) / 2) : null;
+  return {
+    opened: threads.length, resolved: resolved.length, reopened: threads.filter((t) => t.reopened).length,
+    left_open: threads.length - resolved.length,
+    rounds_median: median == null ? null : r2(median),
+    rounds_max: rounds.length ? rounds[rounds.length - 1] : null,
+  };
+}
 
 /** Totals, and the same per agent. Cache hit is the share of input tokens served from the cache. */
 export function summarize(runs) {
@@ -69,7 +115,7 @@ const FIXERS = new Set(['review-fixer', 'build-doctor']);
 
 /**
  * Process facts that GitHub already knows. `facts` is what the CLI fetched:
- * { kind, created_at, merged_at?, closed_at?, approved_at?, commits?: [{author, bot}], reviews?: n, files?, additions?, deletions? }.
+ * { kind, created_at, merged_at?, closed_at?, approved_at?, commits?: [{author, bot}], reviews?: n, files?, additions?, deletions?, human_threads? }.
  * Rework is what a human had to do or what the factory had to redo: human commits, fix runs.
  */
 export function processFacts(facts, runs) {
@@ -84,16 +130,19 @@ export function processFacts(facts, runs) {
   }
   if (facts.reviews != null) out.factory_reviews = facts.reviews;
   if (facts.files != null) out.diff = `${facts.files} files, +${facts.additions ?? 0}/-${facts.deletions ?? 0}`;
+  if (facts.human_threads) out.human_threads = facts.human_threads;
   out.fix_runs = runs.filter((r) => FIXERS.has(r.agent) || (/(^|\.)review\.changes$/.test(r.event ?? '') && !FIXERS.has(r.agent))).length;
   return out;
 }
 
 const usd = (n) => `$${n.toFixed(2)}`;
 const cell = (v) => (v == null ? '–' : String(v));
+const roundsNote = (ts) => (ts.rounds_median == null ? '' : `; median ${ts.rounds_median} round(s) to resolve`);
 
 export function render({ ledger, facts, subject }) {
   const s = summarize(ledger.runs);
   const p = processFacts(facts ?? {}, ledger.runs);
+  const ts = threadStats(ledger.threads ?? []);
   const lines = [`## Scorecard`, ''];
   const t = s.total;
   lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) stopped or failed` : ''}.`, '');
@@ -105,6 +154,8 @@ export function render({ ledger, facts, subject }) {
   const facts2 = [
     ['State', p.state], ['Open time (h)', p.open_h], ['Wait for approval (h)', p.approval_wait_h],
     ['Commits (human)', p.commits != null ? `${p.commits} (${p.human_commits})` : null], ['Factory reviews', p.factory_reviews], ['Fix runs', p.fix_runs || null], ['Diff', p.diff],
+    ['Review threads (factory)', ts.opened ? `${ts.opened} opened, ${ts.resolved} resolved${ts.reopened ? `, ${ts.reopened} reopened` : ''}, ${ts.left_open} open${roundsNote(ts)}` : null],
+    ['Review threads (human)', p.human_threads ? `${p.human_threads.total} (${p.human_threads.resolved} resolved)` : null],
   ].filter(([, v]) => v != null);
   if (facts2.length) lines.push('| Process | |', '|---|---|', ...facts2.map(([k, v]) => `| ${k} | ${cell(v)} |`), '');
   lines.push('<sub>Costs are the CLI\'s estimates. Human commits and fix runs approximate rework. Written by the factory from run telemetry and GitHub; no model was called.</sub>');
@@ -122,6 +173,7 @@ export function aggregate(items) {
     items: items.length, runs: all.length, total: total.total, byAgent: total.byAgent,
     merged: merged.length, cost_per_merged_pr: merged.length ? r2(sum(merged.map(cost)) / merged.length) : null,
     human_commits_per_merged_pr: merged.length ? r2(sum(merged.map((i) => (i.facts.commits ?? []).filter((c) => !c.bot).length)) / merged.length) : null,
+    threads: threadStats(items.flatMap((i) => i.ledger.threads ?? [])),
     most_expensive: [...items].sort((a, b) => cost(b) - cost(a)).slice(0, 5).map((i) => ({ number: i.number, kind: i.kind, cost: r2(cost(i)) })),
   };
 }
@@ -129,6 +181,8 @@ export function aggregate(items) {
 export function renderReport(agg) {
   const L = ['# Factory scorecard report', '', `${agg.items} item(s), ${agg.runs} run(s), ${agg.total.calls} model call(s), est. ${usd(agg.total.cost)}.`, ''];
   if (agg.merged) L.push(`Merged PRs: ${agg.merged}. Cost per merged PR: ${usd(agg.cost_per_merged_pr)}. Human commits per merged PR: ${agg.human_commits_per_merged_pr}.`, '');
+  const ts = agg.threads;
+  if (ts?.opened) L.push(`Review threads (factory): ${ts.opened} opened, ${ts.resolved} resolved, ${ts.reopened} reopened, ${ts.left_open} still open${roundsNote(ts)}.`, '');
   L.push('| Agent (model/effort) | Runs | Calls | Cost | Agent time | Cache hit | Failed |', '|---|--:|--:|--:|--:|--:|--:|');
   for (const a of agg.byAgent) L.push(`| ${a.agent} | ${a.runs} | ${a.calls} | ${usd(a.cost)} | ${a.wall_s} s | ${a.cache_hit == null ? '–' : `${a.cache_hit}%`} | ${a.failed} |`);
   if (agg.most_expensive.length) L.push('', 'Most expensive: ' + agg.most_expensive.map((m) => `#${m.number} ${usd(m.cost)}`).join(', '));
