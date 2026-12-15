@@ -249,7 +249,7 @@ jobs:
         env:
           AGENT: ${{ matrix.wake.agent }}
       - id: app
-        if: steps.has.outputs.result == 'true' && vars.FACTORY_APP_ID != ''
+        if: vars.FACTORY_APP_ID != ''
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ vars.FACTORY_APP_ID }}
@@ -259,6 +259,12 @@ jobs:
         run: |
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           node factory/cli.mjs push --wake "$WAKE" --result out/result.json --bundle out/branch.bundle
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+      - name: Say the step failed
+        if: steps.has.outputs.result != 'true'
+        run: node factory/cli.mjs finish --wake "$WAKE"
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
