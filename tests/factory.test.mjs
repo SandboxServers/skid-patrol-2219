@@ -14,7 +14,7 @@ import { findSpec, pinComment, latestPin, resolveContract, sha256 } from '../fac
 import { stripUnknown } from '../factory/lib/validate.mjs';
 import { mkdtempSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { MAX_HOPS, LABELS } from '../factory/lib/config.mjs';
+import { MAX_HOPS, LABELS, factoryBotLogin } from '../factory/lib/config.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]' };
@@ -478,8 +478,8 @@ test('code review: four lenses, findings deduped by line, lens tags and the cont
   assert.equal(review.event, 'REQUEST_CHANGES');
   assert.equal(review.comments.length, 1, 'same line merged; only the blocking finding is inline');
   const [merged] = review.comments;
-  assert.match(merged.body, /^\*\*Blocking \(correctness-bug\):\*\* Zero-armour spec starts alive\.\n\n---\n\nDefault state is 0\/0 yet alive\./);
-  assert.match(merged.body, /Evidence:\*\* reproduced/);
+  assert.match(merged.body, /^\*\*Blocking:\*\* Zero-armour spec starts alive\.\n\n---\n\nDefault state is 0\/0 yet alive\./);
+  assert.match(merged.body, /Blocking reason: correctness-bug\. Evidence: reproduced/);
   assert.match(merged.body, /Found by: contract, entry points, bug checklist<\/sub>$/);
   assert.doesNotMatch(JSON.stringify(review.comments), /Nit worth knowing/, 'nits never go inline');
   assert.match(review.body, /1 nit recorded in the bulk-fix issue/);
@@ -506,7 +506,7 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   const { validate } = await import('../factory/lib/validate.mjs');
   const { readFileSync } = await import('node:fs');
   const schema = JSON.parse(readFileSync(new URL('../factory/schemas/code-reviewer.json', import.meta.url)));
-  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', severity: 'nit', blocking_reason: null, lenses: ['bugs'] }] };
+  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', severity: 'nit', blocking_reason: null, lenses: ['bugs'] }], thread_resolutions: [] };
   assert.deepEqual(validate(schema, good), []);
   assert.ok(validate(schema, { ...good, contract: undefined }).length);
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: [] }] }).length);
@@ -763,6 +763,9 @@ test('a passing re-review dismisses that agent\'s earlier changes-requested, and
   const calls = [];
   const bot = 'skid-factory[bot]';
   const gh = {
+    repo: 'o/r',
+    // The hold re-reads the PR's threads; none are open here.
+    gql: async () => ({ repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } }),
     paged: async () => [
       { id: 1, state: 'CHANGES_REQUESTED', user: { login: bot }, body: 'x <!-- skid-factory:hop=1 agent=code-reviewer -->' },
       { id: 2, state: 'CHANGES_REQUESTED', user: { login: bot }, body: 'x <!-- skid-factory:hop=1 agent=originality-reviewer -->' },
