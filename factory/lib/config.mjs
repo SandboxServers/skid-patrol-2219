@@ -47,7 +47,28 @@ export const STATUS = {
   codeReview: 'factory/code-review',
   originality: 'factory/originality',
   perf: 'factory/perf',
+  // Advisory: verify's evidence is proof for the human, never a stand-in for the tests. Do not make it required.
+  verify: 'factory/verify',
 };
+
+/**
+ * Limits on the evidence verify publishes (screenshots and short GIFs). Enforced by apply, never trusted
+ * from the agent. The release is one rolling prerelease; the tag must never match `v*` (that tag wakes
+ * release-captain).
+ */
+export const EVIDENCE = {
+  release: 'factory-evidence',
+  pngBytes: 1.5 * 1024 * 1024,
+  gifBytes: 6 * 1024 * 1024,
+  gifSeconds: 8,
+  gifFps: 12,
+  gifWidth: 640,
+  perPrFiles: 8,
+  perPrBytes: 20 * 1024 * 1024,
+};
+
+/** Paths a capture can show: game code, config, plugins and game content (not story CSVs). */
+export const VERIFY_PATHS = [/^Source\//, /^Config\//, /^Plugins\//, /^Content\/(?!Data\/Story\/)/];
 
 /** The factory's own GitHub App bot login (the only bot actor the factory listens to). */
 export function factoryBotLogin(env = process.env) {

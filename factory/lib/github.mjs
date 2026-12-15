@@ -37,7 +37,20 @@ export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKE
     }
     return out;
   }
-  return { repo, req, paged };
+  /** Raw upload to a release's upload_url (binary body), for release assets. */
+  async function upload(uploadUrl, name, bytes, contentType) {
+    const url = `${String(uploadUrl).replace(/\{[^}]*\}$/, '')}?name=${encodeURIComponent(name)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'content-type': contentType, 'user-agent': 'skid-factory' },
+      body: bytes,
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error(`upload ${name} -> ${res.status}: ${data?.message ?? text}`);
+    return data;
+  }
+  return { repo, req, paged, upload };
 }
 
 /** Chronological texts of an issue or PR thread: body, then comments, then review bodies. */

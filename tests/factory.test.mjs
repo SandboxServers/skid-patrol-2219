@@ -488,7 +488,8 @@ test('ready for review: announced once per head commit when every factory status
   const pr = { number: 8, state: 'open', draft: false, head: { ref: 'factory/issue-5', sha: 'abc123def4567890' }, labels: [] };
   const ok = (context) => ({ context, state: 'success', description: `${context} ok` });
   const ci = { name: 'Factory CI', conclusion: 'success', html_url: 'https://ci/1' };
-  const base = { pr, statuses: [ok('factory/code-review'), ok('factory/perf')], files: ['Source/x.cpp'], comments: [], reviewers: ['Cadacious'], ci };
+  // factory/verify: success, or an error saying "No evidence:", which still lets the ping go out.
+  const base = { pr, statuses: [ok('factory/code-review'), ok('factory/perf'), ok('factory/verify')], files: ['Source/x.cpp'], comments: [], reviewers: ['Cadacious'], ci };
   const plan = readyPlan(base);
   assert.equal(plan.ready, true);
   assert.deepEqual(plan.effects[0], { op: 'requestReviewers', pr: 8, reviewers: ['Cadacious'] });
@@ -508,7 +509,7 @@ test('ready for review: announced once per head commit when every factory status
   assert.match(readyPlan({ ...base, ci: undefined }).reason, /no Factory CI run/);
   assert.equal(readyPlan({ ...base, ci: { ...ci, conclusion: 'failure' } }).ready, false);
   assert.match(readyPlan(base).effects[1].body, /https:\/\/ci\/1/);
-  const unmeasured = readyPlan({ ...base, statuses: [ok('factory/code-review'), { context: 'factory/perf', state: 'success', description: 'Not measured: no reference scene' }] });
+  const unmeasured = readyPlan({ ...base, statuses: [ok('factory/code-review'), { context: 'factory/perf', state: 'success', description: 'Not measured: no reference scene' }, ok('factory/verify')] });
   assert.match(unmeasured.effects[1].body, /Performance was not measured/);
   assert.deepEqual(reviewersFrom({ FACTORY_REVIEWERS: '@Cadacious, bob  bad;name' }), ['Cadacious', 'bob']);
 });

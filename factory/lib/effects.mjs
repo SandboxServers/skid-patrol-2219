@@ -3,6 +3,7 @@
 
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
 import { marker, withRound } from './hop.mjs';
+import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -334,6 +335,25 @@ function planEffectsRaw(agent, out, ctx) {
       for (const f of out.findings) {
         fx.push({ op: 'createIssue', title: f.title, body: signed(`${f.body_markdown}${build}`, hop, agent), labels: [LABELS.playtest, `kind:${f.kind}`, `severity:${f.severity}`] });
       }
+      break;
+    }
+    case 'verify': {
+      // Evidence supplements the tests. A skip is decided by the route (never a model); a capture that did
+      // not happen is an error status that still reads "No evidence", which the ready check accepts.
+      const sha = subject.headSha;
+      if (ctx.skip) {
+        fx.push({ op: 'status', sha, context: STATUS.verify, state: 'success', description: `Skipped: ${ctx.skip}`.slice(0, 140), targetUrl: ctx.runUrl });
+        break;
+      }
+      if (out.status === 'captured') {
+        const body = evidenceBody({ result: out, uploaded: ctx.evidence?.uploaded ?? [], dropped: ctx.evidence?.dropped ?? [], sha, briefCriteria: ctx.briefCriteria ?? [] });
+        fx.push({ op: 'comment', issue: n, body: say(`${body}\n\n${evidenceMarker(n, sha)}`, auto('the reviewers read the evidence with the tests; the ready ping links it.')) });
+        fx.push({ op: 'status', sha, context: STATUS.verify, state: 'success', description: evidenceDescription(out.criteria ?? [], ctx.evidence?.dropped?.length ?? 0, ctx.briefMissing ?? 0), targetUrl: ctx.runUrl });
+        break;
+      }
+      const reason = String(out.reason ?? out.summary_markdown ?? 'no reason given').replace(/\s+/g, ' ').trim().slice(0, 200);
+      fx.push({ op: 'comment', issue: n, body: say(`## Evidence: none captured\n\n${reason}`, auto('the ready ping goes out without screenshots; the tests still stand.')) });
+      fx.push({ op: 'status', sha, context: STATUS.verify, state: 'error', description: `No evidence: ${reason}`.slice(0, 140), targetUrl: ctx.runUrl });
       break;
     }
     case 'release-captain':

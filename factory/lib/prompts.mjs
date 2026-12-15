@@ -35,6 +35,7 @@ const TASK = {
   'perf-sentinel': (s) => `Frame time regressed on the reference scene for ${subjectLine(s)}. The factory built this commit and ran \`scripts/unreal/perf.ps1\`; its result is \`Saved/Perf/latest.json\`, and it has already set the failing commit status. Do not run the capture again. Explain the regression: name the top costs (Unreal MCP's profiling tools can help) and what in this change likely caused them.`,
   'build-doctor': (s, d) => `The build failed for ${subjectLine(s)} at stage \`${d?.stage ?? 'unknown'}\`. Log excerpt:\n\n\`\`\`\n${String(d?.log_tail ?? '').slice(-6000)}\n\`\`\`\n\nDiagnose it, fix it on this branch, commit, and do not push.`,
   'playtest-analyst': (s, d) => `Turn this playtest report into issues. Build: ${d?.build ?? 'unknown'}.\n\n${String(d?.notes ?? '').slice(0, 20000)}`,
+  'verify': (s) => `Capture the evidence for ${subjectLine(s)}. The approved contract below lists its acceptance criteria (or the pull request's linked issue, if it has one): cover each one. Write out/verify/capture.json, run scripts/unreal/capture.ps1 as your instructions say, read every frame it lists, and return a verdict for each criterion. Copy each criterion's text verbatim. If the capture cannot run, return status \`no-evidence\` with the reason.`,
   'release-captain': (s) => `Draft the release notes and store text for ${subjectLine(s)}. Compare against the previous tag with \`git log\`.`,
 };
 

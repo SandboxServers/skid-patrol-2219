@@ -20,9 +20,12 @@ import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } fr
 import { validate, stripUnknown } from './lib/validate.mjs';
 import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
+import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
+import { requestVerifyIfGreen, specForPr } from './lib/verify-gh.mjs';
+import { validateCapture } from './lib/verify.mjs';
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
 import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, autofixOn } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -66,17 +69,22 @@ async function cmdRoute(a) {
 
   const prNumber = payload.pull_request?.number;
   const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
-  const dispatchPr = event === 'repository_dispatch' && payload.action === 'review.changes' && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const dispatchPr = event === 'repository_dispatch' && ['review.changes', 'verify.requested'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
-  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
+  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
+  // verify is skipped for docs-only or story-only changes, and for pull requests that close no pinned issue.
+  const pinned = event === 'repository_dispatch' && payload.action === 'verify.requested' && gh && Number.isInteger(payload.client_payload?.pr)
+    ? (await specForPr(gh, payload.client_payload.pr).catch((e) => { console.error(`could not read the contract of #${payload.client_payload.pr}: ${e.message}`); return { pinned: false }; })).pinned : undefined;
   // Approval needs the contract it approves: find the brief and plan now, pin them below.
   const approving = event === 'issues' && payload.action === 'labeled' && payload.label?.name === LABELS.specApproved && classifySender(payload.sender) === 'human';
   const spec = approving && gh ? findSpec(await issueContext(gh, payload.issue.number)) : undefined;
   // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
   if (gh) await finalizeOnClose(gh, event, payload);
-  const decision = route(event, payload, { files, pr, spec });
+  // A closed pull request loses its evidence images (the release is shared; only this PR's assets go).
+  if (gh) await cleanupOnClose(gh, event, payload).catch((e) => console.error(`evidence cleanup: ${e.message}`));
+  const decision = route(event, payload, { files, pr, spec, pinned });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -211,7 +219,7 @@ const gitHead = () => { const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd:
 const fileSha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 
 /** Agents that work against the issue a pull request implements. */
-const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
+const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', 'verify', ...IMPLEMENTERS]);
 
 /**
  * What one run cost and did, written to out/run.json beside the result (and summarised in the job log),
@@ -251,6 +259,13 @@ async function cmdRun(a) {
     summary(`${agent} stopped before starting: ${reason}`);
     record('stopped', 0);
   };
+  // verify never stops a PR's thread: a capture that cannot run is a result that says "No evidence" and why.
+  const noEvidence = (reason) => {
+    const why = String(reason).replace(/\s+/g, ' ').trim().slice(0, 300);
+    writeFileSync(outFile, JSON.stringify({ status: 'no-evidence', reason: why, summary_markdown: `Nothing was captured: ${why}.` }, null, 2));
+    summary(`verify: no evidence: ${why}`);
+    record('result', 0);
+  };
 
   // Agents woken on an issue get it in the prompt, so reading their subject never hinges on a tool call.
   // Agents working on a PR get the issue it implements: the brief and plan are their spec.
@@ -278,8 +293,31 @@ async function cmdRun(a) {
   if (context && agent !== 'triage') {
     const implementing = IMPLEMENTERS.includes(agent) && w.subject?.type === 'issue';
     const r = resolveContract(context, { pin: w.contract, requireBrief: implementing, requirePlan: implementing && kindsOf(context.labels ?? []).includes('systems') });
-    if (!r.ok) return stop(r.reason);
+    if (!r.ok) return agent === 'verify' ? noEvidence(`the approved contract cannot be verified: ${r.reason}`) : stop(r.reason);
     contract = r;
+  }
+
+  if (agent === 'verify') {
+    // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
+    if (w.skip) {
+      const why = String(w.skip).slice(0, 300);
+      writeFileSync(outFile, JSON.stringify({ status: 'skipped', reason: why, summary_markdown: `Not captured: ${why}.` }, null, 2));
+      return record('result', 0);
+    }
+    // The capture driver must be able to run before any model is paid for. Its refusal says why.
+    if (a.offline !== true) {
+      const p = spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', 'capture.ps1'), '-Preflight'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      process.stdout.write(p.stdout ?? '');
+      if (p.error || p.status !== 0) {
+        return noEvidence((/^REASON: (.+)$/m.exec(p.stdout ?? '')?.[1]) ?? (p.error ? `could not run capture.ps1: ${p.error.message}` : `capture.ps1 -Preflight exited ${p.status}`));
+      }
+      // The capture needs the editor serving, as content-builder's does.
+      if (process.env.SKID_ENSURE_MCP !== '0') {
+        const m = spawnSync('pwsh', ['-NoProfile', '-File', join(ROOT, 'scripts', 'unreal', 'ensure-mcp.ps1')], { cwd: ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+        process.stdout.write(m.stdout ?? '');
+        if (m.error || m.status !== 0) return noEvidence((/^REASON: (.+)$/m.exec(m.stdout ?? '')?.[1]) ?? 'Unreal MCP did not start');
+      }
+    }
   }
 
   if (agent === 'perf-sentinel') {
@@ -461,8 +499,12 @@ async function cmdFinish(a) {
   const w = parseWake(a);
   const gh = client();
   await scorecard(gh, w.subject, String(a.out ?? 'out'));   // a failed run still cost something
-  if (!w.start) return;
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+  // verify set its pending status when it was woken; a run that produced nothing must not leave it pending.
+  if (w.agent === 'verify' && Number.isInteger(w.subject?.number) && w.subject?.headSha) {
+    await execute(gh, [{ op: 'status', sha: w.subject.headSha, context: STATUS.verify, state: 'error', description: 'No evidence: the verify run produced no result', targetUrl: runUrl }]);
+  }
+  if (!w.start) return;
   await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
 }
 
@@ -487,6 +529,7 @@ async function cmdApply(a) {
   }
 
   const result = acceptResult(agent, readJson(resultPath), 'apply');
+  if (agent === 'verify') return applyVerify({ w, result, outDir, ctxBase, runUrl, dry });
   // perf.json is written by the factory before perf-sentinel runs; the agent cannot write it.
   const perfFile = join(outDir, 'perf.json');
   const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
@@ -512,6 +555,59 @@ async function cmdApply(a) {
     const ready = await announceIfReady(gh, w.subject.number, { execute });
     summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
   }
+  // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
+  if (w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
+}
+
+/** Steps whose result can complete a PR's checks: after each, see whether verify may run. */
+const VERIFY_TRIGGERS = new Set(['code-reviewer', 'originality-reviewer', 'perf-sentinel', 'test-engineer']);
+
+/** Ask for verify when the PR's checks are green. Never fails the apply: a missed request is logged. */
+async function requestVerify(gh, w) {
+  try {
+    const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+    const r = await requestVerifyIfGreen(gh, w.subject.number, { hop: w.hop, round: w.round ?? 0, execute, runUrl });
+    summary(r.requested ? `#${w.subject.number}: verify requested for ${String(w.subject.headSha ?? '').slice(0, 12)}` : `#${w.subject.number}: verify not requested: ${r.reason}`);
+  } catch (e) { console.error(`verify request for #${w.subject.number} failed: ${e.message}`); }
+}
+
+/**
+ * verify's result. The commit is checked first: a capture of an old head must not publish evidence, or
+ * prune the evidence of the head that replaced it. Then the images are published (vetted by apply), the
+ * brief's criteria are checked against the verdicts, and the comment and status are applied.
+ */
+async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry }) {
+  const n = w.subject?.number;
+  const sha = w.subject?.headSha;
+  const gh = dry ? null : client();
+  if (!dry) {
+    const stale = await staleReason(gh, w.subject);
+    if (stale) {
+      summary(`Not applying verify's result: ${stale}. The new head gets its own run.`);
+      if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody('verify', `result dropped: ${stale}`, runUrl) }]);
+      await scorecard(gh, w.subject, outDir);
+      return;
+    }
+  }
+  // The brief's criteria are read from the pinned contract; if that read fails, the verdicts stand alone.
+  const spec = dry ? { criteria: [] } : await specForPr(gh, n).catch((e) => { console.error(`could not read the contract of #${n}: ${e.message}`); return { criteria: [] }; });
+  let evidence = { uploaded: [], dropped: [] };
+  if (result.status === 'captured' && !w.skip && !dry) {
+    const cf = captureFiles(outDir);
+    const pub = await publishEvidence(gh, { pr: n, sha, files: cf.files, preDropped: cf.preDropped });
+    evidence = { uploaded: pub.uploaded, dropped: pub.dropped };
+    if (cf.problem) evidence.dropped.push({ name: 'capture', reason: cf.problem });
+  }
+  const reported = new Set((result.criteria ?? []).map((c) => c.criterion));
+  const briefMissing = spec.criteria.filter((c) => !reported.has(c)).length;
+  const planned = planEffects('verify', result, { ...ctxBase, skip: w.skip, evidence, briefCriteria: spec.criteria, briefMissing });
+  const effects = useStartComment(planned, w.start, n, 'verify', runUrl);
+  if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
+  await execute(gh, effects);
+  summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
+  await scorecard(gh, w.subject, outDir);
+  const ready = await announceIfReady(gh, n, { execute });
+  summary(ready.ready ? `#${n} is ready for review; reviewers notified` : `#${n} not announced: ${ready.reason}`);
 }
 
 const git = (args, opts = {}) => {
@@ -606,7 +702,15 @@ async function cmdLabels() {
   }
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish };
+/** `capture-check --file out/verify/capture.json`: the capture script's input contract. Exit 1 with the problems. */
+function cmdCaptureCheck(a) {
+  const file = String(a.file ?? join('out', 'verify', 'capture.json'));
+  const errs = validateCapture(readJson(file));
+  if (errs.length) { for (const e of errs) console.error(e); process.exit(1); }
+  console.log(`${file} is a valid capture request`);
+}
+
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
