@@ -36,9 +36,14 @@ namespace SkidPatrolCourseTest
 	}
 
 	/**
-	 * World-space size of an actor's primitives, valid without registration.
-	 * The package is only loaded, never added to a world, so components are not registered and
-	 * AActor::GetActorBounds would return an empty box. Axis-aligned: a rotated actor inflates it.
+	 * Size of an actor's primitives, valid without registration.
+	 * The package is only loaded, never added to a world: components are not registered, their attach parents are
+	 * not restored and their cached world transforms are not trustworthy (the bend measured 90 x 110 m for a 22 m
+	 * arc, because its root sat at the actor's world position while its segments were still in actor space).
+	 * Size does not depend on where the actor is, so the actor's location is dropped and every primitive is placed
+	 * from its serialized relative transform, with the root contributing only its rotation and scale.
+	 * Segments are assumed attached directly to the root, which has no rotation or scale here.
+	 * Axis-aligned: a rotated segment inflates its own box, as in the real arc.
 	 */
 	static bool BoundsSize(const AActor& Actor, FVector& OutSize)
 	{
@@ -46,7 +51,12 @@ namespace SkidPatrolCourseTest
 		TInlineComponentArray<UPrimitiveComponent*> Prims(&Actor);
 		for (const UPrimitiveComponent* Comp : Prims)
 		{
-			Box += Comp->CalcBounds(Comp->GetComponentTransform()).GetBox();
+			FTransform Placed = Comp->GetRelativeTransform();
+			if (Comp == Actor.GetRootComponent())
+			{
+				Placed.SetLocation(FVector::ZeroVector);
+			}
+			Box += Comp->CalcBounds(Placed).GetBox();
 		}
 		OutSize = Box.IsValid ? Box.GetSize() : FVector::ZeroVector;
 		return Box.IsValid != 0;
