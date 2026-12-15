@@ -29,6 +29,7 @@ public:
 
 	/**
 	 * Pure: XY distance on the ground plane (at GroundZ) from Target to where the top edge of the view meets it.
+	 * Pass the skid's location as Target, not the (possibly led) camera target, so look-ahead shows as extra reach.
 	 * Returns -1 when the top edge does not reach the ground (the view is level or upward) or Aspect is not positive.
 	 */
 	static float TopOfScreenGroundDistance(const FMinimalViewInfo& View, float Aspect, const FVector& Target, float GroundZ);

@@ -135,7 +135,8 @@ bool FSkidBleedReachesCapInTime::RunTest(const FString& Parameters)
 		TestNearlyEqual(TEXT("boost reaches 3600 cm/s"), State.Velocity.Size(), 3600.0, 1.0);
 
 		const int32 TargetSteps = FMath::RoundToInt(BleedSeconds / BleedDt);
-		const double Window = static_cast<double>(BleedSeconds) + 0.1;
+		// One common window for every arm, so the distances compare. It covers the longest bleed plus 0.1 s.
+		const double Window = 0.7;
 		const int32 WindowSteps = FMath::RoundToInt(Window / BleedDt);
 
 		double PrevSpeed = State.Velocity.Size();
@@ -175,14 +176,20 @@ bool FSkidBleedReachesCapInTime::RunTest(const FString& Parameters)
 			Abrupt = FSkidMovementModel::Step(Abrupt, ClassicInput(1.f, 0.f, true), AbruptParams, BleedDt);
 		}
 		double DistanceAbrupt = 0.0;
+		FString AbruptCurve;
 		for (int32 K = 1; K <= WindowSteps; ++K)
 		{
 			Abrupt = FSkidMovementModel::Step(Abrupt, ClassicInput(1.f, 0.f, false), AbruptParams, BleedDt);
 			DistanceAbrupt += Abrupt.Velocity.Size() * BleedDt;
+			if (K % 6 == 0)
+			{
+				AbruptCurve += FString::Printf(TEXT(" %.0f@%.2fs"), Abrupt.Velocity.Size(), K * BleedDt);
+			}
 		}
 
 		UE_LOG(LogSkidBleedTest, Log, TEXT("bleed %.1fs: cap curve%s"), BleedSeconds, *Curve);
-		UE_LOG(LogSkidBleedTest, Log, TEXT("bleed %.1fs: distance lost over %.2fs = %.1f cm"), BleedSeconds, Window, DistanceAbrupt - DistanceBleed);
+		UE_LOG(LogSkidBleedTest, Log, TEXT("bleed 0.0s: cap curve%s"), *AbruptCurve);
+		UE_LOG(LogSkidBleedTest, Log, TEXT("bleed %.1fs: distance over %.2fs = %.1f cm, abrupt = %.1f cm, carried further than abrupt by %.1f cm"), BleedSeconds, Window, DistanceBleed, DistanceAbrupt, DistanceBleed - DistanceAbrupt);
 
 		TestTrue(FString::Printf(TEXT("bleed %.1fs: still above 2400 two steps before arrival (%.1f)"), BleedSeconds, SpeedBeforeArrival), SpeedBeforeArrival > 2400.0);
 		TestTrue(FString::Printf(TEXT("bleed %.1fs: at 2400 one step after arrival (%.3f)"), BleedSeconds, SpeedAfterArrival), SpeedAfterArrival <= 2401.0);

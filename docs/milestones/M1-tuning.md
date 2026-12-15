@@ -18,17 +18,31 @@ knobs that change them, and what each number was based on. Where a value is prov
 ## Camera
 
 - Height is 2600 cm and tilt is 12 degrees from vertical (the design keeps it between 10 and 15). Horizontal FOV is 90 degrees.
-- **Top-of-screen distance.** This is how far ahead of the skid the top edge of the view reaches on the ground. It tells the
-  player how much of the course they can see coming.
-  - Helper-computed, not sampled. `TopOfScreenGroundDistance` at 2600 cm, 12 degree tilt and 90 degree horizontal FOV gives
-    about **1737 cm at 16:9** and about **813 cm at 32:9** (test `SkidPatrol.Game.Camera.TopGroundDistance`, tolerance 10 cm).
-  - Straight down (tilt 0, 16:9) the analytic value is 2600 × 9/16 = **1462.5 cm**, which the same test checks within 1 cm.
-  - These are not live viewport readings. `skid.Camera.LogTopDistance` prints the live value for a real window. Compare the two
-    before trusting either on a particular display.
-- **Warning time** (`warn_s` in the log) is the top-of-screen distance divided by 3600 cm/s, the boosted cap. At 16:9 that is
-  about **0.48 s**; at 32:9 about **0.23 s**. This is arithmetic on the helper numbers, not a measured reaction time.
-- **Look-ahead** defaults to **off** (`skid.Camera.LookAhead = 0`). It is provisional. Turn it on for the M1 playtest and
-  compare. The lead is velocity × 0.25 s, capped at 600 cm, smoothed with a 0.3 s time constant. It is frame-rate independent.
+- **Top-of-screen distance.** This is how far ahead of the skid, on the ground, the top-centre of the view reaches. It tells
+  the player how much of the course they can see coming. It is measured from the **skid**, not from the (possibly led) camera
+  target, so look-ahead shows up as extra reach.
+- **How these were measured.** Every number below is **helper-computed**: `TopOfScreenGroundDistance` fed with the view that
+  `ComputeView` builds (2600 cm, 12 degree tilt, 90 degree horizontal FOV, ground at Z 0), printed by test
+  `SkidPatrol.Game.Camera.TopGroundDistanceLookAhead`. They are not live viewport readings. `skid.Camera.LogTopDistance` prints
+  the live value for a real window; compare the two before trusting either on a particular display. The look-ahead rows use
+  the steady-state lead at 3600 cm/s: 3600 x 0.25 s = 900 cm, capped at 600 cm. The smoothing (0.3 s) means the lead takes
+  about that long to build after boost starts.
+- **Warning time** is the distance divided by 3600 cm/s, the boosted cap. It is arithmetic, not a measured reaction time.
+
+| Aspect | Speed | Fixed: top distance | Fixed: warning | Look-ahead: top distance | Look-ahead: warning |
+|---|---|---|---|---|---|
+| 16:9 | rest | 1736 cm | 0.48 s | 1736 cm | 0.48 s |
+| 16:9 | 3600 cm/s | 1736 cm | 0.48 s | 2336 cm | 0.65 s |
+| 32:9 | rest | 813 cm | 0.23 s | 813 cm | 0.23 s |
+| 32:9 | 3600 cm/s | 813 cm | 0.23 s | 1413 cm | 0.39 s |
+
+- Straight down (tilt 0, 16:9) the analytic value is 2600 x 9/16 = **1462.5 cm**, which the same helper reproduces within 1 cm
+  (test `SkidPatrol.Game.Camera.TopGroundDistance`). These values replace the 17 m and 8 m estimates in `M1.md`.
+- **Look-ahead** lead is velocity x 0.25 s, capped at 600 cm, smoothed with a 0.3 s time constant, and frame-rate independent.
+  It follows velocity, not heading. At rest it adds nothing. At boost speed it adds the full 600 cm, worth +0.17 s of warning.
+- **Chosen default: fixed camera** (`skid.Camera.LookAhead = 0`), provisional. Rationale: look-ahead buys 0.16 to 0.17 s of
+  warning, which matters most at 32:9, but it pushes the skid off-centre and has not been flown yet, so it stays an opt-in arm
+  until the M1 playtest (issue 8) rates it at 16:9 and 32:9.
 
 ## Boost bleed
 
@@ -36,8 +50,34 @@ knobs that change them, and what each number was based on. Where a value is prov
   `BoostBleedSeconds` is **0**, so nothing changes until a playtest picks a value.
 - With bleed above 0, the cap falls linearly from `MaxSpeed × BoostMultiplier` to `MaxSpeed` over the bleed time, and the
   skid can keep its speed while it slows. Test arms: 0, 0.3 and 0.6 s.
-- Cap curves and distance lost come from the `Bleed.ReachesCapInTime` log lines (category `LogSkidBleedTest`). The
-  cap reaches 2400 cm/s at the bleed time, within one step. Those figures are from the test run, not from a playtest.
+- Measured by `SkidPatrol.Skid.Bleed.ReachesCapInTime` (log category `LogSkidBleedTest`): full throttle with boost for 1 s
+  (3600 cm/s), then boost released with throttle still held. Speed is sampled every 0.05 s over a common 0.7 s window.
+  These are model numbers, not playtest observations.
+
+| Time after release | 0 s (abrupt) | 0.3 s | 0.6 s |
+|---|---|---|---|
+| 0.05 | 2400 | 3400 | 3500 |
+| 0.10 | 2400 | 3200 | 3400 |
+| 0.15 | 2400 | 3000 | 3300 |
+| 0.20 | 2400 | 2800 | 3200 |
+| 0.25 | 2400 | 2600 | 3100 |
+| 0.30 | 2400 | 2400 | 3000 |
+| 0.35 | 2400 | 2400 | 2900 |
+| 0.40 | 2400 | 2400 | 2800 |
+| 0.45 | 2400 | 2400 | 2700 |
+| 0.50 | 2400 | 2400 | 2600 |
+| 0.55 | 2400 | 2400 | 2500 |
+| 0.60 | 2400 | 2400 | 2400 |
+| 0.65 | 2400 | 2400 | 2400 |
+| 0.70 | 2400 | 2400 | 2400 |
+| Distance in 0.7 s (cm) | 1680 | 1855 | 2035 |
+| Carried further than abrupt (cm) | 0 | +175 | +355 |
+
+  Speeds are cm/s. The cap reaches 2400 at the bleed time, within one step. A bleed does not cost distance: it carries the
+  skid 1.75 m (0.3 s) or 3.55 m (0.6 s) further than the abrupt cut over that window.
+- **Chosen default: 0 (abrupt)**, provisional. Rationale: the bleed carries the skid further after release, which works
+  against stopping in the braking box, and nobody has flown the feel yet, so the shipped behaviour stays until the M1
+  playtest compares 0, 0.3 and 0.6 s.
 - The CVar is read per simulation step, so changing it in the console takes effect on the next step. Test:
   `SkidPatrol.Skid.Bleed.ConsoleOverride`.
 
@@ -49,8 +89,13 @@ knobs that change them, and what each number was based on. Where a value is prov
   held input, and holds the aim. Tests: `SkidPatrol.Game.Controls.*`.
 - Classic is unchanged apart from fixed-step simulation and the bleed. Modern uses camera-relative WASD and a hull that turns
   toward the intent. Aim (cursor or right stick) only moves the reticle; it never steers.
-- **Lap times** for the figure eight, the braking box and the hairpin are **pending the human playtest** (issue 8). Record
-  them there and move this page's provisional values to confirmed ones. The M1 gate says "pick the default from observation".
+- **What was and was not run.** Automated: scheme switching, held keys, state preservation, aim and rate agreement
+  (`SkidPatrol.Game.Controls.*`, `SkidPatrol.Skid.Modern.*`). **Not run:** nobody has flown the figure eight, the braking box
+  or the hairpin in either scheme in this issue. There are no lap times and no handling notes yet. Do not read the Modern
+  default as an observation.
+- **Chosen default: Modern**, provisional. Rationale: the issue ships Modern as the setting's default until the human playtest
+  (issue 8) compares both schemes on the same course. Record lap times and notes there, and move this page's provisional
+  values to confirmed ones. The M1 gate says "pick the default from observation".
 
 ## Simulation rate
 

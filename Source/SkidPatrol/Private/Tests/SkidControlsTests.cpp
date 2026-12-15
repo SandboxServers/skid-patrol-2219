@@ -270,6 +270,62 @@ bool FSkidControlsAimHeldAcrossSwitch::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidControlsStickAimSurvivesRestingCursor, "SkidPatrol.Game.Controls.StickAimSurvivesRestingCursor", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidControlsStickAimSurvivesRestingCursor::RunTest(const FString& Parameters)
+{
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartControlsWorld(W)))
+	{
+		return false;
+	}
+	ASkidPatrolPlayerController* PC = W.Controller;
+
+	// A cursor resting in the window: its ray meets the hover plane at (800, 0).
+	FSkidFrameInput Rest;
+	Rest.bCursorValid = true;
+	Rest.CursorScreen = FVector2D(640.0, 360.0);
+	Rest.CursorOrigin = FVector(0.f, 0.f, 1000.f);
+	Rest.CursorDir = FVector(1.f, 0.f, -1.f).GetSafeNormal();
+
+	PC->ApplyFrameInput(Rest);
+	TestNearlyEqual(TEXT("the first cursor sample sets aim (X)"), PC->GetAimPoint().X, 800.0, 1.0);
+
+	// The right stick takes aim (straight up the screen: +Y here).
+	FSkidFrameInput Stick = Rest;
+	Stick.AimStick = FVector2D(0.0, 1.0);
+	PC->ApplyFrameInput(Stick);
+	const FVector2D StickAim = PC->GetAimPoint();
+	TestTrue(TEXT("stick aim differs from the cursor aim"), !StickAim.Equals(FVector2D(800.0, 0.0), 1.0));
+	TestTrue(TEXT("stick aims along +Y"), StickAim.Y > 100.0 && FMath::Abs(StickAim.X) < 1.0);
+
+	// The stick returns to centre while the stationary cursor is still in the window: the held aim must survive.
+	FSkidFrameInput Centre = Rest;
+	Centre.AimStick = FVector2D::ZeroVector;
+	for (int32 I = 0; I < 5; ++I)
+	{
+		PC->ApplyFrameInput(Centre);
+	}
+	TestTrue(TEXT("a resting cursor does not overwrite the held stick aim"), PC->GetAimPoint().Equals(StickAim, 1e-3));
+
+	// Even if the camera shifts the ray under the resting cursor, the stick aim stays held.
+	FSkidFrameInput Shifted = Centre;
+	Shifted.CursorOrigin = FVector(300.f, 0.f, 1000.f);
+	PC->ApplyFrameInput(Shifted);
+	TestTrue(TEXT("a resting cursor under a moving camera still does not take aim"), PC->GetAimPoint().Equals(StickAim, 1e-3));
+
+	// Moving the mouse takes aim back, and from then on the ray is re-evaluated each frame.
+	FSkidFrameInput Moved = Shifted;
+	Moved.CursorScreen = FVector2D(700.0, 360.0);
+	PC->ApplyFrameInput(Moved);
+	TestNearlyEqual(TEXT("a moved cursor takes aim (X)"), PC->GetAimPoint().X, 1100.0, 1.0);
+
+	FSkidFrameInput CameraMoved = Moved;
+	CameraMoved.CursorOrigin = FVector(500.f, 0.f, 1000.f);
+	PC->ApplyFrameInput(CameraMoved);
+	TestNearlyEqual(TEXT("the mouse aim follows the camera under a fixed cursor (X)"), PC->GetAimPoint().X, 1300.0, 1.0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidControlsHintPerScheme, "SkidPatrol.Game.Controls.HintPerScheme", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidControlsHintPerScheme::RunTest(const FString& Parameters)
 {

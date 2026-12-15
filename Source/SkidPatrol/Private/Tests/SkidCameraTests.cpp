@@ -81,4 +81,41 @@ bool FSkidCameraTopGroundDistance::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidCameraTopGroundDistanceLookAhead, "SkidPatrol.Game.Camera.TopGroundDistanceLookAhead", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidCameraTopGroundDistanceLookAhead::RunTest(const FString& Parameters)
+{
+	// The distance is measured from the skid, so a camera target that leads the skid reaches further ahead of it.
+	const FVector Skid(0.f, 0.f, 0.f);
+	const float Aspects[] = {16.f / 9.f, 32.f / 9.f};
+	const TCHAR* AspectNames[] = {TEXT("16:9"), TEXT("32:9")};
+	const float Speeds[] = {0.f, 3600.f};
+
+	for (int32 A = 0; A < 2; ++A)
+	{
+		for (const float Speed : Speeds)
+		{
+			const FVector2D Lead = ASkidPatrolCameraManager::ComputeLookAheadOffset(FVector2D(Speed, 0.f), 0.25f, 600.f);
+			const FMinimalViewInfo Fixed = ASkidPatrolCameraManager::ComputeView(Skid, 12.f, 2600.f, 90.f);
+			const FMinimalViewInfo Led = ASkidPatrolCameraManager::ComputeView(Skid + FVector(Lead.X, Lead.Y, 0.f), 12.f, 2600.f, 90.f);
+			const float FixedCm = ASkidPatrolCameraManager::TopOfScreenGroundDistance(Fixed, Aspects[A], Skid, 0.f);
+			const float LedCm = ASkidPatrolCameraManager::TopOfScreenGroundDistance(Led, Aspects[A], Skid, 0.f);
+
+			// Recorded in docs/milestones/M1-tuning.md.
+			UE_LOG(LogTemp, Display, TEXT("TopGroundDistanceLookAhead aspect=%s speed=%.0f fixed_top_ground_cm=%.0f lookahead_top_ground_cm=%.0f fixed_warn_s=%.2f lookahead_warn_s=%.2f"),
+				AspectNames[A], Speed, FixedCm, LedCm, FixedCm / 3600.f, LedCm / 3600.f);
+
+			if (Speed > 0.f)
+			{
+				TestTrue(FString::Printf(TEXT("%s at %.0f cm/s: look-ahead reaches further than fixed (%.0f > %.0f)"), AspectNames[A], Speed, LedCm, FixedCm), LedCm > FixedCm + 500.f);
+				TestTrue(FString::Printf(TEXT("%s at %.0f cm/s: the gain is the 600 cm lead (%.0f)"), AspectNames[A], Speed, LedCm - FixedCm), FMath::Abs((LedCm - FixedCm) - 600.f) < 1.f);
+			}
+			else
+			{
+				TestTrue(FString::Printf(TEXT("%s at rest: no lead, same distance"), AspectNames[A]), FMath::Abs(LedCm - FixedCm) < 1.f);
+			}
+		}
+	}
+	return true;
+}
+
 #endif

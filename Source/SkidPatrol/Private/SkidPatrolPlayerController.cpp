@@ -275,6 +275,12 @@ FSkidFrameInput ASkidPatrolPlayerController::SampleFrameInput() const
 	In.bCursorValid = DeprojectMousePositionToWorld(Origin, Dir);
 	In.CursorOrigin = Origin;
 	In.CursorDir = Dir;
+	float MouseX = 0.f;
+	float MouseY = 0.f;
+	if (GetMousePosition(MouseX, MouseY))
+	{
+		In.CursorScreen = FVector2D(MouseX, MouseY);
+	}
 	return In;
 }
 
@@ -303,13 +309,37 @@ void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& In)
 		Skid->SetSkidInput(In.Throttle, In.Steer, In.bBoost);
 	}
 
-	// Aim is re-evaluated every frame, because the camera moves under a fixed cursor. The stick wins while it is
-	// outside its dead zone; inside the zone the stick holds, and the cursor (if valid) keeps aim.
+	// The last device to move wins. A stick outside its dead zone takes aim and the mouse stops being the source. A
+	// cursor that moved takes aim back. While the mouse is the source its ray is re-evaluated every frame, because the
+	// camera moves under a fixed cursor. A resting cursor never overwrites a held stick aim, so a stick returning to
+	// centre holds its last value even with the mouse inside the window.
 	USkidHoverMovementComponent* Move = Skid->GetSkidMovement();
 	const FVector SkidLocation = Skid->GetActorLocation();
 	const FVector2D SkidXY(SkidLocation.X, SkidLocation.Y);
-	Aim.UpdateFromCursor(In.bCursorValid, In.CursorOrigin, In.CursorDir, Move->GetHoverZ(), SkidXY);
-	Aim.UpdateFromStick(In.AimStick, SkidXY);
+
+	bool bCursorMoved = false;
+	if (In.bCursorValid)
+	{
+		bCursorMoved = !LastCursorScreen.IsSet() || !LastCursorScreen.GetValue().Equals(In.CursorScreen, 0.5);
+		LastCursorScreen = In.CursorScreen;
+	}
+
+	if (In.AimStick.Size() > FSkidModernControls::StickDeadZone)
+	{
+		bMouseAimActive = false;
+		Aim.UpdateFromStick(In.AimStick, SkidXY);
+	}
+	else
+	{
+		if (bCursorMoved)
+		{
+			bMouseAimActive = true;
+		}
+		if (bMouseAimActive)
+		{
+			Aim.UpdateFromCursor(In.bCursorValid, In.CursorOrigin, In.CursorDir, Move->GetHoverZ(), SkidXY);
+		}
+	}
 }
 
 void ASkidPatrolPlayerController::OnResetPressed()

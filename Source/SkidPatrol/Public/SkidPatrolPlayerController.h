@@ -32,6 +32,8 @@ struct SKIDPATROL_API FSkidFrameInput
 	bool bCursorValid = false;
 	FVector CursorOrigin = FVector::ZeroVector;
 	FVector CursorDir = FVector(1.f, 0.f, 0.f);
+	/** The cursor's screen position in pixels. A change between frames is what marks the mouse as the active aim device. */
+	FVector2D CursorScreen = FVector2D::ZeroVector;
 	/** Camera yaw in degrees. Modern intent is mapped through it. */
 	float CameraYawDeg = 0.f;
 };
@@ -145,4 +147,9 @@ private:
 	TOptional<ESkidControlScheme> RuntimeScheme;
 	int32 SchemeSwitchCount = 0;
 	FSkidAimState Aim;
+
+	/** The cursor position seen on the last frame with a valid cursor, to tell a moved mouse from a resting one. */
+	TOptional<FVector2D> LastCursorScreen;
+	/** True while the mouse is the last device to set aim. The ray is then re-evaluated every frame (the camera moves under it). */
+	bool bMouseAimActive = false;
 };

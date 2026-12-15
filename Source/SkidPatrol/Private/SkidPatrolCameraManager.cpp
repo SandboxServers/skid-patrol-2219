@@ -116,6 +116,8 @@ void ASkidPatrolCameraManager::UpdateViewTarget(FTViewTarget& OutVT, float Delta
 										 ? ComputeLookAheadOffset(Velocity, CVarLookAheadSeconds.GetValueOnGameThread(), CVarLookAheadMaxCm.GetValueOnGameThread())
 										 : FVector2D::ZeroVector;
 		LookAheadOffset = SmoothOffset(LookAheadOffset, LeadTarget, CVarLookAheadSmoothSeconds.GetValueOnGameThread(), DeltaTime);
+		// The top-of-screen distance is measured from the skid, so the lead shows up as extra reach.
+		const FVector SkidLocation = TargetLocation;
 		TargetLocation.X += LookAheadOffset.X;
 		TargetLocation.Y += LookAheadOffset.Y;
 
@@ -127,7 +129,7 @@ void ASkidPatrolCameraManager::UpdateViewTarget(FTViewTarget& OutVT, float Delta
 			LastAspect = Aspect;
 			UE_LOG(LogSkidCamera, Log, TEXT("viewport aspect %.3f"), Aspect);
 		}
-		LastTopGroundCm = TopOfScreenGroundDistance(OutVT.POV, Aspect, TargetLocation, GroundZCm);
+		LastTopGroundCm = TopOfScreenGroundDistance(OutVT.POV, Aspect, SkidLocation, GroundZCm);
 		LastSpeedCm = Speed;
 		bLastLookAheadOn = bLookAhead;
 		return;
