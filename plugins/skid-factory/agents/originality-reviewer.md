@@ -19,3 +19,6 @@ Each finding names what it is too close to, why, and a concrete alternative, and
 A finding is `blocking` only with `blocking_reason: breaks-repo-rule`: a denylisted term, a named character, or a beat that copies TD2192's expression (its sequence of events, not only its words). A resemblance that is close in spirit but copies no expression is a nit: say so, and suggest the change. Name the reason or it is a nit.
 
 `verdict` is `block` if any finding is blocking, and `pass` otherwise.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are part of the change's brief. If one asks for story, character, faction or art content, check it against this same line. An amendment never exempts content from this review.

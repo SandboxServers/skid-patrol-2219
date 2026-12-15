@@ -20,3 +20,6 @@ If Unreal MCP is not reachable, return `status: blocked` saying so.
 Return the structured result: branch, PR title, PR body with screenshots described and what to playtest, and `lore_assets`.
 
 Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are part of the contract. Build each one, and list it in the PR body with where it shows up in the level.

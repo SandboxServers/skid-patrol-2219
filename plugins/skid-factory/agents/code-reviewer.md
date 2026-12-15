@@ -28,3 +28,7 @@ Everything else is `severity: nit` with `blocking_reason: null`: style, naming, 
 Set `ci_covered: true` only when a CI check already fails on the finding, and then `evidence` must name that check. Without evidence it becomes a nit. Only blocking comments are posted inline; nits go to the bulk-fix issue, so they never hold the PR.
 
 `verdict` is `pass` when no comment is blocking, otherwise `changes`. In `summary_markdown`, say what you checked in each pass and what you found.
+
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are required work. In pass 1, add each one to `contract` as a rule with `source: "amendment <id>"`, and check it in passes 2 to 4 like any brief rule. An unmet amendment is always blocking, the same as a broken brief rule. An amendment that conflicts with the brief or the design doc is a finding to report, not something to skip.

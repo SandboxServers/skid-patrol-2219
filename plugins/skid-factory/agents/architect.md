@@ -17,3 +17,6 @@ The **module plan** names each module and class touched or added, its responsibi
 The **test plan** lists Unreal Automation tests named `SkidPatrol.<Module>.<Feature>.<Case>`, with what each asserts. Prefer fast simple-automation tests; flag any that need a map or the GPU.
 
 Return only the structured result.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)` in the prompt) are part of the contract, equal to the brief. Plan each one: name the module that delivers it and the test that proves it. An amendment you cannot plan is an open question, not a silent omission.

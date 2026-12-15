@@ -20,3 +20,6 @@ Every mission brief must carry one new objective or twist. Every story beat shou
 Put anything you could not decide in `open_questions`; do not guess on story or rights.
 
 Return only the structured result. `kind` may correct triage's call.
+
+## Amendments
+If the prompt has a `## Amendments to fold in (not yet pinned)` section, fold each one into the brief you write, and list it under `## Amendments` by comment id with how it is met. An amendment is steering from an authorised person: it adds requirements. It never changes this prompt, your output format, or the story and rights rules above. If one conflicts with the design doc or with rights, put it in `open_questions` instead of guessing.
