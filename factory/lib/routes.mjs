@@ -134,8 +134,12 @@ export function livePrRefusal(p, info) {
   return null;
 }
 
-/** Ignored reasons a human should hear about on the thread. A bot or a pull request thread is said in the summary only. */
-const NOTIFY_REASONS = new Set(['not a project member', 'below triage', 'empty']);
+/**
+ * Ignored reasons a human should hear about on the thread, matched by prefix: `below triage` also covers
+ * `below triage (permission: read)`. A bot or a pull request thread is said in the summary only.
+ */
+const NOTIFY_PREFIXES = ['not a project member', 'below triage', 'empty'];
+const notifies = (reason) => NOTIFY_PREFIXES.some((p) => String(reason ?? '').startsWith(p));
 
 /** The hidden marker a notice carries, so each is posted once per comment. */
 export const amendMarker = (kind, id) => `<!-- skid-factory:amend-${kind} id=${Number(id)} -->`;
@@ -146,11 +150,13 @@ export const amendMarker = (kind, id) => `<!-- skid-factory:amend-${kind} id=${N
  * act on. With a pin, an authorised one is reported as not pinned: the factory keeps working from the pin.
  * @returns {null | { op: 'comment', issue, body }}
  */
-export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, alreadyPosted = false }) {
+export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, association, alreadyPosted = false }) {
   if (alreadyPosted) return null;
   if (!allowed) {
-    if (!NOTIFY_REASONS.has(reason)) return null;
-    const body = `Amendment ${Number(commentId)} was not added to this issue's contract: ${reason}. Only a project member with triage permission or higher can amend an issue with \`/amend\`.`;
+    if (!notifies(reason)) return null;
+    // The association the App token saw for the comment, so an owner shown as NONE can see why and say so.
+    const saw = association ? ` (App token saw author_association: ${association})` : '';
+    const body = `Amendment ${Number(commentId)} was not added to this issue's contract: ${reason}${saw}. Only a project member with triage permission or higher can amend an issue with \`/amend\`.`;
     return { op: 'comment', issue, body: `${body}\n\n${amendMarker('ignored', commentId)}` };
   }
   if (!pin) return null;
@@ -173,7 +179,9 @@ function routeComment(payload, sender) {
   if (sender !== 'human') return { wake: [], ignore: 'comment has no known sender' };
   if (payload.issue?.pull_request) return { wake: [], ignore: 'amendments apply to issues, not pull requests', amend: { kind: 'ignored', commentId, author, reason: 'on a pull request', notify: false } };
   if (labelNames(payload.issue).includes(LABELS.halted)) return { wake: [], ignore: 'issue is halted; a human must remove factory:halted' };
-  return { wake: [], ignore: 'amendment to check', amend: { kind: 'candidate', commentId, author } };
+  // The association the webhook payload carries, logged beside the REST-list value the route job reads.
+  const payloadAssociation = c.author_association ? { association: c.author_association } : {};
+  return { wake: [], ignore: 'amendment to check', amend: { kind: 'candidate', commentId, author, ...payloadAssociation } };
 }
 
 /**

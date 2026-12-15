@@ -190,11 +190,12 @@ async function cmdRoute(a) {
     };
     const listed = amendmentsListedIn(spec.brief.body);
     const unlisted = amend.amendments.map((x) => x.id).filter((id) => !listed.has(id));
-    for (const i of amend.ignored) summary(`Amendment ${i.id} by ${i.author} ignored: ${i.reason}.`);
+    for (const a of amend.amendments) summary(`Amendment ${a.id} by ${a.author} accepted (REST-list association: ${restAssociation(approvalCtx, a.id)}).`);
+    for (const i of amend.ignored) summary(`Amendment ${i.id} by ${i.author} ignored: ${i.reason} (REST-list association: ${i.association ?? restAssociation(approvalCtx, i.id)}).`);
     for (const w of amend.withdrawn) summary(`Amendment ${w.id} by ${w.author} withdrawn.`);
     const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted });
     const notes = amend.ignored
-      .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
+      .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, association: i.association, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
       .filter(Boolean);
     if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinBody }, ...notes]);
     wake = wake.map((w) => ({ ...w, contract }));
@@ -247,8 +248,11 @@ async function settleSweep(gh, event, payload) {
  */
 export async function amendmentsFor(gh, ctx) {
   const perms = await resolveAmendPermissions(gh, ctx.comments);
-  return findAmendments(ctx, { canAmend: (c) => perms.get(c.author) === true, bot: factoryBotLogin() });
+  return findAmendments(ctx, { canAmend: (c) => perms.get(c.author) ?? { allowed: false, permission: 'unknown' }, bot: factoryBotLogin() });
 }
+
+/** The association the REST list shows for a comment (what the App token saw), or 'none' when it is not listed. */
+const restAssociation = (ctx, id) => (ctx?.comments ?? []).find((c) => c.id === id)?.association ?? 'none';
 
 /** Whether the factory already left this kind of notice for this comment (each is posted once). */
 const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c.author === bot && String(c.body ?? '').includes(amendMarker(kind, id)));
@@ -257,26 +261,31 @@ const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c
  * A new `/amend` on an issue. Posts at most one notice: that it is not pinned (the factory keeps working from
  * the pin), or why it was ignored. It wakes no agent and adds no label.
  */
-async function routeComment(gh, payload, decision) {
+export async function routeComment(gh, payload, decision) {
   const amend = decision.amend;
   const number = payload.issue?.number;
   if (!amend) { summary(`No agent woken: ${decision.ignore}`); return; }
   const who = `comment ${amend.commentId} by ${amend.author}`;
-  if (amend.kind === 'ignored') { summary(`Amendment ${who} ignored: ${amend.reason}.`); return; }
-  if (!gh || !Number.isInteger(number)) { summary(`Amendment ${who} not checked: no GitHub access.`); return; }
+  // Both views of the association, so a reader can see whether they differ (the cause of a dropped owner `/amend`).
+  const payloadAssoc = amend.association ?? 'none';
+  if (amend.kind === 'ignored') { summary(`Amendment ${who} ignored: ${amend.reason} (payload association: ${payloadAssoc}).`); return; }
+  if (!gh || !Number.isInteger(number)) { summary(`Amendment ${who} not checked: no GitHub access (payload association: ${payloadAssoc}).`); return; }
   const bot = factoryBotLogin();
   const ctx = await issueContext(gh, number);
   const found = await amendmentsFor(gh, ctx);
   const accepted = found.amendments.some((x) => x.id === amend.commentId);
   const ign = found.ignored.find((x) => x.id === amend.commentId);
-  if (!accepted && !ign) { summary(`Amendment ${who} is not on the issue; nothing to say.`); return; }
+  const seen = `REST-list association: ${restAssociation(ctx, amend.commentId)}; payload association: ${payloadAssoc}`;
+  if (!accepted && !ign) { summary(`Amendment ${who} is not on the issue; nothing to say (${seen}).`); return; }
   const pin = latestPinRecord(ctx, { bot });
   const note = amendNotice({
     issue: number, commentId: amend.commentId, pin: pin?.pin ?? null, pinCommentId: pin?.id, pinAt: pin?.at,
-    allowed: accepted, reason: ign?.reason, alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId),
+    allowed: accepted, reason: ign?.reason, association: ign?.association ?? restAssociation(ctx, amend.commentId),
+    alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId),
   });
   if (note) await execute(gh, [note]);
-  summary(note ? `Amendment ${who}: notice posted.` : `Amendment ${who}: nothing to post (${accepted ? 'accepted' : ign.reason}).`);
+  const outcome = note ? 'notice posted' : `nothing to post (${accepted ? 'accepted' : ign.reason})`;
+  summary(`Amendment ${who} checked (${seen}): ${accepted ? 'accepted' : `ignored: ${ign.reason}`}; ${outcome}.`);
 }
 
 /** Who opened a PR (the first hop marker in its body names the agent), and its state. */

@@ -13,7 +13,7 @@ export function note(msg) {
 }
 import { recordNits } from './nits.mjs';
 import { AMEND_ROLES } from './config.mjs';
-import { amendCandidate } from './contract.mjs';
+import { permissionCandidate } from './contract.mjs';
 
 // Local fallbacks so the CLI works on the workstation: gh's login and the origin remote.
 function sh(cmd, args) { try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } }
@@ -136,24 +136,37 @@ export async function issueContext(gh, number, { related = false } = {}) {
 }
 
 /**
- * Whether a login may amend an issue: a live lookup of its repository permission, against AMEND_ROLES. Any
- * failure is no (fail closed). The legacy `permission` field (admin, write) counts too.
+ * A login's live repository permission, checked against AMEND_ROLES. The permission is the `role_name`, else the
+ * legacy `permission` field. A thrown error or an empty answer is no (fail closed, permission 'unknown').
+ * The association a comment shows is never consulted here: only this answer grants authority.
+ * @returns {Promise<{ allowed: boolean, permission: string, role: string|null }>}
  */
-export async function canAmendLive(gh, login) {
+export async function amendPermission(gh, login) {
   try {
     const p = await gh.req('GET', `/repos/{repo}/collaborators/${encodeURIComponent(login)}/permission`);
-    return AMEND_ROLES.includes(p?.role_name) || ['admin', 'write'].includes(p?.permission);
+    const role = p?.role_name || null;
+    const permission = role || p?.permission || 'unknown';
+    return { allowed: AMEND_ROLES.includes(permission), permission, role };
   } catch {
-    return false;
+    return { allowed: false, permission: 'unknown', role: null };
   }
 }
 
-/** Permission for each distinct author of a `/amend` that passes the bot and membership pre-filter. */
+/** Whether a login may amend (or withdraw) on the live permission alone. Fail closed. */
+export async function canAmendLive(gh, login) {
+  return (await amendPermission(gh, login)).allowed;
+}
+
+/**
+ * The live permission of each distinct author of a `/amend` or `/withdraw` that passes the bot and outsider
+ * pre-filter: one lookup per author, none for a bot or a clear outsider.
+ * @returns {Promise<Map<string, { allowed: boolean, permission: string, role: string|null }>>}
+ */
 export async function resolveAmendPermissions(gh, comments) {
   const out = new Map();
   for (const c of comments ?? []) {
-    if (!amendCandidate(c) || out.has(c.author)) continue;
-    out.set(c.author, await canAmendLive(gh, c.author));
+    if (!permissionCandidate(c) || out.has(c.author)) continue;
+    out.set(c.author, await amendPermission(gh, c.author));
   }
   return out;
 }

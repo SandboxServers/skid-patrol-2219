@@ -41,35 +41,58 @@ export function amendmentText(body) {
   return [head, rest].filter(Boolean).join('\n');
 }
 
-/** Who may be asked for a live permission check: a project member's `/amend`. Bots and outsiders never reach GitHub. */
-export const amendCandidate = (c, bot = factoryBotLogin()) => Boolean(c?.author) && isAmendment(c.body) && !isBotComment(c, bot) && MEMBER_ROLES.has(c.association);
+/**
+ * Associations that mark a clear outsider. Association alone never grants authority; it only drops these before
+ * the live permission check. Every other association (OWNER, MEMBER, COLLABORATOR, NONE, or one the App cannot
+ * see for an org member) reaches the live check, which is the only authority.
+ */
+export const OUTSIDER_ROLES = new Set(['CONTRIBUTOR', 'FIRST_TIMER', 'FIRST_TIME_CONTRIBUTOR']);
+export const isClearOutsider = (c) => OUTSIDER_ROLES.has(c?.association);
+
+/**
+ * Who may be asked for a live permission check: the author of a `/amend` or `/withdraw`, unless a bot or a clear
+ * outsider. Bots and outsiders never reach GitHub.
+ */
+export const permissionCandidate = (c, bot = factoryBotLogin()) => Boolean(c?.author) && (isAmendment(c.body) || isWithdrawn(c.body)) && !isBotComment(c, bot) && !isClearOutsider(c);
+
+/**
+ * A canAmend answer: a live permission verdict `{ allowed, permission }`, or a plain boolean. A boolean names no
+ * permission, so its reason says only `below triage`.
+ */
+const verdictOf = (v) => (typeof v === 'boolean' ? { allowed: v, permission: null } : { allowed: v?.allowed === true, permission: v?.permission ?? null });
+const belowTriage = (permission) => (permission ? `below triage (permission: ${permission})` : 'below triage');
 
 /**
  * The amendments on an issue, and why each other `/amend` is not one. Pure: the caller resolves `canAmend`
  * (a live permission lookup, fail closed) and passes it in.
  * @param context  issueContext() result: comments carry id, author, authorType, association, body
- * @param opts.canAmend  (comment) => boolean; default false (fail closed)
+ * @param opts.canAmend  (comment) => boolean | { allowed, permission }; default false (fail closed). The
+ *   object form is the live answer from resolveAmendPermissions; its permission names the reason.
  * @param opts.bot  the factory bot's login
  * @param opts.isPullRequest  a pull request thread: every `/amend` is ignored there
- * @returns {{ amendments: {id, author, sha256, body, text}[], ignored: {id, author, reason, notify}[],
+ * @returns {{ amendments: {id, author, sha256, body, text}[], ignored: {id, author, reason, notify, association?}[],
  *   withdrawn: {id, author}[], overLimit: string|null }}
- *   `ignored` reasons: bot, not a project member, below triage, empty, on a pull request.
+ *   `ignored` reasons: bot, not a project member, below triage (permission: X), empty, on a pull request.
+ *   `association` is set on the two reasons the association or permission decided (not a project member, below
+ *   triage): the association the REST list showed, so a notice and the job summary can name it.
+ *   A `/withdraw` counts from an author who is not a bot or a clear outsider and whose live permission allows it.
  *   `overLimit` names what is over the limit; nothing is truncated to fit.
  */
 export function findAmendments(context, { canAmend = () => false, bot = factoryBotLogin(), isPullRequest = false } = {}) {
   const out = { amendments: [], ignored: [], withdrawn: [], overLimit: null };
   for (const c of context?.comments ?? []) {
     const body = String(c.body ?? '');
-    const ignore = (reason, notify) => out.ignored.push({ id: c.id, author: c.author, reason, notify });
+    const ignore = (reason, notify, gate = false) => out.ignored.push({ id: c.id, author: c.author, reason, notify, ...(gate ? { association: c.association ?? null } : {}) });
     if (isWithdrawn(body)) {
-      if (!isBotComment(c, bot) && MEMBER_ROLES.has(c.association)) out.withdrawn.push({ id: c.id, author: c.author });
+      if (!isBotComment(c, bot) && !isClearOutsider(c) && verdictOf(canAmend(c)).allowed) out.withdrawn.push({ id: c.id, author: c.author });
       continue;
     }
     if (!isAmendment(body)) continue;
     if (isPullRequest) { ignore('on a pull request', false); continue; }
     if (isBotComment(c, bot)) { ignore('bot', false); continue; }
-    if (!MEMBER_ROLES.has(c.association)) { ignore('not a project member', true); continue; }
-    if (!canAmend(c)) { ignore('below triage', true); continue; }
+    if (isClearOutsider(c)) { ignore('not a project member', true, true); continue; }
+    const verdict = verdictOf(canAmend(c));
+    if (!verdict.allowed) { ignore(belowTriage(verdict.permission), true, true); continue; }
     if (!amendmentText(body)) { ignore('empty', true); continue; }
     out.amendments.push({ id: c.id, author: c.author, sha256: sha256(body), body, text: amendmentText(body) });
   }
