@@ -661,3 +661,15 @@ test('factory:autofix opts a human PR into the review-fix loop, and nothing else
   assert.equal(pushPlan('review-fixer', out, { ...subject, headRef: 'main' }), null);
   assert.equal(pushPlan('cpp-implementer', { ...out, branch: 'feat/x' }, { ...subject, autofix: false }), null);
 });
+
+test('start comment: the first comment on the subject becomes an edit; no comment still closes it out', async () => {
+  const { useStartComment } = await import('../factory/lib/progress.mjs');
+  const fx = [{ op: 'comment', issue: 7, body: 'result' }, { op: 'comment', issue: 7, body: 'second' }, { op: 'addLabels', issue: 7, labels: ['x'] }];
+  const a = useStartComment(fx, 99, 7, 'triage', 'u');
+  assert.deepEqual(a[0], { op: 'updateComment', id: 99, body: 'result' });
+  assert.equal(a.filter((e) => e.op === 'comment').length, 1);
+  const b = useStartComment([{ op: 'review', pr: 7 }], 99, 7, 'code-reviewer', 'u');
+  assert.equal(b[0].op, 'updateComment');
+  assert.match(b[0].body, /done \(review\)/);
+  assert.deepEqual(useStartComment(fx, undefined, 7, 'triage'), fx);
+});

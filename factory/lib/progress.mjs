@@ -1,0 +1,19 @@
+// One comment per agent step: posted when the step starts, edited when it ends.
+// Editing instead of posting again keeps the thread to one comment per step and adds no new comment events.
+
+export const startBody = (agent, hop, runUrl) =>
+  `⏳ **${agent}** started${runUrl ? ` · [watch the run](${runUrl})` : ''}\n\n<sub>skid-factory · hop ${hop} · this comment is replaced with the result</sub>`;
+
+/**
+ * Fold the start comment into a step's effects: the first comment on the subject becomes an edit of
+ * the start comment; with no comment to make, the start comment says what was done instead.
+ */
+export function useStartComment(effects, startId, subjectNumber, agent, runUrl) {
+  if (!startId) return effects;
+  const i = effects.findIndex((e) => e.op === 'comment' && e.issue === subjectNumber);
+  if (i >= 0) return effects.map((e, k) => (k === i ? { op: 'updateComment', id: startId, body: e.body } : e));
+  const did = [...new Set(effects.map((e) => e.op))].join(', ') || 'nothing to change';
+  return [{ op: 'updateComment', id: startId, body: finishedBody(agent, `done (${did})`, runUrl) }, ...effects];
+}
+
+export const finishedBody = (agent, what, runUrl) => `**${agent}** ${what}${runUrl ? ` · [run](${runUrl})` : ''}`;
