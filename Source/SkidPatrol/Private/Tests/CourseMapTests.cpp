@@ -43,9 +43,14 @@ namespace SkidPatrolCourseTest
 	}
 
 	/**
-	 * World-space size of an actor's primitives, valid without registration.
-	 * The package is only loaded, never added to a world, so components are not registered and
-	 * AActor::GetActorBounds would return an empty box. Axis-aligned: a rotated actor inflates it.
+	 * Size of an actor's primitives, valid without registration.
+	 * The package is only loaded, never added to a world: components are not registered, their attach parents are
+	 * not restored and their cached world transforms are not trustworthy (the bend measured 90 x 110 m for a 22 m
+	 * arc, because its root sat at the actor's world position while its segments were still in actor space).
+	 * Size does not depend on where the actor is, so the actor's location is dropped and every primitive is placed
+	 * from its serialized relative transform, with the root contributing only its rotation and scale.
+	 * Segments are assumed attached directly to the root, which has no rotation or scale here.
+	 * Axis-aligned: a rotated segment inflates its own box, as in the real arc.
 	 */
 	static bool BoundsSize(const AActor& Actor, FVector& OutSize)
 	{
@@ -53,13 +58,19 @@ namespace SkidPatrolCourseTest
 		TInlineComponentArray<UPrimitiveComponent*> Prims(&Actor);
 		for (const UPrimitiveComponent* Comp : Prims)
 		{
-			// Editor billboards sit at the actor origin in world space while geometry is unregistered and
-			// local, so mixing them in inflates the box. They are not course geometry.
+			// Editor billboards are not course geometry.
 			if (Comp->IsA<UBillboardComponent>())
 			{
 				continue;
 			}
-			Box += Comp->CalcBounds(Comp->GetComponentTransform()).GetBox();
+			// The package is loaded unregistered, so attach parents are not restored and cached world
+			// transforms are untrustworthy: place each primitive from its relative transform.
+			FTransform Placed = Comp->GetRelativeTransform();
+			if (Comp == Actor.GetRootComponent())
+			{
+				Placed.SetLocation(FVector::ZeroVector);
+			}
+			Box += Comp->CalcBounds(Placed).GetBox();
 		}
 		OutSize = Box.IsValid ? Box.GetSize() : FVector::ZeroVector;
 		return Box.IsValid != 0;
@@ -101,14 +112,16 @@ bool FCourseLayout::RunTest(const FString& Parameters)
 	const TArray<AActor*> Walls = WithTag(*World, TEXT("Course.Wall"));
 	if (TestEqual(TEXT("One wall"), Walls.Num(), 1))
 	{
-		const FVector Size = BoundsSize(*Walls[0]);
+		FVector Size;
+		TestTrue(TEXT("Wall has primitive bounds"), BoundsSize(*Walls[0], Size));
 		TestTrue(FString::Printf(TEXT("Wall at least 60 m long (%.1f m)"), FMath::Max(Size.X, Size.Y) / 100.0), FMath::Max(Size.X, Size.Y) >= 6000.0);
 	}
 
 	const TArray<AActor*> Boxes = WithTag(*World, TEXT("Course.BrakingBox"));
 	if (TestEqual(TEXT("One braking box"), Boxes.Num(), 1))
 	{
-		const FVector Size = BoundsSize(*Boxes[0]);
+		FVector Size;
+		TestTrue(TEXT("Braking box has primitive bounds"), BoundsSize(*Boxes[0], Size));
 		const double Short = FMath::Min(Size.X, Size.Y);
 		const double Long = FMath::Max(Size.X, Size.Y);
 		TestTrue(FString::Printf(TEXT("Braking box 6 x 10 m (%.2f x %.2f m)"), Short / 100.0, Long / 100.0), FMath::IsNearlyEqual(Short, 600.0, 10.0) && FMath::IsNearlyEqual(Long, 1000.0, 10.0));
