@@ -134,8 +134,13 @@ jobs:
     if: >-
       needs.route.outputs.windows != '' && needs.route.outputs.windows != '[]' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, windows, unreal]
+    # The route job names the runner pool per wake: the editor/perf runner (label unreal, one machine, one
+    # editor) or any build runner (label unreal-build). A runner takes one job at a time, so the single editor
+    # runner is the lane limit for editor work and no max-parallel is needed.
+    runs-on: ${{ fromJSON(matrix.wake.runs_on) }}
     timeout-minutes: 180
+    env:
+      SKID_MCP_PORT: '8001'   # the factory's editor, apart from the developer's own on 8000
     permissions:
       contents: read
       issues: read
@@ -145,7 +150,6 @@ jobs:
       cancel-in-progress: false
     strategy:
       fail-fast: false
-      max-parallel: 1        # Unreal MCP drives one editor at a time
       matrix:
         wake: ${{ fromJSON(needs.route.outputs.windows) }}
     defaults:

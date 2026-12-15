@@ -61,7 +61,7 @@ jobs:
     needs: scope
     # Self-hosted: same-repository branches only, never forks. Only when the change reaches the game.
     if: needs.scope.outputs.runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, windows, unreal]
+    runs-on: [self-hosted, windows, unreal-build]   # any build runner; the editor runner also carries this label
     timeout-minutes: 120
     permissions:
       contents: read

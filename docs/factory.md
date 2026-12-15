@@ -139,6 +139,17 @@ This repository is public, so hosted runner minutes are free; what the factory s
 - **No loop can run away.** Comments and commit statuses don't trigger workflows. Label and PR events from the factory carry the hop count (cap 5). The only repository dispatch comes from CI's failure report. The ready-for-review ping carries a per-commit marker, so it posts once per commit.
 - **Runs queue, they don't cancel**: concurrency is per thread and agent on the agent and apply jobs.
 
+## Runner pools
+
+Windows work splits in two by what it needs. `ROSTER` lanes stay `hosted`/`windows`; `runsOn()` in `routes.mjs` picks the runner labels per wake and the route output carries them as `runs_on`.
+
+| Pool | Labels | Takes | Count |
+|---|---|---|---|
+| Editor | `windows, unreal, unreal-build` | content-builder (editor over MCP on port 8001), perf-sentinel (needs an idle box), and any build work when free | exactly one |
+| Build | `windows, unreal-build` | the `unreal` CI job and compile-only agents: review-fixer, test-engineer, cpp-implementer, build-doctor, release-captain | as many as CPU and disk allow |
+
+Register extra build runners with `pwsh scripts/setup/register-runner.ps1 -Role build -Dir C:\actions-runner\build-2 -Name $env:COMPUTERNAME-build-2 -AsService` (elevated). Each needs its own folder and `SKID_LORE_WORKSPACE` set and synced (`lore sync`). Compiles of the same engine share UnrealBuildTool's mutex (`-WaitMutex`), so two builds serialize at link time but tests and agent thinking overlap. The existing runner needs the extra label once: `gh api -X POST repos/OWNER/REPO/actions/runners/ID/labels -f 'labels[]=unreal-build'`.
+
 ## Isolating the Windows lane
 
 The self-hosted runner is the workstation, with permission checks off. The read-only token, credential-free checkout, project-voice filter and fork guards narrow what a steered agent can do there, but they do not sandbox it: it can read the workstation's files and the Claude token in its environment. Isolating it is a human infrastructure task, not something the factory can do for itself:
@@ -201,7 +212,7 @@ The engine's **Unreal MCP** plugin (`ModelContextProtocol`, experimental, on by 
 
 - **Start the server.** In this build `bAutoStartServer` defaults to off: launch the editor with `-ModelContextProtocolStartServer`, or turn on *Editor Preferences > Agentic Workflows > Model Context Protocol > Auto Start Server*, or run `ModelContextProtocol.StartServer` in the console. `-ModelContextProtocolPort=N` changes the port (then regenerate `.mcp.json` with `ModelContextProtocol.GenerateClientConfig ClaudeCode`).
 - **Toolsets.** Enable the **All Toolsets** plugin in the project for rendering, profiling, testing and level-building tools. With tool search on (default) the client sees four meta-tools: `list_toolsets`, `describe_toolsets`, `describe_tools`, `call_tool`. After changing toolsets run `ModelContextProtocol.RefreshTools` and reconnect.
-- **Limits.** Calls run one at a time on the game thread, so the Windows lane runs one agent at a time (`max-parallel: 1`). Claude Code times out a call after about 120 s; long builds go through `scripts/unreal/`, not MCP. Debug with `Log LogModelContextProtocol Verbose`.
+- **Limits.** Calls run one at a time on the game thread, so editor work runs one agent at a time: only the `unreal` runner (one machine) takes it. Claude Code times out a call after about 120 s; long builds go through `scripts/unreal/`, not MCP. Debug with `Log LogModelContextProtocol Verbose`.
 - **The factory starts its own editor.** Before a content-builder run, `cli.mjs run` calls `scripts/unreal/ensure-mcp.ps1`: it reuses an editor already serving this checkout, otherwise it compiles and starts one with `-ModelContextProtocolStartServer`, and a job step stops it afterwards, but only an editor it started (recorded in `Saved/Factory/mcp-editor.json`). It never starts a second editor on a port that is taken. If MCP can't be served, the run stops before any model call: a comment with the reason and a `blocker` label. Other agents never start the editor, since a live editor holds the module DLLs and blocks compiles. `SKID_ENSURE_MCP=0` skips the check.
 - **The runner has its own checkout** (`C:\actions-runner\skid-patrol\_work\...`). An editor open on your development checkout is the wrong project: the agent would build into it, and collect-assets would find nothing. Give the runner its own port so both editors coexist: put `SKID_MCP_PORT=8001` in `C:\actions-runner\skid-patrol\.env` and restart the runner. `.mcp.json` reads `${SKID_MCP_PORT:-8000}`, and `ensure-mcp.ps1` refuses to use an editor on a different project folder.
 - **Many sessions, one editor.** The server accepts any number of simultaneous clients, each with its own session id (three at once were tested), so several Claude Code sessions can share the editor on port 8000. Their calls queue on the game thread, and nothing stops two sessions editing the same level or asset at once, so lock assets in Lore first and give each session its own area. Separate checkouts need separate editors, each on its own port.
