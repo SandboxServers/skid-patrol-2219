@@ -15,14 +15,14 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { route, classifySender, ROSTER, kindsOf, projectOnlyFor } from './lib/routes.mjs';
+import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
 import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
-import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber } from './lib/github.mjs';
-import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn } from './lib/config.mjs';
+import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, resolveAmendPermissions } from './lib/github.mjs';
+import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn, factoryBotLogin } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -71,6 +71,14 @@ async function cmdRoute(a) {
   const offline = a.offline === true;
   const gh = offline ? null : client();
 
+  // An issue comment is never a model call. It is checked for an amendment and answered here, if at all.
+  if (event === 'issue_comment') {
+    await routeComment(gh, payload, route(event, payload, {}));
+    setOutput('wake', []);
+    setOutput('count', '0');
+    return;
+  }
+
   const prNumber = payload.pull_request?.number;
   const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
   const dispatchPr = dispatchPrNumber(event, payload);
@@ -78,12 +86,14 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
-  // Approval needs the contract it approves: find the brief and plan now, pin them below.
+  // Approval needs the contract it approves: find the brief, plan and amendments now, pin them below.
   const approving = event === 'issues' && payload.action === 'labeled' && payload.label?.name === LABELS.specApproved && classifySender(payload.sender) === 'human';
-  const spec = approving && gh ? findSpec(await issueContext(gh, payload.issue.number)) : undefined;
+  const approvalCtx = approving && gh ? await issueContext(gh, payload.issue.number) : null;
+  const spec = approvalCtx ? findSpec(approvalCtx) : undefined;
+  const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
   // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
   if (gh) await finalizeOnClose(gh, event, payload);
-  const decision = route(event, payload, { files, pr, spec });
+  const decision = route(event, payload, { files, pr, spec, amend });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -149,9 +159,22 @@ async function cmdRoute(a) {
 
   let wake = decision.wake.map((w) => ({ ...w, hop, round, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
   if (approving && spec?.brief) {
-    // Pin what the human approved. Later runs on this issue and its PRs verify against this comment.
-    const contract = { brief: { id: spec.brief.id, sha256: spec.brief.sha256 }, plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null };
-    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinComment(spec, payload.sender?.login) }]);
+    // Pin what the human approved, amendments included. Later runs on this issue and its PRs verify against this comment.
+    const bot = factoryBotLogin();
+    const contract = {
+      brief: { id: spec.brief.id, sha256: spec.brief.sha256 },
+      plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null,
+      amendments: amend.amendments.map(({ id, sha256 }) => ({ id, sha256 })),
+    };
+    const listed = amendmentsListedIn(spec.brief.body);
+    const unlisted = amend.amendments.map((x) => x.id).filter((id) => !listed.has(id));
+    for (const i of amend.ignored) summary(`Amendment ${i.id} by ${i.author} ignored: ${i.reason}.`);
+    for (const w of amend.withdrawn) summary(`Amendment ${w.id} by ${w.author} withdrawn.`);
+    const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted });
+    const notes = amend.ignored
+      .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
+      .filter(Boolean);
+    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinBody }, ...notes]);
     wake = wake.map((w) => ({ ...w, contract }));
   }
   // Say so on the thread now; apply edits this same comment with the outcome. Not for steps that call no model.
@@ -166,6 +189,44 @@ async function cmdRoute(a) {
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+}
+
+/**
+ * The amendments on an issue, each checked against its author's live permission (fail closed). The one
+ * place that decides who may amend, used at approval, on a new comment and before spec runs.
+ */
+export async function amendmentsFor(gh, ctx) {
+  const perms = await resolveAmendPermissions(gh, ctx.comments);
+  return findAmendments(ctx, { canAmend: (c) => perms.get(c.author) === true, bot: factoryBotLogin() });
+}
+
+/** Whether the factory already left this kind of notice for this comment (each is posted once). */
+const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c.author === bot && String(c.body ?? '').includes(amendMarker(kind, id)));
+
+/**
+ * A new `/amend` on an issue. Posts at most one notice: that it is not pinned (the factory keeps working from
+ * the pin), or why it was ignored. It wakes no agent and adds no label.
+ */
+async function routeComment(gh, payload, decision) {
+  const amend = decision.amend;
+  const number = payload.issue?.number;
+  if (!amend) { summary(`No agent woken: ${decision.ignore}`); return; }
+  const who = `comment ${amend.commentId} by ${amend.author}`;
+  if (amend.kind === 'ignored') { summary(`Amendment ${who} ignored: ${amend.reason}.`); return; }
+  if (!gh || !Number.isInteger(number)) { summary(`Amendment ${who} not checked: no GitHub access.`); return; }
+  const bot = factoryBotLogin();
+  const ctx = await issueContext(gh, number);
+  const found = await amendmentsFor(gh, ctx);
+  const accepted = found.amendments.some((x) => x.id === amend.commentId);
+  const ign = found.ignored.find((x) => x.id === amend.commentId);
+  if (!accepted && !ign) { summary(`Amendment ${who} is not on the issue; nothing to say.`); return; }
+  const pin = latestPinRecord(ctx, { bot });
+  const note = amendNotice({
+    issue: number, commentId: amend.commentId, pin: pin?.pin ?? null, pinCommentId: pin?.id, pinAt: pin?.at,
+    allowed: accepted, reason: ign?.reason, alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId),
+  });
+  if (note) await execute(gh, [note]);
+  summary(note ? `Amendment ${who}: notice posted.` : `Amendment ${who}: nothing to post (${accepted ? 'accepted' : ign.reason}).`);
 }
 
 /** Who opened a PR (the first hop marker in its body names the agent), and its state. */
@@ -218,7 +279,10 @@ const gitHead = () => { const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd:
 const fileSha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 
 /** Agents that work against the issue a pull request implements. */
-const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
+export const SPEC_READERS = new Set(['code-reviewer', 'originality-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
+
+/** Agents that write the brief and plan. Before approval they fold in the issue's amendments, unpinned. */
+const PRE_APPROVAL_AGENTS = new Set(['spec-writer', 'architect']);
 
 /**
  * What one run cost and did, written to out/run.json beside the result (and summarised in the job log),
@@ -263,8 +327,9 @@ async function cmdRun(a) {
   // Agents working on a PR get the issue it implements: the brief and plan are their spec.
   let context;
   let contextRole = 'subject';
+  let gh = null;
   if (a.offline !== true) {
-    const gh = client();
+    gh = client();
     if (w.subject?.type === 'issue') {
       try { context = await issueContext(gh, w.subject.number, { related: agent === 'triage' }); }
       catch (e) {
@@ -317,7 +382,15 @@ async function cmdRun(a) {
   // wrote; spec context is the project's word too. The lane alone is not enough: a hosted implementer
   // still edits factory/ and .github/.
   const projectOnly = projectOnlyFor(agent, w, contextRole);
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, projectOnly, contextRole });
+  // Before approval the brief and plan are still being written: the spec agents fold in the authorised
+  // amendments (unpinned). Nothing here stops a run; an amendment is requirements, not a gate.
+  let amendments;
+  if (context && gh && PRE_APPROVAL_AGENTS.has(agent) && w.subject?.type === 'issue') {
+    const found = await amendmentsFor(gh, context);
+    amendments = { pinned: false, list: found.amendments.map(({ id, author, body }) => ({ id, author, body })) };
+    summary(`${found.amendments.length} amendment(s) to fold in; ${found.ignored.length} ignored.`);
+  }
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the

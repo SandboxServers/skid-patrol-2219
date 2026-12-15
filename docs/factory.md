@@ -23,7 +23,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 
 ## One event, end to end
 
-1. **Route** (GitHub-hosted, default-branch code). `node factory/cli.mjs route` reads the event, ignores forks and bots other than the factory App, enforces the human gate on `spec:approved`, works out the hop, and outputs the wakes split by lane.
+1. **Route** (GitHub-hosted, default-branch code). `node factory/cli.mjs route` reads the event, ignores forks and bots other than the factory App (a `/amend` from a bot is ignored with no reply), enforces the human gate on `spec:approved`, works out the hop, and outputs the wakes split by lane.
 2. **Agent** (hosted or `[self-hosted, windows, unreal]`). `cli.mjs run` starts `claude -p --agent skid-factory:<agent> --model <m> --effort <e> --json-schema <schema> --dangerously-skip-permissions`. Permission checks are off by the owner's choice, so an allowlist gap never stops a run. The job token is read-only and checkout keeps no push credentials, so an agent still cannot write to GitHub. Implementers commit on `factory/issue-<n>`. `cli.mjs bundle` packs only the new commits into `branch.bundle`; the result and bundle are uploaded as an artifact.
 3. **Apply** (GitHub-hosted, default-branch code, never the agent's workspace). `cli.mjs push` re-validates the result, recomputes the branch from it (`pushTarget`: `factory/*` only; a human's PR branch is never pushed), and pushes the bundle. `cli.mjs apply` writes the comments, labels, PRs, statuses and draft releases, each signed with the next hop marker.
 4. Those writes are new events from the App's bot, so the chain continues until an agent has nothing to hand on, a human gate is reached, or hop 5.
@@ -44,6 +44,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+| `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
 
 ## How code review works
 
@@ -87,6 +88,14 @@ The `factory/perf` status comes from evidence, never from an agent. After Factor
 
 ## Approved contract
 
+**Amendments.** After a brief and plan are written, a project member with triage or higher can steer the issue with a comment whose first line starts `/amend`. The first line is the command; the text after it, and the rest of the comment, is the amendment. The route job checks the author's association and live collaborator permission (fail closed: any lookup error means not authorised). Comments from bots, outsiders, forks and pull requests are ignored. Amendments are required work only when they are pinned.
+
+- **Pinned at approval.** Adding `spec:approved` pins each accepted amendment by comment id and SHA-256, next to the brief and plan. Later runs get them whole under `## Required amendments (pinned)`. The code-reviewer checks each one as a contract rule with `source: "amendment <id>"`, and an unmet one blocks.
+- **Limits.** At most 10 amendments per issue and 8,000 characters each. Approval is refused, with a comment saying which limit was passed, rather than truncating anything.
+- **Not listed in the brief.** The pin comment names any amendment that the brief and plan do not mention, as a warning. It does not block.
+- **Withdraw.** To remove an amendment, edit its comment so it starts with `/withdraw`, then remove and re-add `spec:approved`. A new `/withdraw` comment is recorded in the pin comment as withdrawn, but on its own it changes nothing.
+- **Stale pins.** An `/amend` posted after approval is not part of the contract. The route job posts one notice saying the run keeps working from the pin, and that a human must remove and re-add `spec:approved` to include it. Edits are not routed: an amendment edited after approval is caught at the next approval, where its hash no longer matches and the approval says to re-approve.
+
 When a human adds `spec:approved`, the route job finds the newest `## Design brief` and `## Module plan` comments written by the factory or a project member, and posts a **contract pin**: the comment ids and their SHA-256, in a marker only the factory bot's comments can carry (`factory/lib/contract.mjs`). Every later run on the issue, and on a pull request that implements it (implementer, test-engineer, code-reviewer, build-doctor, fix rounds), gets the brief and plan **in full** in an "Approved contract" section ahead of the thread, outside the 40,000-character budget that trims older comments. A long plan is never cut off.
 
 Before the model is called, the run checks each pinned comment still exists and still hashes the same. If one was edited or deleted after approval, the run stops: `out/stop.json` replaces the result, and `apply` posts "Stopped before starting" with the reason and adds `blocker`. To change the contract, edit it, then remove and re-add `spec:approved`; that pins the new version.
@@ -123,6 +132,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 
 ## Safety rails
 
+- **Amendments are trusted only from project members.** `/amend` and `/withdraw` count only from OWNER, MEMBER or COLLABORATOR associations with live triage-or-higher permission. The route job handles `issue_comment` created events only; edits are not routed. A stale or ignored amendment gets a notice and wakes no agent.
 - **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges.
 - **Hop limit**: a human acting resets the count to 0; after 5 agent steps the thread gets `factory:halted` and stops until a human removes it.
 - **No write tokens in agents**: writes happen only in `apply`, with code from the default branch, after schema validation.

@@ -18,3 +18,6 @@ Make four passes over the change, in this order, all in this one run. Do not han
 Then dedupe. Findings from different passes that share a root cause are one comment: anchor it to the most specific line (path and new-file line number), say what breaks and why in one body, and list every pass that found it in `lenses` (`contract`, `entry-points`, `bugs`, `rules`). Return every relevant finding, blocking or not; leave out only style nits that clang-format owns.
 
 Mark a comment `blocking` when it must be fixed before merge: a broken contract rule always is. `verdict` is `pass` when nothing is blocking. In `summary_markdown`, say what you checked in each pass and what you found.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are required work. In pass 1, add each one to `contract` as a rule with `source: "amendment <id>"`, and check it in passes 2 to 4 like any brief rule. An unmet amendment is always blocking, the same as a broken brief rule. An amendment that conflicts with the brief or the design doc is a finding to report, not something to skip.
