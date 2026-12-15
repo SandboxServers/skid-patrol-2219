@@ -84,10 +84,10 @@ test('SkidPatrol.Factory.Amend.LiveAuthority.Denied: a read, none or failed look
 
 test('SkidPatrol.Factory.Amend.LiveAuthority.Outsiders: a clear outsider is ignored as not a project member, with no lookup', async () => {
   const gh = fakeGh([
-    raw(51, 'newcomer', 'CONTRIBUTOR', '/amend a'),
+    raw(51, 'newcomer', 'FIRST_TIMER', '/amend a'),
     raw(52, 'first-timer', 'FIRST_TIMER', '/amend b'),
     raw(53, 'first-contrib', 'FIRST_TIME_CONTRIBUTOR', '/amend c'),
-    raw(54, 'newcomer', 'CONTRIBUTOR', '/withdraw d'),
+    raw(54, 'newcomer', 'FIRST_TIMER', '/withdraw d'),
   ], { role_name: 'admin' });
   const found = await amendmentsFor(gh, await issueContext(gh, 9));
   assert.deepEqual(found.ignored.map((i) => i.reason), ['not a project member', 'not a project member', 'not a project member']);
@@ -136,7 +136,9 @@ test('SkidPatrol.Factory.Amend.Authorization: only triage-or-higher project memb
     ['MEMBER', true, true],
     ['COLLABORATOR', true, true],
     ['MEMBER', false, false, 'below triage'],
-    ['CONTRIBUTOR', true, false, 'not a project member'],
+    // The App token sees the repo owner as CONTRIBUTOR (seen on #57), so it must reach the live check.
+    ['CONTRIBUTOR', true, true],
+    ['CONTRIBUTOR', false, false, 'below triage'],
     ['NONE', true, true],
     ['NONE', false, false, 'below triage'],
     ['FIRST_TIMER', true, false, 'not a project member'],
@@ -188,7 +190,7 @@ test('SkidPatrol.Factory.Amend.PermissionFailsClosed: a lookup error or an unkno
     comment(1, 'rhea-dev', 'MEMBER', '/amend a'),
     comment(2, 'rhea-dev', 'MEMBER', '/amend b'),
     comment(3, 'Cadacious', 'OWNER', '/amend c'),
-    comment(4, 'newcomer', 'CONTRIBUTOR', '/amend d'),
+    comment(4, 'newcomer', 'FIRST_TIMER', '/amend d'),
     comment(5, 'shown-as-none', 'NONE', '/amend e'),
   ]);
   assert.equal(calls.length, 3, 'a clear outsider costs no lookup; each other author is looked up once');
@@ -201,7 +203,7 @@ test('SkidPatrol.Factory.Amend.PermissionFailsClosed: a lookup error or an unkno
 test('SkidPatrol.Factory.Amend.Withdraw: a /withdraw comment counts only from a clear-outsider-free author with live triage or higher', () => {
   const r = findAmendments({ comments: [
     comment(9, 'Cadacious', 'OWNER', '/withdraw the lint rule'),
-    comment(10, 'drive-by', 'CONTRIBUTOR', '/withdraw everything'),
+    comment(10, 'drive-by', 'FIRST_TIMER', '/withdraw everything'),
   ] }, { canAmend: everyone, bot: BOT });
   assert.deepEqual(r.withdrawn, [{ id: 9, author: 'Cadacious' }]);
   assert.equal(r.amendments.length, 0);
