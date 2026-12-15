@@ -31,6 +31,25 @@ export function classifySender(sender, env = process.env) {
   return 'human';
 }
 
+/**
+ * Only work that needs Unreal Engine or the box's GPU belongs on the Windows machine. A change confined to
+ * HARNESS_PATHS is tested with npm test, so it runs on a hosted runner whoever the agent is.
+ */
+export const harnessOnly = (files) => files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
+/** Issue areas that are pure code: an approved issue in one of these is implemented on a hosted runner. */
+export const HOSTED_AREAS = ['area:factory'];
+const hostedLane = (files) => (harnessOnly(files) ? { lane: 'hosted' } : {});
+
+/**
+ * Whether an agent's prompt carries only what project members and the factory wrote. Windows-lane agents
+ * always do; so does any implementer, on any lane, because it can change factory/ and .github/ and an
+ * outsider's comment must not steer it. Spec context (the PR's linked issue) is always project-only.
+ */
+export function projectOnlyFor(agent, w, contextRole) {
+  const lane = w.lane ?? ROSTER[agent]?.lane;
+  return lane === 'windows' || contextRole === 'spec' || IMPLEMENTERS.includes(agent);
+}
+
 const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
 /** The issue's recognized kinds (kind:<k> labels with k in KINDS). */
 export const kindsOf = (labels) => labels.filter((l) => l.startsWith('kind:')).map((l) => l.slice(5)).filter((k) => KINDS.includes(k));
@@ -119,7 +138,12 @@ export function route(event, payload, ctx = {}) {
       if (labels.includes(LABELS.blocker)) return refuse(`the issue has an open \`${LABELS.blocker}\``);
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
-      return { wake: [wake(IMPLEMENTER_FOR[kinds[0]], subject)] };
+      const implementer = IMPLEMENTER_FOR[kinds[0]];
+      // A factory-tooling issue touches no game code, so it stays off the Windows box. The label is advisory:
+      // agents can write area: labels and approval does not pin them. If the implementer edits Source/ on this lane,
+      // require-tests skips Unreal tests off Windows and the unreal CI job reports it later.
+      const pureCode = labels.some((l) => HOSTED_AREAS.includes(l)) && implementer === 'cpp-implementer';
+      return { wake: [wake(implementer, subject, pureCode ? { lane: 'hosted' } : {})] };
     }
     return { wake: [], ignore: `label ${added} wakes no one` };
   }
@@ -136,9 +160,7 @@ export function route(event, payload, ctx = {}) {
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
     const files = ctx.files ?? [];
-    // Harness-only changes are tested with npm test, which needs no Unreal: keep them off the Windows box.
-    const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
-    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, harnessOnly ? { lane: 'hosted' } : {}));
+    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, hostedLane(files)));
     if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
       out.push(wake('code-reviewer', subject));
       if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) out.push(wake('originality-reviewer', subject));
@@ -153,7 +175,7 @@ export function route(event, payload, ctx = {}) {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p })] };
+      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p, ...hostedLane(ctx.files ?? []) })] };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the
@@ -169,12 +191,10 @@ export function route(event, payload, ctx = {}) {
       if (round > MAX_FIX_ROUNDS) return { wake: [], ignore: `pull request #${p.pr} has used its ${MAX_FIX_ROUNDS} fix rounds`, roundsExhausted: true };
       if (!factoryBranch) {
         // Opted-in human PR: a fixer commits to its branch. Harness-only changes need no Unreal box.
-        const files = ctx.files ?? [];
-        const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
-        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...(harnessOnly ? { lane: 'hosted' } : {}) })] };
+        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
       }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
-      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round) })] };
+      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };

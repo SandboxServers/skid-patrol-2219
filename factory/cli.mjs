@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { route, classifySender, ROSTER, kindsOf } from './lib/routes.mjs';
+import { route, classifySender, ROSTER, kindsOf, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
 import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
@@ -58,6 +58,13 @@ function summary(md) {
 const readJson = (p) => JSON.parse(readFileSync(p, 'utf8'));
 const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wake);
 
+// The PR a dispatch wakes an agent on. build-doctor needs the file list too (it picks hosted or Windows from it),
+// so build.failed counts as well as review.changes.
+export function dispatchPrNumber(event, payload) {
+  const pr = payload.client_payload?.pr;
+  return event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
@@ -66,7 +73,7 @@ async function cmdRoute(a) {
 
   const prNumber = payload.pull_request?.number;
   const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
-  const dispatchPr = event === 'repository_dispatch' && payload.action === 'review.changes' && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
@@ -306,9 +313,10 @@ async function cmdRun(a) {
     }
   }
 
-  // Windows-lane agents run on the workstation, and spec context is the project's word: only what
-  // project members and the factory wrote.
-  const projectOnly = (w.lane ?? ROSTER[agent]?.lane) === 'windows' || contextRole === 'spec';
+  // Windows-lane agents and implementers (on any lane) read only what project members and the factory
+  // wrote; spec context is the project's word too. The lane alone is not enough: a hosted implementer
+  // still edits factory/ and .github/.
+  const projectOnly = projectOnlyFor(agent, w, contextRole);
   const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, projectOnly, contextRole });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
