@@ -78,7 +78,7 @@ if ((Test-Path (Join-Path $Dir '.runner')) -and -not $Replace) {
 
 if (-not $AsService) {
     $startup = [Environment]::GetFolderPath('Startup')
-    $lnk = Join-Path $startup 'skid-patrol-runner.lnk'
+    $lnk = Join-Path $startup "skid-patrol-runner-$(Split-Path $Dir -Leaf).lnk"   # one per runner folder
     $shell = New-Object -ComObject WScript.Shell
     $sc = $shell.CreateShortcut($lnk)
     $sc.TargetPath = Join-Path $Dir 'run.cmd'
