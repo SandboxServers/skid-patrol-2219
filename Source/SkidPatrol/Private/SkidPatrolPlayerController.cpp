@@ -5,6 +5,9 @@
 #include "SkidPatrolGameMode.h"
 #include "SkidPawn.h"
 #include "SkidHoverMovementComponent.h"
+#include "SkidCombatComponent.h"
+#include "SkidCombatFeedbackPresenter.h"
+#include "SkidPracticeDrone.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "EnhancedActionKeyMapping.h"
@@ -60,6 +63,7 @@ void ASkidPatrolPlayerController::BuildInput()
 	ResetAction = NewInputAction(this, EInputActionValueType::Boolean);
 	QuitAction = NewInputAction(this, EInputActionValueType::Boolean);
 	ToggleSchemeAction = NewInputAction(this, EInputActionValueType::Boolean);
+	FireAction = NewInputAction(this, EInputActionValueType::Boolean);
 
 	// Classic: rotate-and-thrust.
 	ClassicContext = NewObject<UInputMappingContext>(this);
@@ -79,6 +83,11 @@ void ASkidPatrolPlayerController::BuildInput()
 	ClassicContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+
+	// Fire is held: the value is polled each frame, and a press also latches a tap for the fixed step.
+	ClassicContext->MapKey(FireAction, EKeys::SpaceBar);
+	ClassicContext->MapKey(FireAction, EKeys::LeftMouseButton);
+	ClassicContext->MapKey(FireAction, EKeys::Gamepad_RightTriggerAxis);
 
 	// Modern: WASD or left stick gives camera-relative intent. The right stick aims. The mouse aims by cursor ray.
 	// The dead zone is applied in code (FSkidModernControls::ShapeMoveIntent), so the stick has no modifier.
@@ -100,6 +109,10 @@ void ASkidPatrolPlayerController::BuildInput()
 	ModernContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 	ModernContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 	ModernContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+
+	ModernContext->MapKey(FireAction, EKeys::SpaceBar);
+	ModernContext->MapKey(FireAction, EKeys::LeftMouseButton);
+	ModernContext->MapKey(FireAction, EKeys::Gamepad_RightTriggerAxis);
 }
 
 void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* EnhancedInput)
@@ -120,6 +133,8 @@ void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* Enhan
 	EnhancedInput->BindAction(ResetAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnResetPressed);
 	EnhancedInput->BindAction(QuitAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnQuitPressed);
 	EnhancedInput->BindAction(ToggleSchemeAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnToggleSchemePressed);
+	EnhancedInput->BindActionValue(FireAction);
+	EnhancedInput->BindAction(FireAction, ETriggerEvent::Started, this, &ASkidPatrolPlayerController::OnFirePressed);
 }
 
 void ASkidPatrolPlayerController::SetupInputComponent()
@@ -146,6 +161,23 @@ void ASkidPatrolPlayerController::OnPossess(APawn* InPawn)
 		Skid->GetSkidMovement()->AddTickPrerequisiteActor(this);
 	}
 
+	EnsureCombatRig(Cast<ASkidPawn>(InPawn));
+
+	// The practice drone sits at the skid's hover height, so the shot line meets its collision. The hover plane is
+	// captured when the pawn begins play, so it is known here.
+	if (ASkidPawn* Skid = Cast<ASkidPawn>(InPawn))
+	{
+		USkidHoverMovementComponent* Movement = Skid->GetSkidMovement();
+		ASkidPatrolGameMode* Mode = GetWorld() ? Cast<ASkidPatrolGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
+		if (Mode && Movement && Movement->IsHoverPlaneCaptured())
+		{
+			if (ASkidPracticeDrone* Drone = Mode->GetPracticeDrone())
+			{
+				Drone->PlaceAtHover(Movement->GetHoverZ());
+			}
+		}
+	}
+
 	// Remove first, inside ApplyContextFor, so re-possession never stacks a context.
 	ApplyContextFor(GetActiveScheme());
 }
@@ -155,8 +187,69 @@ void ASkidPatrolPlayerController::OnUnPossess()
 	if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
 	{
 		Skid->GetSkidMovement()->RemoveTickPrerequisiteActor(this);
+		// An unpossessed pawn must not keep firing on a button nobody is sampling.
+		if (USkidCombatComponent* Combat = Skid->FindComponentByClass<USkidCombatComponent>())
+		{
+			Combat->SetFireHeld(false);
+		}
 	}
 	Super::OnUnPossess();
+}
+
+void ASkidPatrolPlayerController::EnsureCombatRig(ASkidPawn* Skid)
+{
+	if (!Skid)
+	{
+		return;
+	}
+
+	USkidCombatComponent* Combat = Skid->FindComponentByClass<USkidCombatComponent>();
+	if (!Combat)
+	{
+		Combat = NewObject<USkidCombatComponent>(Skid);
+		Skid->AddInstanceComponent(Combat);
+		Combat->RegisterComponent();
+	}
+	Combat->BindToStepSource(Skid->GetSkidMovement());
+
+	USkidCombatFeedbackPresenter* Presenter = Skid->FindComponentByClass<USkidCombatFeedbackPresenter>();
+	if (!Presenter)
+	{
+		Presenter = NewObject<USkidCombatFeedbackPresenter>(Skid);
+		Skid->AddInstanceComponent(Presenter);
+		Presenter->RegisterComponent();
+	}
+	if (const ASkidPatrolGameMode* Mode = GetSkidGameMode())
+	{
+		Presenter->SetCueSet(Mode->LoadCombatCues());
+	}
+	Presenter->Bind(Combat);
+
+	EnsureDroneRegistered();
+}
+
+void ASkidPatrolPlayerController::EnsureDroneRegistered()
+{
+	USkidCombatComponent* Combat = GetCombat();
+	const ASkidPatrolGameMode* Mode = GetSkidGameMode();
+	if (Combat && Mode)
+	{
+		Combat->RegisterTarget(Mode->GetPracticeDrone());
+	}
+}
+
+USkidCombatComponent* ASkidPatrolPlayerController::GetCombat() const
+{
+	const ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn());
+	return Skid ? Skid->FindComponentByClass<USkidCombatComponent>() : nullptr;
+}
+
+void ASkidPatrolPlayerController::OnFirePressed()
+{
+	if (USkidCombatComponent* Combat = GetCombat())
+	{
+		Combat->LatchFireTap();
+	}
 }
 
 void ASkidPatrolPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -270,6 +363,7 @@ FSkidFrameInput ASkidPatrolPlayerController::SampleFrameInput() const
 	In.Move = ReadAxis2D(MoveAction);
 	In.AimStick = ReadAxis2D(AimStickAction);
 	In.bBoost = ReadButton(BoostAction);
+	In.bFire = ReadButton(FireAction);
 	In.CameraYawDeg = PlayerCameraManager ? PlayerCameraManager->GetCameraRotation().Yaw : 0.f;
 
 	FVector Origin = FVector::ZeroVector;
@@ -342,6 +436,15 @@ void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& In)
 			Aim.UpdateFromCursor(In.bCursorValid, In.CursorOrigin, In.CursorDir, Move->GetHoverZ(), SkidXY);
 		}
 	}
+
+	// Fire is sampled once per frame; the fixed steps that follow read it. Modern aims at the controller's aim point
+	// when it has one; Classic and a Modern with no aim fire along the heading.
+	if (USkidCombatComponent* Combat = Skid->FindComponentByClass<USkidCombatComponent>())
+	{
+		EnsureDroneRegistered();
+		Combat->SetFireHeld(In.bFire);
+		Combat->SetAimSource(GetActiveScheme() == ESkidControlScheme::Modern && HasAim(), GetAimPoint());
+	}
 }
 
 void ASkidPatrolPlayerController::OnResetPressed()
@@ -349,6 +452,10 @@ void ASkidPatrolPlayerController::OnResetPressed()
 	if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
 	{
 		Skid->RequestReset();
+	}
+	if (USkidCombatComponent* Combat = GetCombat())
+	{
+		Combat->ResetCombat();
 	}
 }
 
@@ -359,7 +466,7 @@ void ASkidPatrolPlayerController::OnQuitPressed()
 
 TArray<UInputAction*> ASkidPatrolPlayerController::GetSkidActions() const
 {
-	return {ThrottleAction, SteerAction, MoveAction, AimStickAction, BoostAction, ResetAction, QuitAction, ToggleSchemeAction};
+	return {ThrottleAction, SteerAction, MoveAction, AimStickAction, BoostAction, ResetAction, QuitAction, ToggleSchemeAction, FireAction};
 }
 
 int32 ASkidPatrolPlayerController::CountBindingsFor(const UInputAction* Action) const

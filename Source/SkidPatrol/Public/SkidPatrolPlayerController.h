@@ -12,6 +12,8 @@ class UEnhancedInputComponent;
 class UInputAction;
 class UInputMappingContext;
 class ASkidPatrolGameMode;
+class ASkidPawn;
+class USkidCombatComponent;
 
 /**
  * One frame's raw input, plus the cursor ray and camera yaw. PlayerTick builds it from devices; tests build it
@@ -28,6 +30,8 @@ struct SKIDPATROL_API FSkidFrameInput
 	/** Modern right stick, raw. */
 	FVector2D AimStick = FVector2D::ZeroVector;
 	bool bBoost = false;
+	/** Fire button held. Space, left mouse or the right trigger. */
+	bool bFire = false;
 	/** False when the cursor is outside the window or the ray could not be built. */
 	bool bCursorValid = false;
 	FVector CursorOrigin = FVector::ZeroVector;
@@ -95,7 +99,11 @@ public:
 	/** The context currently added, or null before possession. */
 	const UInputMappingContext* GetActiveContext() const;
 
+	/** Nine actions: the eight movement, reset, quit and scheme actions, plus fire. */
 	TArray<UInputAction*> GetSkidActions() const;
+	UInputAction* GetFireAction() const { return FireAction; }
+	/** The gun on the possessed skid, or null before possession. */
+	USkidCombatComponent* GetCombat() const;
 	int32 CountBindingsFor(const UInputAction* Action) const;
 	/** Counts this controller's contexts that are active in the local player's Enhanced Input subsystem. */
 	int32 CountActiveMappingContexts() const;
@@ -110,6 +118,11 @@ private:
 	void OnSettingsSchemeChanged(ESkidControlScheme NewScheme);
 	const ASkidPatrolGameMode* GetSkidGameMode() const;
 	FSkidFrameInput SampleFrameInput() const;
+	void OnFirePressed();
+	/** Adds the gun, its feedback presenter and the step binding to the pawn. Safe to call on every possession. */
+	void EnsureCombatRig(ASkidPawn* Skid);
+	/** Registers the game mode's practice drone with the gun. Cheap and repeatable. */
+	void EnsureDroneRegistered();
 
 	float ReadAxis(const UInputAction* Action) const;
 	FVector2D ReadAxis2D(const UInputAction* Action) const;
@@ -131,6 +144,8 @@ private:
 	TObjectPtr<UInputAction> QuitAction;
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> ToggleSchemeAction;
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> FireAction;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UInputMappingContext> ClassicContext;

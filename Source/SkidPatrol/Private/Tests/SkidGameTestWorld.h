@@ -40,6 +40,11 @@ struct FSkidGameWorld
 	{
 		if (World)
 		{
+			// End play first so components unbind from each other (for example the combat component's step subscription).
+			if (World->HasBegunPlay())
+			{
+				World->EndPlay(EEndPlayReason::Destroyed);
+			}
 			if (LocalPlayer)
 			{
 				GameInstance->RemoveLocalPlayer(LocalPlayer);

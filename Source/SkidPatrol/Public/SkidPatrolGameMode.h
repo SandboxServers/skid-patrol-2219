@@ -5,7 +5,10 @@
 #include "CoreMinimal.h"
 #include "GameFramework/GameModeBase.h"
 #include "SkidPatrolSettings.h"
+#include "SkidCombatCueSet.h"
 #include "SkidPatrolGameMode.generated.h"
+
+class ASkidPracticeDrone;
 
 UCLASS()
 class SKIDPATROL_API ASkidPatrolGameMode : public AGameModeBase
@@ -15,6 +18,32 @@ class SKIDPATROL_API ASkidPatrolGameMode : public AGameModeBase
 public:
 	ASkidPatrolGameMode();
 
+	virtual void StartPlay() override;
+
+	/** The practice drone for this course. Spawned once in StartPlay and never respawned on reset. Null before play. */
+	UFUNCTION(BlueprintPure, Category = "Practice")
+	ASkidPracticeDrone* GetPracticeDrone() const;
+
+	/** The combat cue set, loaded on demand. Null while unassigned, which keeps the feedback silent. */
+	USkidCombatCueSet* LoadCombatCues() const;
+
+	UPROPERTY(EditAnywhere, Category = "Practice")
+	TSubclassOf<ASkidPracticeDrone> PracticeDroneClass;
+
+	/** Offset from the first PlayerStart to the practice drone, in cm. */
+	UPROPERTY(EditAnywhere, Category = "Practice")
+	FVector PracticeDroneOffset = FVector(2000.f, 0.f, 0.f);
+
+	/** Assigned in the editor once DA_PracticeCombatCues exists in Lore. Unset is silent, not an error. */
+	UPROPERTY(EditAnywhere, Category = "Feedback")
+	TSoftObjectPtr<USkidCombatCueSet> CombatCues;
+
+private:
+	void SpawnPracticeDroneIfMissing();
+
+	mutable TWeakObjectPtr<ASkidPracticeDrone> PracticeDrone;
+
+public:
 	/** This course runs Classic regardless of the project default. Settings are never written. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Controls")
 	bool bOverrideControlScheme = true;

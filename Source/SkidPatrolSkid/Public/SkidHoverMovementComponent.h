@@ -10,6 +10,9 @@
 
 class UPrimitiveComponent;
 
+/** Broadcast after each fixed step: the step length in seconds and its global step index. Shared by every system that runs on the step. */
+DECLARE_MULTICAST_DELEGATE_TwoParams(FSkidFixedStepSignature, float /*StepSeconds*/, int64 /*StepIndex*/);
+
 /**
  * Bridge between the world-free FSkidMovementModel and the sweep world.
  * Owns one FSkidMovementState and advances it on a fixed 1/120 s step. Each frame samples input once and
@@ -78,6 +81,8 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	float GetHoverZ() const { return HoverZ; }
+	/** False until the hover plane is captured in BeginPlay. GetHoverZ is only meaningful after that. */
+	bool IsHoverPlaneCaptured() const { return bHoverPlaneCaptured; }
 
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	bool IsBoosting() const { return HeldInput.bBoostDrift; }
@@ -102,6 +107,9 @@ public:
 	int32 GetLastFrameStepCount() const { return LastFrameStepCount; }
 
 	const FSkidFixedStepClock& GetClock() const { return Clock; }
+
+	/** Fires after each StepSkid inside AdvanceFrame. Systems that run on the step subscribe here, so there is one clock. */
+	FSkidFixedStepSignature OnFixedStep;
 
 	/** Takes Z from the current transform once, lifting it if the ground is too close. Runs from BeginPlay. */
 	void CaptureHoverPlane();
