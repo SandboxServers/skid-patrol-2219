@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "assets": [
+    {
+      "path": "Content/Maps/Course/MI_Course_Bend.uasset",
+      "sha256": "190ae7342ec34d5b76a1fc53fa54c075d92c63369ef35d4e7086aa8d0a8a2b7e",
+      "lore_revision": "8b85c435897aee72e5ab9bb697fdca763640a1dffb42cce297c44b448e714e43"
+    },
+    {
+      "path": "Content/Maps/Course/MI_Course_Box.uasset",
+      "sha256": "c3d5ebcdc547bd8ae06a5f43061604b08b0cf07e0cb833a73f578f8713d90038",
+      "lore_revision": "8b85c435897aee72e5ab9bb697fdca763640a1dffb42cce297c44b448e714e43"
+    },
+    {
+      "path": "Content/Maps/Course/MI_Course_Ground.uasset",
+      "sha256": "4057c942f19a07c7b24e12c0be1477d3d96ab42e8c1bd805b2a622eba1315e3d",
+      "lore_revision": "8b85c435897aee72e5ab9bb697fdca763640a1dffb42cce297c44b448e714e43"
+    },
+    {
+      "path": "Content/Maps/Course/MI_Course_Pylon.uasset",
+      "sha256": "42ada875a615cc0f4cda38e13ee683180b82d23a0ba4543a1b73a423f9909d34",
+      "lore_revision": "8b85c435897aee72e5ab9bb697fdca763640a1dffb42cce297c44b448e714e43"
+    },
+    {
+      "path": "Content/Maps/Course/MI_Course_Wall.uasset",
+      "sha256": "3c7123bee188397006bed3ca1c681148d0fc0719938eccce35b239cd36df883c",
+      "lore_revision": "8b85c435897aee72e5ab9bb697fdca763640a1dffb42cce297c44b448e714e43"
+    },
+    {
+      "path": "Content/Maps/Course/M_Course_Blockout.uasset",
+      "sha256": "23bf68c0076e80c7853e7e2f11a27d9ccb2b781dc34f4b6cd70cd9ce9ddc2a6e",
+      "lore_revision": "8b85c435897aee72e5ab9bb697fdca763640a1dffb42cce297c44b448e714e43"
+    },
+    {
+      "path": "Content/Maps/L_Harborline_Course.umap",
+      "sha256": "c16ee916f858c2704c53b5a752d59eda92e2a2702a2d33d9ec6e1e3bb2456025",
+      "lore_revision": "0196cf7568d3e2a6fc0388b93fa32160da7777ea40c6927b17ce8175d4f2f72c"
+    }
+  ]
+}
