@@ -673,3 +673,9 @@ test('start comment: the first comment on the subject becomes an edit; no commen
   assert.match(b[0].body, /done \(review\)/);
   assert.deepEqual(useStartComment(fx, undefined, 7, 'triage'), fx);
 });
+
+test('start comment names the agent, model, reasoning, lane, trigger and hop', async () => {
+  const { startBody } = await import('../factory/lib/progress.mjs');
+  const b = startBody({ agent: 'architect', model: 'opus', effort: 'medium', lane: 'hosted', event: 'issues.labeled', hop: 2 }, 'https://x/run');
+  for (const t of ['architect', '| Model | opus |', '| Reasoning | medium |', '| Lane | hosted |', 'issues.labeled', '| Hop | 2 |', 'https://x/run']) assert.ok(b.includes(t), t);
+});

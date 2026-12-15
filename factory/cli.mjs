@@ -128,7 +128,7 @@ async function cmdRoute(a) {
     const url = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
     for (const w of wake) {
       if (!Number.isInteger(w.subject?.number) || w.skipCapture === true) continue;
-      try { w.start = (await gh.req('POST', `/repos/{repo}/issues/${w.subject.number}/comments`, { body: startBody(w.agent, w.hop, url) })).id; } catch (e) { console.error(`start comment not posted: ${e.message}`); }
+      try { w.start = (await gh.req('POST', `/repos/{repo}/issues/${w.subject.number}/comments`, { body: startBody({ ...w, model: w.model ?? ROSTER[w.agent]?.model, effort: w.effort ?? ROSTER[w.agent]?.effort, lane: w.lane ?? ROSTER[w.agent]?.lane }, url) })).id; } catch (e) { console.error(`start comment not posted: ${e.message}`); }
     }
   }
   summary(`Waking: ${wake.map((w) => `${w.agent} (${w.lane}, hop ${hop})`).join(', ')}`);
