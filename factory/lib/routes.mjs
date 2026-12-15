@@ -3,6 +3,7 @@
 
 import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
+import { isAmendment } from './contract.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -21,7 +22,37 @@ export const ROSTER = {
   'playtest-analyst':     { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
   'release-captain':      { lane: 'windows', model: 'sonnet', effort: 'low' },
   'docs-keeper':          { lane: 'cloud',   model: 'sonnet', effort: 'medium' },
+  // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
+  'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
 };
+
+/** A sweep runs one group per area, biggest first, up to this many; a backlog under NIT_SPLIT_AT is one group. */
+export const NIT_GROUPS_MAX = 6;
+export const NIT_SPLIT_AT = 10;
+
+/**
+ * The nit-sweeper's wakes, from the open items of the bulk-fix issue (`ctx.nits`, read by the CLI).
+ * Items under Source/ need a compile, so their group takes the Windows lane; the rest stay hosted.
+ */
+export function routeNits(ctx = {}) {
+  const nits = ctx.nits;
+  if (!nits?.number) return { wake: [], ignore: 'there is no bulk-fix nits issue yet' };
+  const open = nits.open ?? [];
+  if (!open.length) return { wake: [], ignore: 'the nits checklist has no open items' };
+  const byArea = new Map();
+  for (const i of open) {
+    if (!byArea.has(i.area)) byArea.set(i.area, []);
+    byArea.get(i.area).push(i);
+  }
+  const groups = open.length < NIT_SPLIT_AT ? [['all', open]] : [...byArea.entries()];
+  const picked = groups.sort((a, b) => b[1].length - a[1].length).slice(0, NIT_GROUPS_MAX);
+  return {
+    wake: picked.map(([area, items]) => wake('nit-sweeper',
+      { type: 'nits', number: nits.number, area, items: items.map((i) => i.key) },
+      { data: { items: items.map((i) => ({ key: i.key, path: i.path, line: i.line ?? null, rule: i.rule, text: i.text })) }, ...(items.some((i) => /^Source\//.test(i.path)) ? { lane: 'windows' } : {}) })),
+    ...(groups.length > picked.length ? { notice: `${groups.length - picked.length} more area(s) wait for the next sweep` } : {}),
+  };
+}
 
 /** Who sent the event: a human, the factory's own app, or some other bot (ignored). */
 export function classifySender(sender, env = process.env) {
@@ -29,6 +60,25 @@ export function classifySender(sender, env = process.env) {
   if (sender.login === factoryBotLogin(env)) return 'factory';
   if (sender.type === 'Bot' || /\[bot\]$/.test(sender.login ?? '')) return 'other-bot';
   return 'human';
+}
+
+/**
+ * Only work that needs Unreal Engine or the box's GPU belongs on the Windows machine. A change confined to
+ * HARNESS_PATHS is tested with npm test, so it runs on a hosted runner whoever the agent is.
+ */
+export const harnessOnly = (files) => files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
+/** Issue areas that are pure code: an approved issue in one of these is implemented on a hosted runner. */
+export const HOSTED_AREAS = ['area:factory'];
+const hostedLane = (files) => (harnessOnly(files) ? { lane: 'hosted' } : {});
+
+/**
+ * Whether an agent's prompt carries only what project members and the factory wrote. Windows-lane agents
+ * always do; so does any implementer, on any lane, because it can change factory/ and .github/ and an
+ * outsider's comment must not steer it. Spec context (the PR's linked issue) is always project-only.
+ */
+export function projectOnlyFor(agent, w, contextRole) {
+  const lane = w.lane ?? ROSTER[agent]?.lane;
+  return lane === 'windows' || contextRole === 'spec' || IMPLEMENTERS.includes(agent);
 }
 
 const labelNames = (obj) => (obj?.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
@@ -82,18 +132,61 @@ export function livePrRefusal(p, info) {
   return null;
 }
 
+/** Ignored reasons a human should hear about on the thread. A bot or a pull request thread is said in the summary only. */
+const NOTIFY_REASONS = new Set(['not a project member', 'below triage', 'empty']);
+
+/** The hidden marker a notice carries, so each is posted once per comment. */
+export const amendMarker = (kind, id) => `<!-- skid-factory:amend-${kind} id=${Number(id)} -->`;
+
+/**
+ * The reply to one `/amend` comment, or null when none is due. Before the first pin nothing is said about an
+ * authorised amendment: the spec runs read it. An ignored one is said once, when its reason is one a human can
+ * act on. With a pin, an authorised one is reported as not pinned: the factory keeps working from the pin.
+ * @returns {null | { op: 'comment', issue, body }}
+ */
+export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, alreadyPosted = false }) {
+  if (alreadyPosted) return null;
+  if (!allowed) {
+    if (!NOTIFY_REASONS.has(reason)) return null;
+    const body = `Amendment ${Number(commentId)} was not added to this issue's contract: ${reason}. Only a project member with triage permission or higher can amend an issue with \`/amend\`.`;
+    return { op: 'comment', issue, body: `${body}\n\n${amendMarker('ignored', commentId)}` };
+  }
+  if (!pin) return null;
+  const from = `the pin taken at ${pinAt ?? 'an earlier time'}${pinCommentId ? ` (comment ${pinCommentId})` : ''}`;
+  const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}. Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
+  return { op: 'comment', issue, body: `${body}\n\n${amendMarker('stale', commentId)}` };
+}
+
+/**
+ * An issue comment that may be an amendment. Pure: it never wakes anyone. The caller resolves the author's
+ * permission and the pin (both need the network) for a `candidate`.
+ */
+function routeComment(payload, sender) {
+  const c = payload.comment ?? {};
+  const commentId = c.id;
+  const author = c.user?.login ?? payload.sender?.login;
+  if (payload.action !== 'created' || !isAmendment(c.body)) return { wake: [], ignore: 'comment is not an amendment' };
+  if (sender === 'factory') return { wake: [], ignore: 'factory comment' };
+  if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app`, amend: { kind: 'ignored', commentId, author, reason: 'bot', notify: false } };
+  if (sender !== 'human') return { wake: [], ignore: 'comment has no known sender' };
+  if (payload.issue?.pull_request) return { wake: [], ignore: 'amendments apply to issues, not pull requests', amend: { kind: 'ignored', commentId, author, reason: 'on a pull request', notify: false } };
+  if (labelNames(payload.issue).includes(LABELS.halted)) return { wake: [], ignore: 'issue is halted; a human must remove factory:halted' };
+  return { wake: [], ignore: 'amendment to check', amend: { kind: 'candidate', commentId, author } };
+}
+
 /**
  * Route one event.
- * @param {string} event  GitHub event name (issues, pull_request, repository_dispatch, workflow_run, push)
+ * @param {string} event  GitHub event name (issues, issue_comment, pull_request, repository_dispatch, workflow_run, push)
  * @param {object} payload GitHub event payload
- * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null } }} ctx
+ * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null }, amend?: object }} ctx
  *   extra facts the workflow fetched: `pr` is the pull request a dispatch names, `spec` the brief and
- *   plan found on an issue being approved (contract.mjs findSpec)
- * @returns {{ wake: object[], ignore?: string, gateViolation?: string }}
+ *   plan found on an issue being approved (contract.mjs findSpec), `amend` the findAmendments result for it
+ * @returns {{ wake: object[], ignore?: string, gateViolation?: string, amend?: object }}
  */
 export function route(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
   const sender = classifySender(payload.sender, env);
+  if (event === 'issue_comment') return routeComment(payload, sender);
   if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app` };
 
   if (event === 'issues') {
@@ -101,6 +194,8 @@ export function route(event, payload, ctx = {}) {
     const labels = labelNames(issue);
     if (labels.includes(LABELS.halted)) return { wake: [], ignore: 'issue is halted; a human must remove factory:halted' };
     if (issue.pull_request) return { wake: [], ignore: 'pull request, not an issue' };
+    // The bulk-fix checklist is the factory's own bookkeeping: triage must never run on it.
+    if (labels.includes(LABELS.nits)) return { wake: [], ignore: 'the bulk-fix nits issue is not triaged' };
     const subject = { type: 'issue', number: issue.number };
 
     if (payload.action === 'opened') return { wake: [wake('triage', subject)] };
@@ -119,7 +214,13 @@ export function route(event, payload, ctx = {}) {
       if (labels.includes(LABELS.blocker)) return refuse(`the issue has an open \`${LABELS.blocker}\``);
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
-      return { wake: [wake(IMPLEMENTER_FOR[kinds[0]], subject)] };
+      if (ctx.amend?.overLimit) return refuse(ctx.amend.overLimit);
+      const implementer = IMPLEMENTER_FOR[kinds[0]];
+      // A factory-tooling issue touches no game code, so it stays off the Windows box. The label is advisory:
+      // agents can write area: labels and approval does not pin them. If the implementer edits Source/ on this lane,
+      // require-tests skips Unreal tests off Windows and the unreal CI job reports it later.
+      const pureCode = labels.some((l) => HOSTED_AREAS.includes(l)) && implementer === 'cpp-implementer';
+      return { wake: [wake(implementer, subject, pureCode ? { lane: 'hosted' } : {})] };
     }
     return { wake: [], ignore: `label ${added} wakes no one` };
   }
@@ -136,9 +237,7 @@ export function route(event, payload, ctx = {}) {
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
     const files = ctx.files ?? [];
-    // Harness-only changes are tested with npm test, which needs no Unreal: keep them off the Windows box.
-    const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
-    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, harnessOnly ? { lane: 'hosted' } : {}));
+    if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, hostedLane(files)));
     if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
       out.push(wake('code-reviewer', subject));
       if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) out.push(wake('originality-reviewer', subject));
@@ -153,7 +252,7 @@ export function route(event, payload, ctx = {}) {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p })] };
+      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p, ...hostedLane(ctx.files ?? []) })] };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the
@@ -169,12 +268,10 @@ export function route(event, payload, ctx = {}) {
       if (round > MAX_FIX_ROUNDS) return { wake: [], ignore: `pull request #${p.pr} has used its ${MAX_FIX_ROUNDS} fix rounds`, roundsExhausted: true };
       if (!factoryBranch) {
         // Opted-in human PR: a fixer commits to its branch. Harness-only changes need no Unreal box.
-        const files = ctx.files ?? [];
-        const harnessOnly = files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
-        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...(harnessOnly ? { lane: 'hosted' } : {}) })] };
+        return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
       }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
-      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round) })] };
+      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };
@@ -200,6 +297,9 @@ export function route(event, payload, ctx = {}) {
     if (ref.startsWith('refs/tags/v')) return { wake: [wake('release-captain', { type: 'tag', tag: ref.slice(10) })] };
     return { wake: [], ignore: 'push wakes no one' };
   }
+
+  // The weekly sweep, or a person starting one by hand: the nit-sweeper works the bulk-fix checklist.
+  if (event === 'schedule' || event === 'workflow_dispatch') return routeNits(ctx);
 
   return { wake: [], ignore: `event ${event} is not routed` };
 }

@@ -15,15 +15,17 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { route, classifySender, ROSTER, kindsOf } from './lib/routes.mjs';
+import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
-import { planEffects, pushPlan, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
+import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
+import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
-import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads } from './lib/github.mjs';
+import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
-import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn } from './lib/config.mjs';
+import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, autofixOn, factoryBotLogin } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -59,25 +61,45 @@ function summary(md) {
 const readJson = (p) => JSON.parse(readFileSync(p, 'utf8'));
 const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wake);
 
+// The PR a dispatch wakes an agent on. build-doctor needs the file list too (it picks hosted or Windows from it),
+// so build.failed counts as well as review.changes.
+export function dispatchPrNumber(event, payload) {
+  const pr = payload.client_payload?.pr;
+  return event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
   const offline = a.offline === true;
   const gh = offline ? null : client();
 
+  // An issue comment is never a model call. It is checked for an amendment and answered here, if at all.
+  if (event === 'issue_comment') {
+    await routeComment(gh, payload, route(event, payload, {}));
+    setOutput('wake', []);
+    setOutput('count', '0');
+    return;
+  }
+
   const prNumber = payload.pull_request?.number;
   const filesPr = prNumber ?? (event === 'workflow_run' ? payload.workflow_run?.pull_requests?.[0]?.number : undefined);
-  const dispatchPr = event === 'repository_dispatch' && payload.action === 'review.changes' && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
-  // Approval needs the contract it approves: find the brief and plan now, pin them below.
+  // Approval needs the contract it approves: find the brief, plan and amendments now, pin them below.
   const approving = event === 'issues' && payload.action === 'labeled' && payload.label?.name === LABELS.specApproved && classifySender(payload.sender) === 'human';
-  const spec = approving && gh ? findSpec(await issueContext(gh, payload.issue.number)) : undefined;
+  const approvalCtx = approving && gh ? await issueContext(gh, payload.issue.number) : null;
+  const spec = approvalCtx ? findSpec(approvalCtx) : undefined;
+  const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
   // A closed issue or PR gets its final scorecard. No agent is woken and a failure here changes nothing.
   if (gh) await finalizeOnClose(gh, event, payload);
-  const decision = route(event, payload, { files, pr, spec });
+  if (gh) await settleSweep(gh, event, payload);
+  // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
+  const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
+  const decision = route(event, payload, { files, pr, spec, amend, nits });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -143,9 +165,22 @@ async function cmdRoute(a) {
 
   let wake = decision.wake.map((w) => ({ ...w, hop, round, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
   if (approving && spec?.brief) {
-    // Pin what the human approved. Later runs on this issue and its PRs verify against this comment.
-    const contract = { brief: { id: spec.brief.id, sha256: spec.brief.sha256 }, plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null };
-    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinComment(spec, payload.sender?.login) }]);
+    // Pin what the human approved, amendments included. Later runs on this issue and its PRs verify against this comment.
+    const bot = factoryBotLogin();
+    const contract = {
+      brief: { id: spec.brief.id, sha256: spec.brief.sha256 },
+      plan: spec.plan ? { id: spec.plan.id, sha256: spec.plan.sha256 } : null,
+      amendments: amend.amendments.map(({ id, sha256 }) => ({ id, sha256 })),
+    };
+    const listed = amendmentsListedIn(spec.brief.body);
+    const unlisted = amend.amendments.map((x) => x.id).filter((id) => !listed.has(id));
+    for (const i of amend.ignored) summary(`Amendment ${i.id} by ${i.author} ignored: ${i.reason}.`);
+    for (const w of amend.withdrawn) summary(`Amendment ${w.id} by ${w.author} withdrawn.`);
+    const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted });
+    const notes = amend.ignored
+      .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
+      .filter(Boolean);
+    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinBody }, ...notes]);
     wake = wake.map((w) => ({ ...w, contract }));
   }
   // Say so on the thread now; apply edits this same comment with the outcome. Not for steps that call no model.
@@ -160,6 +195,72 @@ async function cmdRoute(a) {
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+}
+
+/** The open items of the bulk-fix issue, for the nit-sweeper's routing; undefined when there is no issue yet. */
+async function openNits(gh) {
+  const issue = await findNitsIssue(gh);
+  if (!issue) return undefined;
+  return { number: issue.number, open: readNits(issue.body).items.filter((i) => !i.checked) };
+}
+
+/** The number of the bulk-fix issue, or undefined. A read that fails must not fail the review that asked. */
+async function nitsNumber(gh) {
+  try { return (await findNitsIssue(gh))?.number; } catch (e) { console.error(`bulk-fix issue not read: ${e.message}`); return undefined; }
+}
+
+/**
+ * A merged nit-sweeper pull request ticks the items it fixed on the bulk-fix issue. The branch must be
+ * this repository's own, since a fork's pull request body is not ours to trust.
+ */
+async function settleSweep(gh, event, payload) {
+  const pr = payload.pull_request;
+  if (event !== 'pull_request' || payload.action !== 'closed' || !pr?.merged || !/^factory\/nits-/.test(pr.head?.ref ?? '')) return;
+  if (pr.head?.repo?.full_name !== payload.repository?.full_name) return;
+  const keys = fixedIds(pr.body);
+  if (!keys.length) return;
+  try {
+    const r = await settleNits(gh, keys, pr.number);
+    summary(r ? `ticked ${keys.length} item(s) on the bulk-fix issue #${r.number}` : 'no bulk-fix issue to tick');
+  } catch (e) { console.error(`nits not ticked: ${e.message}`); }
+}
+
+/**
+ * The amendments on an issue, each checked against its author's live permission (fail closed). The one
+ * place that decides who may amend, used at approval, on a new comment and before spec runs.
+ */
+export async function amendmentsFor(gh, ctx) {
+  const perms = await resolveAmendPermissions(gh, ctx.comments);
+  return findAmendments(ctx, { canAmend: (c) => perms.get(c.author) === true, bot: factoryBotLogin() });
+}
+
+/** Whether the factory already left this kind of notice for this comment (each is posted once). */
+const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c.author === bot && String(c.body ?? '').includes(amendMarker(kind, id)));
+
+/**
+ * A new `/amend` on an issue. Posts at most one notice: that it is not pinned (the factory keeps working from
+ * the pin), or why it was ignored. It wakes no agent and adds no label.
+ */
+async function routeComment(gh, payload, decision) {
+  const amend = decision.amend;
+  const number = payload.issue?.number;
+  if (!amend) { summary(`No agent woken: ${decision.ignore}`); return; }
+  const who = `comment ${amend.commentId} by ${amend.author}`;
+  if (amend.kind === 'ignored') { summary(`Amendment ${who} ignored: ${amend.reason}.`); return; }
+  if (!gh || !Number.isInteger(number)) { summary(`Amendment ${who} not checked: no GitHub access.`); return; }
+  const bot = factoryBotLogin();
+  const ctx = await issueContext(gh, number);
+  const found = await amendmentsFor(gh, ctx);
+  const accepted = found.amendments.some((x) => x.id === amend.commentId);
+  const ign = found.ignored.find((x) => x.id === amend.commentId);
+  if (!accepted && !ign) { summary(`Amendment ${who} is not on the issue; nothing to say.`); return; }
+  const pin = latestPinRecord(ctx, { bot });
+  const note = amendNotice({
+    issue: number, commentId: amend.commentId, pin: pin?.pin ?? null, pinCommentId: pin?.id, pinAt: pin?.at,
+    allowed: accepted, reason: ign?.reason, alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId),
+  });
+  if (note) await execute(gh, [note]);
+  summary(note ? `Amendment ${who}: notice posted.` : `Amendment ${who}: nothing to post (${accepted ? 'accepted' : ign.reason}).`);
 }
 
 /** Who opened a PR (the first hop marker in its body names the agent), and its state. */
@@ -212,7 +313,10 @@ const gitHead = () => { const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd:
 const fileSha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 
 /** Agents that work against the issue a pull request implements. */
-const SPEC_READERS = new Set(['code-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
+export const SPEC_READERS = new Set(['code-reviewer', 'originality-reviewer', 'test-engineer', 'build-doctor', 'review-fixer', ...IMPLEMENTERS]);
+
+/** Agents that write the brief and plan. Before approval they fold in the issue's amendments, unpinned. */
+const PRE_APPROVAL_AGENTS = new Set(['spec-writer', 'architect']);
 
 /** Agents that see a pull request's review threads: reviewers close theirs, fixers answer them. */
 const THREAD_READERS = new Set(['code-reviewer', 'originality-reviewer', 'review-fixer', ...IMPLEMENTERS]);
@@ -260,8 +364,9 @@ async function cmdRun(a) {
   // Agents working on a PR get the issue it implements: the brief and plan are their spec.
   let context;
   let contextRole = 'subject';
+  let gh = null;
   if (a.offline !== true) {
-    const gh = client();
+    gh = client();
     if (w.subject?.type === 'issue') {
       try { context = await issueContext(gh, w.subject.number, { related: agent === 'triage' }); }
       catch (e) {
@@ -317,10 +422,19 @@ async function cmdRun(a) {
     }
   }
 
-  // Windows-lane agents run on the workstation, and spec context is the project's word: only what
-  // project members and the factory wrote.
-  const projectOnly = (w.lane ?? ROSTER[agent]?.lane) === 'windows' || contextRole === 'spec';
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, projectOnly, contextRole, threads });
+  // Windows-lane agents and implementers (on any lane) read only what project members and the factory
+  // wrote; spec context is the project's word too. The lane alone is not enough: a hosted implementer
+  // still edits factory/ and .github/.
+  const projectOnly = projectOnlyFor(agent, w, contextRole);
+  // Before approval the brief and plan are still being written: the spec agents fold in the authorised
+  // amendments (unpinned). Nothing here stops a run; an amendment is requirements, not a gate.
+  let amendments;
+  if (context && gh && PRE_APPROVAL_AGENTS.has(agent) && w.subject?.type === 'issue') {
+    const found = await amendmentsFor(gh, context);
+    amendments = { pinned: false, list: found.amendments.map(({ id, author, body }) => ({ id, author, body })) };
+    summary(`${found.amendments.length} amendment(s) to fold in; ${found.ignored.length} ignored.`);
+  }
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -498,6 +612,21 @@ async function cmdFinish(a) {
   await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
 }
 
+/** The reviewers whose findings can be non-blocking nits for the bulk-fix issue. */
+const REVIEWERS_WITH_NITS = new Set(['code-reviewer', 'originality-reviewer']);
+
+/**
+ * The scorecard's review counts: blocking, nits, demoted and each blocking reason, as the policy judged
+ * them. Written beside the run's telemetry, so the scorecard can total them with the rest of the run.
+ */
+function recordFindings(outDir, agent, result) {
+  const f = join(outDir, 'run.json');
+  if (!existsSync(f)) return;
+  const list = agent === 'code-reviewer' ? result.comments : result.findings;
+  const findings = findingCounts(judgeFindings(list ?? [], agent));
+  writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
+}
+
 async function cmdApply(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -528,7 +657,7 @@ async function cmdApply(a) {
   if (dry) {
     // A dry run plans against the threads in --threads (a JSON array of threads as threads.mjs normalises them), or none.
     const threads = a.threads ? readJson(String(a.threads)) : [];
-    const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: undefined, threads });
+    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads });
     console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
     return;
   }
@@ -541,8 +670,11 @@ async function cmdApply(a) {
     return;
   }
   const threads = await snapshotThreads(gh, w.subject, agent);
-  const planned = planEffects(agent, result, { ...ctxBase, perf, pushed: Boolean(pushed), threads });
+  // A review says where its nits went: the bulk-fix issue's number, when it exists yet.
+  const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
+  if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
@@ -562,6 +694,9 @@ const git = (args, opts = {}) => {
   return (r.stdout ?? '').trim();
 };
 
+/** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
+const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
+
 /** Agent job: package the agent's commits (only what origin lacks) for the trusted apply job. */
 function cmdBundle(a) {
   const w = parseWake(a);
@@ -574,6 +709,12 @@ function cmdBundle(a) {
   if (!plan) { summary(`${agent}: nothing to push`); return; }
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  if (agent === 'nit-sweeper') {
+    // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
+    const touched = git(['log', '--name-only', '--format=', `refs/heads/${plan.local}`, '--not', '--remotes=origin']).split('\n').filter(Boolean);
+    const refused = [...new Set(touched.filter((f) => SWEEP_REFUSED.some((re) => re.test(f))))];
+    if (refused.length) throw new Error(`nit-sweeper may not change ${refused.join(', ')}: story data and binary assets are not swept`);
+  }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
 }
@@ -596,7 +737,7 @@ async function cmdPush(a) {
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
   // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
-  const fastForwardOnly = plan.local === plan.remote && w.subject?.type === 'pr';
+  const fastForwardOnly = plan.local === plan.remote && pushMode(agent, w.subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
   const sha = git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));

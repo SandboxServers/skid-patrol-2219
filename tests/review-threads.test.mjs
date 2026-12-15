@@ -180,13 +180,13 @@ const review = (over = {}) => ({ verdict: 'changes', summary_markdown: 's', cont
 
 test('a finding already open is not posted again, and a distinct one on the same line is', () => {
   const ctx = prCtx({ threads: [thread()] });
-  const dup = planEffects('code-reviewer', review({ comments: [{ path: 'src/a.mjs', line: 13, body: 'missing NULL check on the spawn result!', blocking: true, lenses: ['bugs'] }] }), ctx);
+  const dup = planEffects('code-reviewer', review({ comments: [{ path: 'src/a.mjs', line: 13, body: 'missing NULL check on the spawn result!', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'repro', lenses: ['bugs'] }] }), ctx);
   const dupReview = dup.find((f) => f.op === 'review');
   assert.equal(dupReview.comments.length, 0);
   assert.equal(dupReview.event, 'REQUEST_CHANGES', 'an open blocking duplicate still holds the verdict');
   assert.match(dupReview.body, /1 already open/);
 
-  const distinct = planEffects('code-reviewer', review({ comments: [{ path: 'src/a.mjs', line: 12, body: 'Off by one in the retry loop.', blocking: true, lenses: ['bugs'] }] }), ctx);
+  const distinct = planEffects('code-reviewer', review({ comments: [{ path: 'src/a.mjs', line: 12, body: 'Off by one in the retry loop.', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'repro', lenses: ['bugs'] }] }), ctx);
   const posted = distinct.find((f) => f.op === 'review').comments;
   assert.equal(posted.length, 1);
   assert.match(posted[0].body, /^\*\*Blocking:\*\* Off by one/);
@@ -195,7 +195,7 @@ test('a finding already open is not posted again, and a distinct one on the same
 
 test('a non-blocking nit already open does not hold a passing review', () => {
   const ctx = prCtx({ threads: [thread({}, { body: 'Consider renaming this.\n\n<!-- skid-factory:finding agent=code-reviewer lenses=rules -->' })] });
-  const fx = planEffects('code-reviewer', review({ verdict: 'pass', comments: [{ path: 'src/a.mjs', line: 12, body: 'consider renaming this', blocking: false, lenses: ['rules'] }] }), ctx);
+  const fx = planEffects('code-reviewer', review({ verdict: 'pass', comments: [{ path: 'src/a.mjs', line: 12, body: 'consider renaming this', severity: 'nit', blocking_reason: null, lenses: ['rules'] }] }), ctx);
   assert.equal(fx.find((f) => f.op === 'review').event, 'COMMENT');
   assert.equal(fx.find((f) => f.op === 'status').state, 'success');
 });
@@ -237,7 +237,7 @@ test('a reviewer cannot close a human thread, another reviewer\'s thread, or a t
 
 test('a finding this reviewer closed earlier that comes back is posted as a marked regression', () => {
   const closed = thread({ id: 'T0', isResolved: true });
-  const fx = planEffects('code-reviewer', review({ comments: [{ path: 'src/a.mjs', line: 40, body: 'Missing null check on the spawn result.', blocking: true, lenses: ['bugs'] }] }), prCtx({ threads: [closed] }));
+  const fx = planEffects('code-reviewer', review({ comments: [{ path: 'src/a.mjs', line: 40, body: 'Missing null check on the spawn result.', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'repro', lenses: ['bugs'] }] }), prCtx({ threads: [closed] }));
   const body = fx.find((f) => f.op === 'review').comments[0].body;
   assert.ok(body.includes(REOPENED_MARKER));
 });

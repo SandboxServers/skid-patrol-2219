@@ -4,6 +4,8 @@
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
 import { marker, withRound } from './hop.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
+import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
+import { fixedMarker } from './nits.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -28,7 +30,14 @@ export function isFactoryBranch(name) {
   return /^factory\/[A-Za-z0-9._\/-]{1,100}$/.test(name) && !name.includes('..') && !name.endsWith('.lock') && !name.endsWith('/');
 }
 
-export const IMPLEMENTERS = ['cpp-implementer', 'content-builder', 'story-writer'];
+export const IMPLEMENTERS = ['cpp-implementer', 'content-builder', 'story-writer', 'nit-sweeper'];
+
+/**
+ * How a push lands. A pull request's branch and a sweep's branch only ever fast-forward: a push that
+ * would rewrite history is refused, so a human-visible commit is never replaced. Other branches are new
+ * (an implementer's issue branch) and may be replaced under a lease.
+ */
+export const pushMode = (agent, subject = {}) => (subject.type === 'pr' || agent === 'nit-sweeper' ? 'ff' : 'lease');
 
 /** Branches the factory never pushes to, even for an opted-in pull request. */
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'HEAD']);
@@ -136,22 +145,47 @@ export function loreAssetsNote(out, ctx = {}) {
 const LENS_NAMES = { contract: 'contract', 'entry-points': 'entry points', bugs: 'bug checklist', rules: 'repo rules' };
 
 /**
- * The reviewer dedupes across its four passes; this is the safety net. Comments on the same line are
- * merged into one: distinct bodies joined, blocking if any was, lenses united.
+ * The reviewer dedupes across its four passes; this is the safety net. Each finding is judged first
+ * (policy.mjs: demoted findings become nits), then comments on the same line are merged into one:
+ * distinct bodies joined, blocking only if a surviving blocking finding was, lenses united.
  */
-export function dedupeComments(comments = []) {
+export function dedupeComments(comments = [], reviewer = 'code-reviewer') {
   const norm = (t) => String(t).toLowerCase().replace(/\s+/g, ' ').trim();
   const byLine = new Map();
-  for (const c of comments) {
+  for (const raw of comments) {
+    const c = judgeFinding(raw, reviewer);
     const key = `${c.path}:${c.line}`;
     const had = byLine.get(key);
     if (!had) { byLine.set(key, { ...c, lenses: [...new Set(c.lenses ?? [])], bodies: [c.body] }); continue; }
-    had.blocking ||= c.blocking;
+    if (c.severity === 'blocking' && had.severity !== 'blocking') {
+      had.severity = 'blocking';
+      had.blocking_reason = c.blocking_reason;
+      had.evidence = c.evidence ?? had.evidence;
+    }
     for (const l of c.lenses ?? []) if (!had.lenses.includes(l)) had.lenses.push(l);
     if (!had.bodies.some((b) => norm(b) === norm(c.body))) had.bodies.push(c.body);
   }
-  return [...byLine.values()].map(({ bodies, ...c }) => ({ ...c, body: bodies.join('\n\n---\n\n') }));
+  return [...byLine.values()].map(({ bodies, demoted, ...c }) => ({ ...c, body: bodies.join('\n\n---\n\n') }));
 }
+
+/** "N nits recorded for the bulk fix in #M" (or the label, when the nits issue is not known yet). */
+function nitsLine(count, ctx) {
+  if (!count) return '';
+  const where = Number.isInteger(ctx.nitsIssue) ? `#${ctx.nitsIssue}` : 'the bulk-fix issue (`factory:nits`)';
+  return `\n\n${count} nit${count === 1 ? '' : 's'} recorded in ${where}. Nits never block a PR.`;
+}
+
+/** Non-blocking findings, filed on the bulk-fix issue. The source says where each came from. */
+function nitEffect(n, items) {
+  return items.length ? [{ op: 'recordNits', source: { pr: n }, items }] : [];
+}
+const nitItem = (c, n) => ({ path: c.path, line: c.line ?? null, rule: ruleOf(c), text: c.body, pr: n });
+
+/** Says what apply demoted and why, so a reviewer can see a claim was not allowed to block. */
+const demotionLine = (judged) => {
+  const note = demotionNote(judged);
+  return note ? `\n\n${note}` : '';
+};
 
 /** The contract the reviewer held the change to, folded under the summary so humans can check it. */
 function contractNote(contract) {
@@ -163,7 +197,8 @@ function contractNote(contract) {
 function decorate(agent, c, reopened) {
   const pre = c.blocking ? '**Blocking:** ' : '';
   const lenses = agent === 'code-reviewer' && c.lenses?.length ? `\n\n<sub>Found by: ${c.lenses.map((l) => LENS_NAMES[l] ?? l).join(', ')}</sub>` : '';
-  return `${pre}${c.text}\n\n${findingMarker(agent, c.lenses ?? [])}${reopened ? `\n${REOPENED_MARKER}` : ''}${lenses}`;
+  const why = c.blocking && c.reason ? `\n\n<sub>Blocking reason: ${c.reason}${c.evidence ? `. Evidence: ${String(c.evidence).replace(/<\/?sub>/g, '')}` : ''}</sub>` : '';
+  return `${pre}${c.text}${why}\n\n${findingMarker(agent, c.lenses ?? [])}${reopened ? `\n${REOPENED_MARKER}` : ''}${lenses}`;
 }
 
 /**
@@ -372,42 +407,83 @@ function planEffectsRaw(agent, out, ctx) {
       break;
     }
     case 'code-reviewer': {
-      out = { ...out, comments: dedupeComments(out.comments) };
+      // Only blocking findings (with a valid reason) open threads and hold the PR; nits go to the bulk-fix issue.
+      const judged = judgeFindings(out.comments, agent);
+      const merged = dedupeComments(out.comments, agent);
+      const blockers = merged.filter((c) => c.severity === 'blocking');
+      const nits = merged.filter((c) => c.severity !== 'blocking');
       const plan = planReview(agent, {
-        verdict: out.verdict,
+        verdict: blockers.length ? 'block' : 'pass',
         resolutions: out.thread_resolutions ?? [],
-        items: out.comments.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, code: c.suggestion, blocking: Boolean(c.blocking), lenses: c.lenses ?? [], text: c.body })),
+        items: blockers.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, code: c.suggestion, blocking: true, lenses: c.lenses ?? [], text: c.body, reason: c.blocking_reason, evidence: c.evidence })),
       }, ctx);
       const pass = plan.pass;
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`${out.summary_markdown}${contractNote(out.contract)}${threadNote(plan)}`, ...afterReview(pass, reviewFix(ctx))),
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
         comments: plan.comments.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, suggestion: c.code, side: 'RIGHT', body: c.body })),
       });
       fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })));
-      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking comments.', holdOnThreads: true });
-      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking comments' : 'Blocking review comments open', targetUrl: ctx.runUrl, holdOnThreads: true });
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking findings.', holdOnThreads: true });
+      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking findings' : 'Blocking review comments open', targetUrl: ctx.runUrl, holdOnThreads: true });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
+      fx.push(...nitEffect(n, nits.map((c) => nitItem(c, n))));
       break;
     }
     case 'originality-reviewer': {
+      // Only a denylisted term or a TD2192 expression blocks (breaks-repo-rule); a close resemblance is a nit.
+      const judged = judgeFindings(out.findings, agent);
+      const blockers = judged.filter((f) => f.severity === 'blocking');
+      const nits = judged.filter((f) => f.severity !== 'blocking');
+      const text = (f) => `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}`;
       const plan = planReview(agent, {
-        verdict: out.verdict === 'pass' && out.findings.length === 0 ? 'pass' : 'block',
+        verdict: blockers.length ? 'block' : 'pass',
         resolutions: out.thread_resolutions ?? [],
-        items: out.findings.map((f) => ({ path: f.path, line: f.line, blocking: true, lenses: [], text: `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}` })),
+        items: blockers.map((f) => ({ path: f.path, line: f.line, blocking: true, lenses: [], text: text(f), reason: 'breaks-repo-rule' })),
       }, ctx);
       const pass = plan.pass;
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}${threadNote(plan)}`, ...afterReview(pass, reviewFix(ctx))),
+        body: say(`## Originality review: ${pass ? 'pass' : 'too close'}\n\n${out.summary_markdown}${demotionLine(judged)}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
         comments: plan.comments.map((c) => ({ path: c.path, line: c.line, side: 'RIGHT', body: c.body })),
       });
       fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })));
-      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest originality review passes.', holdOnThreads: true });
+      if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest originality review has no blocking findings.', holdOnThreads: true });
       fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.originality, state: pass ? 'success' : 'failure', description: pass ? 'Original' : 'A beat reads as a copy', targetUrl: ctx.runUrl, holdOnThreads: true });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
+      fx.push(...nitEffect(n, nits.map((f) => ({ path: f.path, line: f.line ?? null, rule: ruleOf(f), text: text(f), pr: n }))));
+      break;
+    }
+    case 'nit-sweeper': {
+      // A fix round on the sweep's own pull request: report on it, as the implementers do.
+      if (subject.type === 'pr') {
+        if (out.status === 'blocked') {
+          fx.push({ op: 'comment', issue: n, body: say(`**Could not address the review:**\n\n${out.body_markdown}`, human('read what blocked the fix and either push a change yourself or reply on the PR. The factory will not retry on its own.')) });
+          fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
+        } else {
+          if (!pushPlan(agent, out, subject)) throw new Error(`branch "${subject.headRef}" is not a factory/ branch`);
+          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}`, auto('reviewers and Factory CI re-run on the new commit.')) });
+        }
+        break;
+      }
+      // A sweep. The subject is the bulk-fix issue; a fix opens one pull request, and its items are ticked when it merges.
+      const nitsIssue = n;
+      if (out.status === 'blocked') {
+        fx.push({ op: 'comment', issue: nitsIssue, body: say(`**Sweep blocked:**\n\n${out.body_markdown}`, human('read why nothing was fixed; the next sweep (weekly, or started by hand) tries these items again.')) });
+        break;
+      }
+      if (!/^factory\/nits-/.test(out.branch ?? '') || !isFactoryBranch(out.branch)) throw new Error(`branch "${out.branch}" is not a factory/nits- branch`);
+      // Only items the subject listed can be ticked; anything else the model names is dropped.
+      const offered = new Set(subject.items ?? []);
+      const fixed = [...new Set(out.items_fixed)].filter((k) => offered.has(k));
+      if (ctx.pushed === false || !fixed.length) {
+        fx.push({ op: 'comment', issue: nitsIssue, body: say(`**Sweep blocked:** the run reported ready but ${ctx.pushed === false ? `\`${out.branch}\` has no new commits` : 'fixed none of the listed items'}.\n\n${out.body_markdown}`, human('check why nothing changed; the next sweep tries these items again.')) });
+        break;
+      }
+      const list = fixed.map((k) => `- \`${k}\``).join('\n');
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}\n\nFixes these items on the bulk-fix nits issue (#${nitsIssue}), ticked when this merges:\n${list}\n\n${fixedMarker(fixed)}${nextSteps([auto('test-engineer is not woken for a sweep; code-reviewer and Factory CI run on this pull request, and a blocking review wakes the sweeper to fix it.'), human('review and merge. Only a person merges. Merging ticks the items above.')], hop)}`, hop, agent) });
       break;
     }
     case 'perf-sentinel': {

@@ -4,12 +4,12 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { marker, parseMarkers, latestHop, latestRound, incomingHop, nextHop } from '../factory/lib/hop.mjs';
-import { route, classifySender, ROSTER } from '../factory/lib/routes.mjs';
+import { route, classifySender, ROSTER, harnessOnly, HOSTED_AREAS, projectOnlyFor } from '../factory/lib/routes.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 import { planEffects, allowedLabels, isFactoryBranch, pushTarget, pushPlan, perfStatus, perfReport, stopEffects } from '../factory/lib/effects.mjs';
 import { buildPrompt, issueBlock } from '../factory/lib/prompts.mjs';
 import { repoFromRemote } from '../factory/lib/github.mjs';
-import { extractStructured, finishRun, runArgs, telemetry, staleReason } from '../factory/cli.mjs';
+import { extractStructured, finishRun, runArgs, telemetry, staleReason, dispatchPrNumber } from '../factory/cli.mjs';
 import { findSpec, pinComment, latestPin, resolveContract, sha256 } from '../factory/lib/contract.mjs';
 import { stripUnknown } from '../factory/lib/validate.mjs';
 import { mkdtempSync, existsSync } from 'node:fs';
@@ -269,7 +269,7 @@ test('perfReport writes the routine result without a model', () => {
 
 test('a blocking review on a factory branch dispatches review.changes; a human branch does not', () => {
   const ctx = (headRef) => ({ hop: 2, subject: { type: 'pr', number: 9, headRef, headSha: 'sha9' } });
-  const cr = { verdict: 'changes', summary_markdown: 'S', comments: [{ path: 'a.cpp', line: 3, body: 'leak', blocking: true }, { path: 'b.cpp', line: 1, body: 'nit', blocking: false }] };
+  const cr = { verdict: 'changes', summary_markdown: 'S', comments: [{ path: 'a.cpp', line: 3, body: 'leak', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }, { path: 'b.cpp', line: 1, body: 'nit', severity: 'nit', blocking_reason: null }] };
   const d = planEffects('code-reviewer', cr, ctx('factory/issue-9')).find((f) => f.op === 'dispatch');
   assert.equal(d.type, 'review.changes');
   assert.deepEqual({ pr: d.payload.pr, head_ref: d.payload.head_ref, hop: d.payload.hop, reviewer: d.payload.reviewer }, { pr: 9, head_ref: 'factory/issue-9', hop: 2, reviewer: 'code-reviewer' });
@@ -277,7 +277,7 @@ test('a blocking review on a factory branch dispatches review.changes; a human b
   assert.equal(planEffects('code-reviewer', cr, ctx('steve/feature')).some((f) => f.op === 'dispatch'), false);
   const pass = { verdict: 'pass', summary_markdown: 'S', comments: [] };
   assert.equal(planEffects('code-reviewer', pass, ctx('factory/issue-9')).some((f) => f.op === 'dispatch'), false);
-  const orig = { verdict: 'block', summary_markdown: 'S', findings: [{ path: 'Content/Data/Story/D.csv', line: 2, too_close_to: 'x', why: 'y', suggestion: 'z' }] };
+  const orig = { verdict: 'block', summary_markdown: 'S', findings: [{ path: 'Content/Data/Story/D.csv', line: 2, too_close_to: 'x', why: 'y', suggestion: 'z', severity: 'blocking', blocking_reason: 'breaks-repo-rule' }] };
   assert.equal(planEffects('originality-reviewer', orig, ctx('factory/issue-9')).find((f) => f.op === 'dispatch').payload.reviewer, 'originality-reviewer');
   const over = planEffects('perf-sentinel', { within_budget: false, frame_ms: 9, budget_ms: 8, report_markdown: 'r' }, { ...ctx('factory/issue-9'), perf: { status: 'ok', sha: 'sha9', budget_ms: 8, frame: { p95: 9 } } });
   assert.equal(over.find((f) => f.op === 'dispatch').payload.reviewer, 'perf-sentinel');
@@ -360,7 +360,7 @@ test('finishRun keeps the transcript out of the result folder, and keeps it on a
 
 test('review.changes payload is capped', () => {
   const ctx = { hop: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } };
-  const comments = Array.from({ length: 40 }, (_, i) => ({ path: `${'p'.repeat(400)}${i}`, line: i, body: 'b'.repeat(2000), blocking: true }));
+  const comments = Array.from({ length: 40 }, (_, i) => ({ path: `${'p'.repeat(400)}${i}`, line: i, body: 'b'.repeat(2000), severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }));
   const d = planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 'S', comments }, ctx).find((f) => f.op === 'dispatch');
   assert.equal(d.payload.comments.length, 25);
   assert.ok(d.payload.comments.every((c) => c.path.length <= 300 && c.body.length <= 1500));
@@ -413,18 +413,43 @@ test('a long thread stays inside the budget, dropping the oldest comments first'
 });
 
 test('Windows-lane prompts carry only what project members and the factory wrote', () => {
-  const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
-    { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
-    { author: factoryBotLogin(), association: 'NONE', body: 'keep-bot' },
-    { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
-  ] };
-  const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
-  assert.match(p, /keep-owner/);
-  assert.match(p, /keep-bot/);
-  assert.doesNotMatch(p, /drop-outsider/);
-  assert.match(p, /1 comment\(s\) from outside the project left out/);
-  assert.match(p, /do not fetch the comments it leaves out/);
-  assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  // The factory's own login is read from the environment; pin it so the test does not depend on the shell.
+  const saved = process.env.FACTORY_BOT_LOGIN;
+  process.env.FACTORY_BOT_LOGIN = 'skid-factory[bot]';
+  try {
+    const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
+      { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
+      { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
+      { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
+    ] };
+    const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
+    assert.match(p, /keep-owner/);
+    assert.match(p, /keep-bot/);
+    assert.doesNotMatch(p, /drop-outsider/);
+    assert.match(p, /1 comment\(s\) from outside the project left out/);
+    assert.match(p, /do not fetch the comments it leaves out/);
+    assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  } finally {
+    if (saved === undefined) delete process.env.FACTORY_BOT_LOGIN; else process.env.FACTORY_BOT_LOGIN = saved;
+  }
+});
+
+test('implementers read only project voices on every lane, including hosted', () => {
+  // A hosted implementer edits factory/ and .github/, so an outsider's comment must not reach its prompt.
+  const hostedImplementer = { lane: 'hosted' };
+  assert.equal(projectOnlyFor('cpp-implementer', hostedImplementer, 'subject'), true, 'approved area:factory issue');
+  assert.equal(projectOnlyFor('story-writer', { lane: 'hosted' }, 'subject'), true, 'hosted story-writer');
+  assert.equal(projectOnlyFor('cpp-implementer', {}, 'subject'), true, 'windows-lane implementer, lane from roster');
+  // Read-and-review agents on the hosted lane still see the whole thread.
+  assert.equal(projectOnlyFor('triage', {}, 'subject'), false);
+  assert.equal(projectOnlyFor('spec-writer', {}, 'subject'), false);
+  assert.equal(projectOnlyFor('code-reviewer', {}, 'spec'), true, 'spec context is project-only');
+  assert.equal(projectOnlyFor('test-engineer', { lane: 'hosted' }, 'spec'), true);
+  assert.equal(projectOnlyFor('perf-sentinel', {}, 'subject'), true, 'windows lane');
+  // The approval wake that moves to hosted keeps the filter end to end.
+  const approve = route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, ['kind:chore', 'area:factory']) }, { env, spec: { brief: { id: 1 }, plan: { id: 2 } } }).wake[0];
+  assert.equal(approve.lane, 'hosted');
+  assert.equal(projectOnlyFor(approve.agent, approve, 'subject'), true);
 });
 
 test('runs compact at 100k tokens on haiku and 200k on every other model', async () => {
@@ -443,19 +468,24 @@ test('code review: four lenses, findings deduped by line, lens tags and the cont
     verdict: 'changes', summary_markdown: 'S',
     contract: [{ rule: 'Armour at zero means destroyed', source: 'brief, Behaviour' }],
     comments: [
-      { path: 'a.h', line: 17, body: 'Zero-armour spec starts alive.', blocking: true, lenses: ['contract'] },
-      { path: 'a.h', line: 17, body: 'zero-armour  spec starts alive.', blocking: false, lenses: ['entry-points'] },
-      { path: 'a.h', line: 17, body: 'Default state is 0/0 yet alive.', blocking: false, lenses: ['entry-points', 'bugs'] },
-      { path: 'a.cpp', line: 3, body: 'Nit worth knowing.', blocking: false, lenses: ['bugs'] },
+      { path: 'a.h', line: 17, body: 'Zero-armour spec starts alive.', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced', lenses: ['contract'] },
+      { path: 'a.h', line: 17, body: 'zero-armour  spec starts alive.', severity: 'nit', blocking_reason: null, lenses: ['entry-points'] },
+      { path: 'a.h', line: 17, body: 'Default state is 0/0 yet alive.', severity: 'nit', blocking_reason: null, lenses: ['entry-points', 'bugs'] },
+      { path: 'a.cpp', line: 3, body: 'Nit worth knowing.', severity: 'nit', blocking_reason: null, lenses: ['bugs'] },
     ],
   };
   const review = planEffects('code-reviewer', out, ctx).find((f) => f.op === 'review');
   assert.equal(review.event, 'REQUEST_CHANGES');
-  assert.equal(review.comments.length, 2, 'same line merged; non-blocking findings still posted');
-  const [merged, nit] = review.comments;
+  assert.equal(review.comments.length, 1, 'same line merged; only the blocking finding is inline');
+  const [merged] = review.comments;
   assert.match(merged.body, /^\*\*Blocking:\*\* Zero-armour spec starts alive\.\n\n---\n\nDefault state is 0\/0 yet alive\./);
+  assert.match(merged.body, /Blocking reason: correctness-bug\. Evidence: reproduced/);
   assert.match(merged.body, /Found by: contract, entry points, bug checklist<\/sub>$/);
-  assert.doesNotMatch(nit.body, /Blocking/);
+  assert.doesNotMatch(JSON.stringify(review.comments), /Nit worth knowing/, 'nits never go inline');
+  assert.match(review.body, /1 nit recorded in the bulk-fix issue/);
+  const recorded = planEffects('code-reviewer', out, ctx).find((f) => f.op === 'recordNits');
+  assert.equal(recorded.items.length, 1);
+  assert.equal(recorded.items[0].text, 'Nit worth knowing.');
   assert.match(review.body, /<summary>Contract checked \(1\)<\/summary>[\s\S]*Armour at zero means destroyed <sub>\(brief, Behaviour\)<\/sub>/);
 });
 
@@ -476,7 +506,7 @@ test('code-reviewer schema requires the contract and lenses on every comment', a
   const { validate } = await import('../factory/lib/validate.mjs');
   const { readFileSync } = await import('node:fs');
   const schema = JSON.parse(readFileSync(new URL('../factory/schemas/code-reviewer.json', import.meta.url)));
-  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: false, lenses: ['bugs'] }], thread_resolutions: [] };
+  const good = { verdict: 'pass', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', severity: 'nit', blocking_reason: null, lenses: ['bugs'] }], thread_resolutions: [] };
   assert.deepEqual(validate(schema, good), []);
   assert.ok(validate(schema, { ...good, contract: undefined }).length);
   assert.ok(validate(schema, { ...good, comments: [{ ...good.comments[0], lenses: [] }] }).length);
@@ -579,6 +609,27 @@ test('harness-only pull requests test on the hosted lane; game changes stay on W
   assert.equal(te([]).lane, ROSTER['test-engineer'].lane);
 });
 
+test('only Unreal or GPU work runs on the Windows box; pure code stays hosted', () => {
+  const full = { brief: { id: 1 }, plan: { id: 2 } };
+  const approve = (labels) => route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, labels) }, { env, spec: full }).wake[0];
+  // approval: the area says whether the issue touches the game
+  assert.equal(approve(['kind:chore', 'area:factory']).lane, 'hosted');
+  assert.equal(approve(['kind:chore', 'area:factory']).agent, 'cpp-implementer');
+  assert.equal(approve(['kind:chore', 'area:factory']).runs_on, undefined, 'no Windows runner labels on a hosted wake');
+  assert.equal(approve(['kind:systems', 'area:weapons']).lane, 'windows');
+  assert.equal(approve(['kind:chore']).lane, 'windows', 'no area: assume it may touch the game');
+  assert.equal(approve(['kind:content', 'area:factory']).lane, 'windows', 'the editor agent is never moved');
+  // fix rounds and build fixes follow the files the PR changes
+  const info = { agent: 'cpp-implementer', open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false };
+  const p = { pr: 9, head_ref: 'factory/issue-9', head_sha: 's', hop: 2, reviewer: 'code-reviewer', comments: [] };
+  const fix = (action, files) => route('repository_dispatch', { action, sender: bot, client_payload: p }, { env, pr: info, files }).wake[0];
+  for (const action of ['review.changes', 'build.failed']) {
+    assert.equal(fix(action, ['factory/lib/routes.mjs', 'tests/factory.test.mjs']).lane, 'hosted', action);
+    assert.equal(fix(action, ['factory/cli.mjs', 'Source/SkidPatrol/Foo.cpp']).lane, 'windows', action);
+    assert.equal(fix(action, []).lane, 'windows', action + ' with an unknown file list');
+  }
+});
+
 test('fix rounds: Haiku for the first four, Sonnet for the last three, then the chain halts', () => {
   const info = (agent) => ({ agent, open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false });
   const fix = (round, agent = 'cpp-implementer') => route('repository_dispatch', { action: 'review.changes', sender: bot,
@@ -601,7 +652,7 @@ test('the round rides on every marker and restarts the hop count budget per roun
   assert.equal(marker(1, 'review-fixer', 3), '<!-- skid-factory:hop=1 agent=review-fixer round=3 -->');
   assert.equal(latestRound(['body', marker(2, 'a', 2), marker(3, 'b')]), 0, 'the latest marker wins');
   assert.equal(latestRound(['body', marker(2, 'a', 2)]), 2);
-  const fx = planEffects('code-reviewer', { verdict: 'block', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'b', blocking: true }] },
+  const fx = planEffects('code-reviewer', { verdict: 'block', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'b', severity: 'blocking', blocking_reason: 'breaks-build-or-criteria' }] },
     { hop: 2, round: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 's' } });
   assert.ok(fx.find((f) => f.op === 'dispatch').payload.round === 2);
   assert.ok(fx.filter((f) => typeof f.body === 'string' && f.body.includes('skid-factory:hop=')).every((f) => /round=2/.test(f.body)));
@@ -696,7 +747,7 @@ test('a passing re-review dismisses that agent\'s earlier changes-requested, and
   const fx = planEffects('code-reviewer', { verdict: 'pass', summary_markdown: 'ok', contract: [], comments: [] }, ctx);
   const d = fx.find((f) => f.op === 'dismissReviews');
   assert.equal(d.agent, 'code-reviewer');
-  assert.equal(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', blocking: true }] }, ctx).some((f) => f.op === 'dismissReviews'), false);
+  assert.equal(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', contract: [], comments: [{ path: 'a', line: 1, body: 'b', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, ctx).some((f) => f.op === 'dismissReviews'), false);
   const calls = [];
   const bot = 'skid-factory[bot]';
   const gh = {
@@ -811,9 +862,45 @@ test('comments end with next steps: what is automatic and what needs a person', 
   assert.match(spec('story'), /Needs you:\*\* review the brief, then add `spec:approved` to start story-writer/);
   assert.match(text(planEffects('architect', { module_plan_markdown: 'm', test_plan_markdown: 't' }, { hop: 2, subject: subj })), /Needs you:\*\* review the brief and this plan/);
   const pr = { type: 'pr', number: 9, headRef: 'factory/issue-5', headSha: 'abc' };
-  const bad = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 5, subject: pr }));
+  const bad = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, { hop: 5, subject: pr }));
   assert.match(bad, /implementer is woken/);
   assert.match(bad, /halt the chain/);
-  const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', blocking: true }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
+  const human = text(planEffects('code-reviewer', { verdict: 'changes', summary_markdown: 's', comments: [{ path: 'a', line: 1, body: 'x', severity: 'blocking', blocking_reason: 'correctness-bug', evidence: 'reproduced' }] }, { hop: 1, subject: { ...pr, headRef: 'me/x' } }));
   assert.match(human, /Needs you:\*\* address the blocking comments/);
+});
+
+test('a dispatch names its PR for the file list on review.changes and build.failed alike', () => {
+  // cmdRoute fetches the PR's files only when this returns a number. Without it build-doctor sees no files,
+  // stays on Windows, and the hosted lane for harness-only PRs never happens in production.
+  const d = (action, client_payload) => ({ action, client_payload });
+  assert.equal(dispatchPrNumber('repository_dispatch', d('build.failed', { pr: 7 })), 7);
+  assert.equal(dispatchPrNumber('repository_dispatch', d('review.changes', { pr: 7 })), 7);
+  assert.equal(dispatchPrNumber('repository_dispatch', d('build.failed', { pr: '7' })), undefined, 'not an integer');
+  assert.equal(dispatchPrNumber('repository_dispatch', d('playtest.reported', { pr: 7 })), undefined);
+  assert.equal(dispatchPrNumber('pull_request', { action: 'build.failed', client_payload: { pr: 7 } }), undefined);
+  // The lane follows from those files: a harness-only build.failed goes hosted, a Source/ one stays on Windows.
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]' };
+  const info = { agent: null, open: true, halted: false, headRef: 'factory/x', headSha: 's', fork: false, autofix: true };
+  const payload = { action: 'build.failed', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 7, head_ref: 'factory/x', head_sha: 's', hop: 1, stage: 'compile', log_tail: '' } };
+  assert.equal(route('repository_dispatch', payload, { env, pr: info, files: ['factory/cli.mjs'] }).wake[0].lane, 'hosted');
+  assert.equal(route('repository_dispatch', payload, { env, pr: info, files: ['factory/cli.mjs', 'Source/A.cpp'] }).wake[0].lane, 'windows');
+});
+
+test('harnessOnly and the review-fixer lane follow the changed files', () => {
+  assert.equal(harnessOnly([]), false);
+  assert.equal(harnessOnly(['factory/a.mjs', 'tests/b.mjs']), true);
+  assert.equal(harnessOnly(['factory/a.mjs', 'Source/SkidPatrol/X.cpp']), false);
+  assert.equal(harnessOnly(['scripts/unreal/build.ps1']), false);
+  assert.deepEqual(HOSTED_AREAS, ['area:factory']);
+  const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]', FACTORY_REVIEWERS: 'Cadacious' };
+  const payload = { action: 'review.changes', sender: { login: 'skid-factory[bot]', type: 'Bot' }, repository: { full_name: 'o/r' }, client_payload: { pr: 5, head_ref: 'feat/x', head_sha: 's', hop: 1, reviewer: 'code-reviewer', comments: [] } };
+  const info = { agent: null, open: true, halted: false, headRef: 'feat/x', headSha: 's', fork: false, autofix: true };
+  const fixer = (files) => route('repository_dispatch', payload, { env, pr: info, files }).wake[0];
+  assert.equal(fixer(['docs/factory.md']).lane, 'hosted');
+  assert.equal(fixer(['docs/factory.md', 'Source/A.cpp']).lane, 'windows');
+  assert.equal(fixer([]).lane, 'windows');
+  // build-doctor on a hosted-only PR
+  const bd = route('repository_dispatch', { ...payload, action: 'build.failed' }, { env, pr: info, files: ['tests/x.mjs'] }).wake[0];
+  assert.equal(bd.agent, 'build-doctor');
+  assert.equal(bd.lane, 'hosted');
 });
