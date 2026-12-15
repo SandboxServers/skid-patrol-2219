@@ -9,7 +9,7 @@
  * Each frame adds its time, runs whole steps of StepSeconds and carries the remainder. A single frame runs
  * at most MaxStepsPerFrame steps; any time beyond that is discarded so a hitch cannot spiral.
  */
-struct SKIDPATROLSKID_API FSkidFixedStepClock
+struct FSkidFixedStepClock
 {
 	static constexpr double StepSeconds = 1.0 / 120.0;
 	static constexpr int32 MaxStepsPerFrame = 30;
