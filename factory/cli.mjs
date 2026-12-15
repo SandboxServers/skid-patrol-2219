@@ -121,7 +121,9 @@ async function cmdRoute(a) {
   // A blocking review starts a fix round: the round count goes up and the hop count restarts at 1, so a
   // PR is capped at MAX_FIX_ROUNDS rounds rather than at five steps in all.
   const isFix = event === 'repository_dispatch' && payload.action === 'review.changes';
-  const dispatchRound = event === 'repository_dispatch' ? Number(payload.client_payload?.round ?? 0) : undefined;
+  const rawRound = event === 'repository_dispatch' ? Number(payload.client_payload?.round ?? 0) : undefined;
+  // A malformed round (NaN, negative, fractional) counts as 0 rather than poisoning the cap.
+  const dispatchRound = rawRound === undefined ? undefined : Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : 0;
   const inRound = senderIsHuman ? 0 : dispatchRound ?? (threadNumber && gh ? latestRound(texts.length ? texts : await threadTexts(gh, threadNumber)) : 0);
   const round = isFix ? inRound + 1 : inRound;
   const hop = isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
@@ -131,7 +133,7 @@ async function cmdRoute(a) {
     summary(msg);
     if (gh && threadNumber) await execute(gh, [
       { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
-      { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory')}` },
+      { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', round)}` },
     ]);
     setOutput('wake', []);
     setOutput('count', '0');
