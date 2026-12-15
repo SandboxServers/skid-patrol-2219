@@ -834,7 +834,8 @@ test('ready for review: factory-level path matching, existing label and file lis
   const base = { pr: { number: 9, state: 'open', draft: false, head: { ref: 'factory/issue-9', sha: 'abc123def4567890' }, labels: [] }, statuses: [ok('factory/code-review'), ok('factory/perf')], comments: [], reviewers: ['me'], ci: { name: 'Factory CI', conclusion: 'success' } };
   const isFactory = (f) => FACTORY_PATHS.some((re) => re.test(f));
   for (const f of ['factory/cli.mjs', '.github/workflows/a.yml', 'plugins/skid-factory/agents/x.md', '.claude/settings.json', 'scripts/setup/install.ps1', 'CLAUDE.md', 'AGENTS.md']) assert.ok(isFactory(f), f);
-  for (const f of ['Source/SkidPatrol/x.cpp', 'docs/CLAUDE.md', 'scripts/unreal/test.ps1', 'tests/factory.test.mjs', 'Content/Data/Story/a.csv']) assert.ok(!isFactory(f), f);
+  for (const f of ['tests/factory.test.mjs', 'package.json', '.mcp.json', 'docs/factory.md', 'docs/originality/denylist.json']) assert.ok(isFactory(f), f);
+  for (const f of ['Source/SkidPatrol/x.cpp', 'docs/CLAUDE.md', 'docs/design/README.md', 'scripts/unreal/test.ps1', 'Content/Data/Story/a.csv']) assert.ok(!isFactory(f), f);
 
   // already labelled (object or string form): no duplicate label, warning still posted
   for (const labels of [[{ name: 'factory:changes' }], ['factory:changes']]) {
@@ -851,8 +852,16 @@ test('ready for review: factory-level path matching, existing label and file lis
   assert.doesNotMatch(body, /f5\.mjs/);
 });
 
-test('setup-app requests workflows: write for new installs', async () => {
+test('setup-app does not request workflows: write until the maintenance path (#60) exists', async () => {
   const { readFile } = await import('node:fs/promises');
   const src = await readFile(new URL('../factory/setup-app.mjs', import.meta.url), 'utf8');
-  assert.match(src, /default_permissions:\s*\{[^}]*workflows: 'write'/);
+  assert.match(src, /default_permissions:\s*\{/);
+  assert.doesNotMatch(src, /workflows:\s*'write'/);
+});
+
+test('every factory:* label in LABELS has a LABEL_SPECS entry so labels sync gives it a colour', async () => {
+  const { LABELS } = await import('../factory/lib/config.mjs');
+  const { LABEL_SPECS } = await import('../factory/lib/labels.mjs');
+  const names = new Set(LABEL_SPECS.map((l) => l.name));
+  for (const v of Object.values(LABELS).filter((v) => v.startsWith('factory:'))) assert.ok(names.has(v), v);
 });
