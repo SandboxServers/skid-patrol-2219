@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, cpSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
@@ -243,4 +245,37 @@ test('the docs-keeper result schema accepts a real result and refuses stray or m
 test('the committed watermark parses to a full SHA', () => {
   const text = readFileSync(join(ROOT, DOCS_WATERMARK), 'utf8');
   assert.match(parseWatermark(text), /^[0-9a-f]{40}$/);
+});
+
+// End to end: `cli.mjs bundle` in a scratch repo, so the push guard runs against real commits.
+function scratchBundle(touched) {
+  const dir = mkdtempSync(join(tmpdir(), 'docs-bundle-'));
+  const sh = (...args) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  try {
+    cpSync(join(ROOT, 'factory'), join(dir, 'factory'), { recursive: true });
+    sh('init', '-q', '-b', 'main');
+    sh('add', '-A'); sh('commit', '-qm', 'base');
+    sh('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    sh('checkout', '-qb', DOCS_BRANCH);
+    for (const f of touched) { mkdirSync(dirname(join(dir, f)), { recursive: true }); writeFileSync(join(dir, f), 'x\n'); }
+    sh('add', '-A'); sh('commit', '-qm', 'docs');
+    writeFileSync(join(dir, 'result.json'), JSON.stringify(docsOut()));
+    const r = spawnSync('node', [join(dir, 'factory', 'cli.mjs'), 'bundle', '--agent', 'docs-keeper', '--wake', JSON.stringify({ agent: 'docs-keeper', subject: {} }), '--result', 'result.json', '--out', 'b.bundle'], { cwd: dir, encoding: 'utf8' });
+    return { status: r.status, stderr: r.stderr, bundled: existsSync(join(dir, 'b.bundle')) };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('cli bundle docs-keeper: bundles a docs-only branch', () => {
+  const r = scratchBundle(['docs/factory.md', 'docs/.docs-watermark']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.bundled);
+});
+
+test('cli bundle docs-keeper: refuses code, story data and binaries, and writes no bundle', () => {
+  for (const bad of ['Source/SkidPatrol/Foo.cpp', 'Content/Data/Story/missions.csv', 'docs/story/a.md', 'docs/shot.png']) {
+    const r = scratchBundle(['docs/factory.md', bad]);
+    assert.notEqual(r.status, 0, bad);
+    assert.match(r.stderr, /refused/, bad);
+    assert.ok(!r.bundled, bad);
+  }
 });
