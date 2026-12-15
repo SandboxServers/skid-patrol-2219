@@ -13,3 +13,6 @@ CI failed on a Skid Patrol 2219 pull request. You are on its branch. The prompt 
 3. Re-run the failing stage until it passes. Commit with a message naming the cause. Do not push.
 
 If the failure is environmental (runner disk, engine install, license, flaky infra) or needs a design call, set `fixed: false` and explain what a human must do.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are part of the contract. A fix must keep them true, and must never remove an amendment's test to make a stage pass.

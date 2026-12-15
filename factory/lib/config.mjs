@@ -27,6 +27,12 @@ export const LABELS = {
 
 export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];
 
+/**
+ * Repository permissions that may amend an issue (`/amend`): the same group GitHub lets add spec:approved.
+ * `read` and `none` may not; a failed lookup counts as none.
+ */
+export const AMEND_ROLES = ['triage', 'write', 'maintain', 'admin'];
+
 /** Labels an agent may apply. Gate labels (spec:approved) are human-only and never listed. */
 export const AGENT_LABEL_ALLOW = [/^kind:/, /^area:/, /^priority:/, /^severity:/, /^blocker$/, /^playtest$/];
 

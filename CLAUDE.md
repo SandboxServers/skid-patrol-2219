@@ -83,7 +83,7 @@ GitHub is the event bus. Issues, labels, pull requests, CI results and `reposito
 
 Flow: issue → **triage** → `needs-spec` → **spec-writer** (→ `needs-plan` → **architect** for systems) → `spec:ready` → **human adds `spec:approved`** → implementer (cpp / content / story) → PR → **test-engineer**, **code-reviewer**, **originality-reviewer** → Factory CI → perf capture (**perf-sentinel** only on a regression) / **build-doctor** → **human merges**. A blocking review or perf regression on a `factory/` PR sends `review.changes`, which wakes the implementer to fix it on the same branch; on a human's PR, tests and build fixes arrive as a `factory/pr-<n>-*` PR into that branch. Tags `v*` wake **release-captain**; playtest reports wake **playtest-analyst**.
 
-Approval pins the brief and plan by hash; later runs get them whole and stop if either was edited. Results for a PR that moved are dropped. Each run writes `run.json` telemetry.
+Approval pins the brief, the plan and any `/amend` amendments by hash; later runs get them whole and stop if any was edited. Results for a PR that moved are dropped. Each run writes `run.json` telemetry.
 
 Safety: a chain stops after 5 hops, and a PR after 7 fix rounds (`factory:halted`); only humans can approve specs or merge; forks never reach the self-hosted runner; only the factory GitHub App's bot can continue a chain.
 

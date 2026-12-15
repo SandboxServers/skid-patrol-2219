@@ -3,6 +3,7 @@
 
 import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
+import { isAmendment } from './contract.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -82,18 +83,61 @@ export function livePrRefusal(p, info) {
   return null;
 }
 
+/** Ignored reasons a human should hear about on the thread. A bot or a pull request thread is said in the summary only. */
+const NOTIFY_REASONS = new Set(['not a project member', 'below triage', 'empty']);
+
+/** The hidden marker a notice carries, so each is posted once per comment. */
+export const amendMarker = (kind, id) => `<!-- skid-factory:amend-${kind} id=${Number(id)} -->`;
+
+/**
+ * The reply to one `/amend` comment, or null when none is due. Before the first pin nothing is said about an
+ * authorised amendment: the spec runs read it. An ignored one is said once, when its reason is one a human can
+ * act on. With a pin, an authorised one is reported as not pinned: the factory keeps working from the pin.
+ * @returns {null | { op: 'comment', issue, body }}
+ */
+export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, alreadyPosted = false }) {
+  if (alreadyPosted) return null;
+  if (!allowed) {
+    if (!NOTIFY_REASONS.has(reason)) return null;
+    const body = `Amendment ${Number(commentId)} was not added to this issue's contract: ${reason}. Only a project member with triage permission or higher can amend an issue with \`/amend\`.`;
+    return { op: 'comment', issue, body: `${body}\n\n${amendMarker('ignored', commentId)}` };
+  }
+  if (!pin) return null;
+  const from = `the pin taken at ${pinAt ?? 'an earlier time'}${pinCommentId ? ` (comment ${pinCommentId})` : ''}`;
+  const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}. Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
+  return { op: 'comment', issue, body: `${body}\n\n${amendMarker('stale', commentId)}` };
+}
+
+/**
+ * An issue comment that may be an amendment. Pure: it never wakes anyone. The caller resolves the author's
+ * permission and the pin (both need the network) for a `candidate`.
+ */
+function routeComment(payload, sender) {
+  const c = payload.comment ?? {};
+  const commentId = c.id;
+  const author = c.user?.login ?? payload.sender?.login;
+  if (payload.action !== 'created' || !isAmendment(c.body)) return { wake: [], ignore: 'comment is not an amendment' };
+  if (sender === 'factory') return { wake: [], ignore: 'factory comment' };
+  if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app`, amend: { kind: 'ignored', commentId, author, reason: 'bot', notify: false } };
+  if (sender !== 'human') return { wake: [], ignore: 'comment has no known sender' };
+  if (payload.issue?.pull_request) return { wake: [], ignore: 'amendments apply to issues, not pull requests', amend: { kind: 'ignored', commentId, author, reason: 'on a pull request', notify: false } };
+  if (labelNames(payload.issue).includes(LABELS.halted)) return { wake: [], ignore: 'issue is halted; a human must remove factory:halted' };
+  return { wake: [], ignore: 'amendment to check', amend: { kind: 'candidate', commentId, author } };
+}
+
 /**
  * Route one event.
- * @param {string} event  GitHub event name (issues, pull_request, repository_dispatch, workflow_run, push)
+ * @param {string} event  GitHub event name (issues, issue_comment, pull_request, repository_dispatch, workflow_run, push)
  * @param {object} payload GitHub event payload
- * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null } }} ctx
+ * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null }, amend?: object }} ctx
  *   extra facts the workflow fetched: `pr` is the pull request a dispatch names, `spec` the brief and
- *   plan found on an issue being approved (contract.mjs findSpec)
- * @returns {{ wake: object[], ignore?: string, gateViolation?: string }}
+ *   plan found on an issue being approved (contract.mjs findSpec), `amend` the findAmendments result for it
+ * @returns {{ wake: object[], ignore?: string, gateViolation?: string, amend?: object }}
  */
 export function route(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
   const sender = classifySender(payload.sender, env);
+  if (event === 'issue_comment') return routeComment(payload, sender);
   if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app` };
 
   if (event === 'issues') {
@@ -119,6 +163,7 @@ export function route(event, payload, ctx = {}) {
       if (labels.includes(LABELS.blocker)) return refuse(`the issue has an open \`${LABELS.blocker}\``);
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
+      if (ctx.amend?.overLimit) return refuse(ctx.amend.overLimit);
       return { wake: [wake(IMPLEMENTER_FOR[kinds[0]], subject)] };
     }
     return { wake: [], ignore: `label ${added} wakes no one` };

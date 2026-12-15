@@ -413,18 +413,24 @@ test('a long thread stays inside the budget, dropping the oldest comments first'
 });
 
 test('Windows-lane prompts carry only what project members and the factory wrote', () => {
-  const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
-    { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
-    { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
-    { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
-  ] };
-  const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
-  assert.match(p, /keep-owner/);
-  assert.match(p, /keep-bot/);
-  assert.doesNotMatch(p, /drop-outsider/);
-  assert.match(p, /1 comment\(s\) from outside the project left out/);
-  assert.match(p, /do not fetch the comments it leaves out/);
-  assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  const was = process.env.FACTORY_BOT_LOGIN;
+  process.env.FACTORY_BOT_LOGIN = 'skid-factory[bot]';
+  try {
+    const context = { number: 5, title: 't', author: 'a', association: 'OWNER', labels: [], body: 'b', comments: [
+      { author: 'Cadacious', association: 'OWNER', body: 'keep-owner' },
+      { author: 'skid-factory[bot]', association: 'NONE', body: 'keep-bot' },
+      { author: 'drive-by', association: 'NONE', body: 'drop-outsider' },
+    ] };
+    const p = buildPrompt('cpp-implementer', { subject: { type: 'issue', number: 5 }, hop: 2, event: 'issues.labeled', context, projectOnly: true });
+    assert.match(p, /keep-owner/);
+    assert.match(p, /keep-bot/);
+    assert.doesNotMatch(p, /drop-outsider/);
+    assert.match(p, /1 comment\(s\) from outside the project left out/);
+    assert.match(p, /do not fetch the comments it leaves out/);
+    assert.match(buildPrompt('triage', { subject: { type: 'issue', number: 5 }, hop: 1, event: 'e', context }), /drop-outsider/);
+  } finally {
+    if (was === undefined) delete process.env.FACTORY_BOT_LOGIN; else process.env.FACTORY_BOT_LOGIN = was;
+  }
 });
 
 test('runs compact at 100k tokens on haiku and 200k on every other model', async () => {

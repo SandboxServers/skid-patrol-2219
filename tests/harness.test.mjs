@@ -169,3 +169,13 @@ test('a scene must still play with mature content off, and sequence numbers are 
   ] } };
   assert.ok(validateAll(tables, []).some((e) => /more than one line with Seq 1/.test(e)));
 });
+
+test('AgentDocsMentionAmendments: every factory agent prompt says what to do with pinned amendments', async () => {
+  // The agents that read the contract (the brief, plan and pinned amendments) or write the spec that gets pinned.
+  const { readFileSync } = await import('node:fs');
+  const dir = new URL('../plugins/skid-factory/agents/', import.meta.url);
+  const reads = ['spec-writer', 'architect', 'code-reviewer', 'originality-reviewer', 'test-engineer', 'cpp-implementer', 'story-writer', 'content-builder', 'review-fixer', 'build-doctor'];
+  for (const name of reads) {
+    assert.match(readFileSync(new URL(`${name}.md`, dir), 'utf8'), /amendment/i, name);
+  }
+});

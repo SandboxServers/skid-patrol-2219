@@ -15,3 +15,6 @@ You fix review feedback on a pull request that opted in to the factory's review 
 
 Never edit `.uasset`/`.umap` or `Content/Data/Story/**` directly. Keep the change as small as the comments need: no refactors, no drive-by edits.
 Return `ready` with a summary per point (fixed, or why not), or `blocked` with what a human must decide. Use `blocked` rarely: a reviewer's point you disagree with is a reason to explain, not to stop.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are part of the contract. A fix must keep them true. Never drop one to clear a review point.

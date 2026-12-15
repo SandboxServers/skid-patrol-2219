@@ -23,3 +23,6 @@ If the brief is wrong or blocked, return `status: blocked` with what a human mus
 Return the structured result: branch, PR title, PR body (what changed, how it was tested, anything a reviewer should look at).
 
 Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.
+
+## Amendments
+Pinned amendments (`## Required amendments (pinned)`) are part of the contract, equal to the brief and plan. Implement and test each one. If an amendment contradicts the brief or plan, return `status: blocked` and say what a human must decide; do not pick one.
