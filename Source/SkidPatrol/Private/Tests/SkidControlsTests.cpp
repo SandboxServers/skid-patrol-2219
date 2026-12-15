@@ -123,6 +123,48 @@ bool FSkidControlsHeldKeyNewMeaning::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidControlsModernBackKey, "SkidPatrol.Game.Controls.ModernBackKey", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidControlsModernBackKey::RunTest(const FString& Parameters)
+{
+	FSkidGameWorld W;
+	if (!TestTrue(TEXT("game mode spawned a controller with a pawn"), StartControlsWorld(W)))
+	{
+		return false;
+	}
+	ASkidPatrolPlayerController* PC = W.Controller;
+	ASkidPawn* Skid = Cast<ASkidPawn>(PC->GetPawn());
+	if (!TestNotNull(TEXT("skid pawn"), Skid))
+	{
+		return false;
+	}
+	USkidHoverMovementComponent* Move = Skid->GetSkidMovement();
+	PC->SetControlScheme(ESkidControlScheme::Modern);
+	W.Tick(2);
+
+	// Camera yaw is 0 here, so camera-up is world +X. S must be camera-down only: (-1, 0) in the world, with no sideways part.
+	W.SetKey(EKeys::W, true);
+	W.Tick(2);
+	TestTrue(FString::Printf(TEXT("W alone gives +X (%s)"), *Move->GetHeldMoveIntent().ToString()),
+		Move->GetHeldMoveIntent().Equals(FVector2D(1.f, 0.f), 1e-3f));
+	W.SetKey(EKeys::W, false);
+
+	W.SetKey(EKeys::S, true);
+	W.Tick(2);
+	TestTrue(FString::Printf(TEXT("S alone gives -X and nothing sideways (%s)"), *Move->GetHeldMoveIntent().ToString()),
+		Move->GetHeldMoveIntent().Equals(FVector2D(-1.f, 0.f), 1e-3f));
+
+	W.SetKey(EKeys::W, true);
+	W.Tick(2);
+	TestTrue(FString::Printf(TEXT("W+S cancel to zero (%s)"), *Move->GetHeldMoveIntent().ToString()),
+		Move->GetHeldMoveIntent().IsNearlyZero(1e-3f));
+
+	W.SetKey(EKeys::W, false);
+	W.SetKey(EKeys::S, false);
+	W.Tick(2);
+	TestTrue(TEXT("intent is zero after release"), Move->GetHeldMoveIntent().IsNearlyZero(1e-3f));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidControlsStatePreserved, "SkidPatrol.Game.Controls.StatePreserved", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidControlsStatePreserved::RunTest(const FString& Parameters)
 {

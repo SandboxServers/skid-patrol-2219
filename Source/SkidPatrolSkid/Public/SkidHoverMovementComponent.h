@@ -82,6 +82,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	bool IsBoosting() const { return HeldInput.bBoostDrift; }
 
+	/** The world-space Modern intent held for the next steps, already shaped and clamped. For tests and diagnostics. */
+	UFUNCTION(BlueprintPure, Category = "Skid")
+	FVector2D GetHeldMoveIntent() const { return HeldInput.MoveIntent; }
+
 	/** Visible position: the last two sim states blended by the fraction of the next step already elapsed. */
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	FVector GetPresentationLocation() const;

@@ -86,8 +86,10 @@ void ASkidPatrolPlayerController::BuildInput()
 
 	// W is +Y in camera space: the 1D key value is swizzled onto Y. S negates it. D is +X; A negates it.
 	ModernContext->MapKey(MoveAction, EKeys::W).Modifiers.Add(NewObject<UInputModifierSwizzleAxis>(ModernContext));
-	ModernContext->MapKey(MoveAction, EKeys::S).Modifiers.Add(NewObject<UInputModifierSwizzleAxis>(ModernContext));
-	ModernContext->MapKey(MoveAction, EKeys::S).Modifiers.Add(NewObject<UInputModifierNegate>(ModernContext));
+	// MapKey appends a new mapping on every call, so S keeps one reference and gets both modifiers, swizzle first, then negate: (0,-1).
+	FEnhancedActionKeyMapping& BackMapping = ModernContext->MapKey(MoveAction, EKeys::S);
+	BackMapping.Modifiers.Add(NewObject<UInputModifierSwizzleAxis>(ModernContext));
+	BackMapping.Modifiers.Add(NewObject<UInputModifierNegate>(ModernContext));
 	ModernContext->MapKey(MoveAction, EKeys::D);
 	ModernContext->MapKey(MoveAction, EKeys::A).Modifiers.Add(NewObject<UInputModifierNegate>(ModernContext));
 	ModernContext->MapKey(MoveAction, EKeys::Gamepad_Left2D);
