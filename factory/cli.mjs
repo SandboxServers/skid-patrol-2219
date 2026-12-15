@@ -25,6 +25,8 @@ import { findSpec, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, PERF_PATHS } from './lib/config.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
+import { recordRun, refreshCard, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { renderReport } from './lib/scorecard.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -401,6 +403,27 @@ export async function staleReason(gh, subject, ownPush) {
   return null;
 }
 
+/** Fold this run's telemetry into the subject's scorecard. Measuring must never fail the job. */
+async function scorecard(gh, subject, outDir) {
+  const f = join(outDir, 'run.json');
+  if (!subject?.number || !existsSync(f)) return;
+  try { await recordRun(gh, subject, readJson(f)); } catch (e) { console.error(`scorecard not updated: ${e.message}`); }
+}
+
+/** `scorecard --pr N | --issue N` refreshes one card; `scorecard report [--limit N] [--json]` adds them up for a retro. */
+async function cmdScorecard(a) {
+  const gh = client();
+  if (a._[1] === 'report') {
+    const agg = aggregate(await collect(gh, { limit: Number(a.limit ?? 100) }));
+    console.log(a.json ? JSON.stringify(agg, null, 2) : renderReport(agg));
+    return;
+  }
+  const n = Number(a.pr ?? a.issue);
+  if (!n) throw new Error('usage: scorecard --pr <n> | --issue <n> | report');
+  const body = await refreshCard(gh, { type: a.pr ? 'pr' : 'issue', number: n });
+  console.log(body ?? `#${n} has no scorecard yet`);
+}
+
 async function cmdApply(a) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -414,7 +437,9 @@ async function cmdApply(a) {
   if (!existsSync(resultPath) && existsSync(stopFile)) {
     const effects = stopEffects(agent, readJson(stopFile), ctxBase);
     if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-    await execute(client(), effects);
+    const gh0 = client();
+    await execute(gh0, effects);
+    await scorecard(gh0, w.subject, outDir);
     summary(`${agent} was stopped before starting; said why on the thread`);
     return;
   }
@@ -433,6 +458,7 @@ async function cmdApply(a) {
   if (stale) { summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`); return; }
   await execute(gh, effects);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
+  await scorecard(gh, w.subject, outDir);
   // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
   if (w.subject?.type === 'pr' && ['code-reviewer', 'originality-reviewer', 'perf-sentinel'].includes(agent)) {
     const ready = await announceIfReady(gh, w.subject.number, { execute });
@@ -528,7 +554,7 @@ async function cmdLabels() {
   }
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope };
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
