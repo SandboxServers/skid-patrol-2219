@@ -217,7 +217,7 @@ Part 2b:
 
 **The package.** An incremental round's prompt has these sections, each fenced with a random nonce tag, so issue or PR text cannot close one: the previous review (at most 30 comments, each capped at 1,500 characters, with "N more not shown"), the carried contract rules (at most 40), the requirements, the changed files' diffs, the failing test names (at most 40), and the open threads with their ids. The changed-file diffs are not capped, so a very large change is caught by the `size` trigger before it gets here.
 
-**Rollout.** The switch is on (`INCREMENTAL_REVIEW_ENABLED`) with `INCREMENTAL_AUDIT_RATE` 0.25, turned on by the owner on 2026-12-16 as a measured experiment. A quarter of incremental rounds also get a shadow full review, so missed findings are counted in the scorecard. After the first 20 pull requests, compare reviewer cost and audit misses against the full-review baseline; if the audit shows misses, set the switch back to `false` in `factory/lib/config.mjs`.
+**Rollout.** The switch is on (`INCREMENTAL_REVIEW_ENABLED`), turned on by the owner on 2026-12-16 as a measured experiment. `INCREMENTAL_AUDIT_RATE` stays 0 because `cmdRun` does not yet pass an audit sample, so no shadow full review runs (#165). Until that is wired, measure by the scorecard: after the first 20 pull requests, compare reviewer cost and blocking-finding rates (`review_mode`) against the full-review baseline. To turn it off, set the switch back to `false` in `factory/lib/config.mjs`.
 
 ## External dependencies
 

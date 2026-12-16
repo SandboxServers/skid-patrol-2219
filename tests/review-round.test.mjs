@@ -52,9 +52,9 @@ function decide(marker, opts = {}) {
 
 // ---------- the switch ----------
 
-test('the rollout is on at an audit rate of a quarter (#122 experiment)', () => {
+test('the rollout is on at audit rate 0 until the sample is wired (#165)', () => {
   assert.equal(INCREMENTAL_REVIEW_ENABLED, true);
-  assert.equal(INCREMENTAL_AUDIT_RATE, 0.25);
+  assert.equal(INCREMENTAL_AUDIT_RATE, 0);
 });
 
 test('with the switch off, the decision is always a full review', () => {
