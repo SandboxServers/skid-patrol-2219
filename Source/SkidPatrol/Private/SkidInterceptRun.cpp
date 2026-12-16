@@ -234,7 +234,12 @@ void USkidInterceptRun::HandleFixedStep(float StepSeconds, int64 /*MovementStepI
 	}
 	Objective->SettleStep(LocalStep);
 	++LocalStep;
-	SimSeconds += StepSeconds;
+	// The clock stops at the terminal step: the result's seconds come from the objective's terminal step, and nothing after
+	// it may move the clock the results screen reads.
+	if (!Objective->IsTerminal())
+	{
+		SimSeconds += StepSeconds;
+	}
 
 	bInStep = false;
 }
