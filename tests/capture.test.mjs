@@ -374,3 +374,12 @@ test('cli capture-calibrate: prints a measurement that is not marked calibrated'
   assert.equal(out.maxMean, 0);
   assert.equal(out.calibrated, false);
 });
+
+test('calibrated TOLERANCE still rejects a real difference and accepts identical frames', () => {
+  assert.equal(TOLERANCE.calibrated, true);
+  const same = compareShots({ name: 'x', width: W, height: H, rgba: BASE }, { name: 'x', width: W, height: H, rgba: scene(W, H) });
+  assert.equal(same.match, true);
+  assert.equal(same.meanDiff, 0);
+  const off = compareShots({ name: 'x', width: W, height: H, rgba: BASE }, { name: 'x', width: W, height: H, rgba: scene(W, H, { offset: 20 }) });
+  assert.equal(off.match, false);
+});

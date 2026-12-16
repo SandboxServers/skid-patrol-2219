@@ -142,3 +142,22 @@ test('capture.ps1 does not call the Unreal MCP server', () => {
 test('the factory gate stays off until the hook is calibrated', () => {
   assert.equal(VERIFY_ENABLED, false);
 });
+
+test('the fire-drone shot lands while the fire input is held', () => {
+  const shot = track.shots.find((s) => s.name === 'fire-drone');
+  const press = track.inputs.find((i) => i.action === 'fire.press');
+  const release = track.inputs.find((i) => i.action === 'fire.release');
+  assert.ok(shot && press && release);
+  assert.ok(shot.at_frame > press.frame && shot.at_frame < release.frame,
+    `shot at ${shot.at_frame} is outside fire ${press.frame}..${release.frame}`);
+});
+
+test('capture.ps1 -Preflight and -Capture no longer exit through a refusal', () => {
+  const ps = read('scripts/unreal/capture.ps1');
+  assert.ok(!/\$refusal/.test(ps), 'no leftover $refusal variable');
+  assert.ok(!/if \(-not \$HookBuilt\)/.test(ps), 'no HookBuilt gate left');
+});
+
+test('the verify gate stays off while the hook is on', () => {
+  assert.equal(VERIFY_ENABLED, false);
+});
