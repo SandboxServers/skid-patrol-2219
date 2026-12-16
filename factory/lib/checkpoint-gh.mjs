@@ -7,8 +7,8 @@ import { parsePointers, planRetention, resolveCheckpoint, supersededBody, gitDep
 import { findAmendments, isAmendment, resolveContract } from './contract.mjs';
 import { factoryBotLogin, LABELS } from './config.mjs';
 import { issueContext, linkedIssueNumber, resolveAmendPermissions } from './github.mjs';
-import { existsSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -116,6 +116,30 @@ export async function resolveForSubject({ gh, subject, artifactsDir, deps, defau
   } catch (e) {
     return { chosen: null, skipped: [{ run: null, step: 'resolve', reason: `could not resolve: ${String(e?.message ?? e).split('\n')[0].slice(0, 200)}` }] };
   }
+}
+
+/**
+ * The resolver's pick, read back from a resolution file for `restoreCheckpoint` (#91, part 2b-ii). The artifact
+ * directory the pick names is read again and its seal checked, and its run id and artifact name must match the file.
+ * Returns the chosen shape `restoreCheckpoint` takes, or null when the artifact no longer verifies.
+ */
+export function chosenFromResolution(resolution) {
+  const c = resolution?.chosen;
+  if (!c || typeof c !== 'object' || typeof c.dir !== 'string' || !c.dir) return null;
+  const artifact = String(c.artifact ?? '');
+  const dir = c.dir;
+  if (!SAFE_ARTIFACT.test(artifact) || basename(dir) !== artifact || !existsFile(join(dir, 'manifest.json'))) return null;
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')); } catch { return null; }
+  if (!verifyManifest(manifest) || String(manifest.run_id) !== String(c.run)) return null;
+  return {
+    pointer: { runId: String(c.run), artifact },
+    dir,
+    manifest,
+    action: c.action,
+    changed: Array.isArray(c.changed) ? c.changed : [],
+    drift: Array.isArray(c.drift) ? c.drift : [],
+  };
 }
 
 /** The calendar day (UTC, YYYY-MM-DD) a pointer expires: RETENTION_DAYS after the checkpoint was made. Null if unreadable. */
