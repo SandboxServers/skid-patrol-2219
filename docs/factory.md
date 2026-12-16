@@ -536,6 +536,38 @@ The result artifact (`factory-<agent>`, 14 days) holds only the validated result
 
 Models and reasoning effort per agent are in `ROSTER` and in each agent's frontmatter; a test fails if they disagree.
 
+## Shared mutations
+
+Every place the factory reads a GitHub object, decides, then writes it. Protection is one of: `concurrency: <group>` (an apply or ready job group, keyed on thread and agent or on PR number), `marker: <marker>` (an idempotent marker the next reader finds), `read-back retry` (re-read after the write and repeat if it is gone), or `none`. Verdicts: `safe` (the race cannot corrupt state, or its residual is a logged, best-effort loss), `fixed here` (fixed in this change, with a test that fails before the fix), `filed #N` (a follow-up issue; see below).
+
+| Place (file, function) | Reads | Writes | Protected by | Residual window | Verdict |
+|---|---|---|---|---|---|
+| Ready ping (`ready.mjs`, `announceIfReady`) | ready comments by marker | one ready comment per head sha | `marker` + post-then-verify (lowest id wins); `concurrency: factory-ready-pr-<n>` (documented exception) | none once both comments land; loser deletes its own | safe (fixed by #102) |
+| Scorecard record (`scorecard-gh.mjs`, `recordRun`) | bot's scorecard comments | PATCH first card, or POST; fold extras by PATCH + DELETE | `read-back retry` (own run key checked, three attempts) | a stale writer's PATCH can drop a run another writer verified; a fold DELETE that 404s throws | filed (no compare-and-set on comment PATCH) |
+| Scorecard finalize (`scorecard-gh.mjs`, `finalizeCard`) | cards, then network facts | rolled-up PATCH, extras DELETE (best-effort) | none beyond the apply group | a run recorded between its read and PATCH is overwritten | filed (same cause as the row above) |
+| Nits record (`nits.mjs`, `writeNits` create:true) | open `factory:nits` issue | PATCH body | `read-back retry` (body compared with the read, then items verified) | none for a same-second overtake any more; a write overtaken between the verify read and the next writer's write is not re-filed | fixed here (compared `updated_at` before, which is one-second granular) |
+| Nits settle (`nits.mjs`, `settleItems`) | same issue | PATCH body (ticks fixed items) | `read-back retry`, same fix as record | as record; a lost tick is re-found by the next sweep | fixed here (same change) |
+| Nits issue creation (`nits.mjs`, `writeNits` POST) | `factory:nits` issues | POST new issue when none is open | `none` on the create path (no re-list after POST) | two creators in one window each POST: two open nits issues | filed (merge into the oldest and close the other) |
+| Playtest follow-up issue (`effects.mjs`, `playtest-analyst` createIssue) | none | POST one issue per finding | `none`: no marker, no pre-search | a retried or replayed run files the finding twice | filed (needs a finding marker and pre-search) |
+| Thread reply and resolve (`github.mjs`, `replyThread`, `resolveThread`) | live thread (not resolved, firstCommentId) | reply POST, then GraphQL resolve | `concurrency: factory-apply-<subject>-<agent>`; live re-read before each write | a failed resolve after an evidence reply can repeat the reply on replay | safe (replay skips threads already resolved) |
+| Docs open-PR check and watermark (`cli.mjs`, reconcile; `docs.mjs`) | open PR on `factory/docs`; watermark file on main | docs branch push, PR | apply group keyed on head sha; `checkDocsBatch` fast-forward check | two docs batches can each see no open PR | filed (requirements for #89: a single lookup key and a re-check after push; #89 owns routing) |
+| Republish marker (`cli.mjs`, `cmdRepublish`) | start comment body | republished marker, written last | `concurrency: factory-republish-<run>` | a crash after effects and before the marker repeats them on republish | filed (needs a human decision on an in-progress marker written first) |
+| Contract pin (`cli.mjs`, approval route) | none for an existing pin | pin comment, amendment notices | route job, no group; amendment notices pre-checked by `amendMarker`; the pin is not | a re-approval in a burst can post a second pin | filed (pre-check the pin marker, or give the route job a key on the issue) |
+| Amendment notice (`cli.mjs`) | notice comments by `amendMarker(kind, id)` | one notice per amendment | `marker` pre-check | a burst can post two notices before either is listed | safe (cosmetic: a duplicate notice, no state change) |
+| Evidence comment (`verify-gh.mjs`, `evidenceCommentOf`) | evidence comment by `evidenceMarker` | edit or post | `concurrency: factory-apply-<subject>-<agent>` | none within one subject and agent | safe |
+| Start-comment replacement (`cli.mjs`) | none | POST start comment; failure logged | best-effort, `read-back retry` on republish via the start marker | a failed POST means a republish cannot see the run start | safe (logged; the known limitation below covers it) |
+| `nitsNumber` (`cli.mjs`) | nits issue | none | read-only | none | safe |
+| Label add and remove (`github.mjs`) | labels | add or remove | idempotent; 404 on remove tolerated | none | safe |
+
+Follow-up issues the factory must open (the agent has no write token, so these are listed here and in the pull request for a person or a factory step to file):
+
+- **Scorecard: compare-and-set for comment edits.** Cause: comment PATCH is last-writer-wins, so a run recorded between a read and a PATCH can be overwritten. Fix: re-read after PATCH and merge any run key missing from the result, or move the ledger to one writer.
+- **Nits: merge duplicate create.** Cause: two creators POST `factory:nits` issues in one window. Fix: after POST, re-list open nits issues, merge into the lowest-numbered one with `writeNits`, then close the duplicate with a note.
+- **Playtest: dedupe follow-up issues.** Cause: no marker and no pre-search before POST. Fix: a marker of report id and a hash of the finding; pre-search `factory:playtest` issues for it; post, then keep the lowest number and close the rest.
+- **Republish: in-progress marker.** Cause: the republished marker is written last, so a crash repeats effects. Fix: decide whether to write an in-progress marker first; this needs a human decision.
+- **Contract pin: duplicate pin on re-approval.** Cause: the route job has no group and no pin pre-check. Fix: pre-check the pin marker or key the route on the issue.
+- **Docs batch: open-PR race (for #89).** Cause: two docs batches can both see no open PR. Fix: route through the #89 docs lookup with a single key and a re-check after push.
+
 ## Safety rails
 
 - **Amendments are trusted only from project members.** `/amend` and `/withdraw` count only with live triage-or-higher permission, read from the collaborator permission endpoint. The `author_association` field only drops clear outsiders (`FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`) and is logged, not trusted, because the App token has shown the owner as `NONE` and as `CONTRIBUTOR`. The route job handles `issue_comment` created events only; edits are not routed. A stale or ignored amendment gets a notice and wakes no agent.
@@ -641,7 +673,7 @@ Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes p
 | Lore for code and binaries | Binaries in Lore; code and text on GitHub, both in the same folder | The factory uses GitHub as its event bus. Agents can't submit to Lore (it has no write path that goes through `apply`), so content-builder's assets travel in the run artifact and a human submits them. |
 | perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
 | docs-keeper as a weekly cloud scheduled task (Anthropic cloud, `/schedule`) that opens `factory/docs-<date>` | A hosted batch woken by the router: the weekly schedule, a manual dispatch, a merged code pull request, and the [docs batch](#docs-batch) rules. Every batch uses one `factory/docs` branch, and only one of its pull requests is open at a time. | A cloud task sits outside the factory's event bus, so it cannot see merges, the watermark or the open pull request. One branch and one open pull request keep the docs queue reviewable. |
-| One concurrency group per bulk-fix issue (`factory-nits`) | No shared group. Nits are recorded and settled by read-modify-write on the issue: re-read to check `updated_at`, write, then verify the items are present; three attempts (`factory/lib/nits.mjs`). | GitHub keeps one pending run per group and cancels the rest, so a shared group would drop nits in a burst, the fault the per-thread groups avoid. The window between the verify read and another writer's write is not closed: a nit lost there is not re-filed automatically. |
+| One concurrency group per bulk-fix issue (`factory-nits`) | No shared group. Nits are recorded and settled by read-modify-write on the issue: re-read and compare the issue body (not `updated_at`, which is only one second granular), write, then verify the items are present; three attempts (`factory/lib/nits.mjs`). | GitHub keeps one pending run per group and cancels the rest, so a shared group would drop nits in a burst, the fault the per-thread groups avoid. The window between the verify read and another writer's write is not closed: a nit lost there is not re-filed automatically. Duplicate creation on the create path is open (see Shared mutations). |
 
 ## Setting it up
 

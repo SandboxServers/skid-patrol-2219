@@ -179,10 +179,11 @@ async function writeNits(gh, mutate, { create, check = [] }) {
       const made = await gh.req('POST', '/repos/{repo}/issues', { title: NITS_TITLE, body: renderNits(mutate(emptyState())).body, labels: [LABELS.nits] });
       return { number: made.number, created: true };
     }
-    const read = issue.updated_at;
+    // Compare the body, not updated_at: GitHub stamps updated_at to the second, so a same-second write is invisible to it.
+    const read = issue.body;
     const { body } = renderNits(mutate(readNits(issue.body)));
     const fresh = await gh.req('GET', `/repos/{repo}/issues/${issue.number}`);
-    if (fresh.updated_at !== read) continue;
+    if (fresh.body !== read) continue;
     await gh.req('PATCH', `/repos/{repo}/issues/${issue.number}`, { body });
     const after = await gh.req('GET', `/repos/{repo}/issues/${issue.number}`);
     const have = new Set(readNits(after.body).items.map((i) => i.key));

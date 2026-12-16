@@ -320,6 +320,18 @@ test('a write that another writer overtakes is retried from a fresh read, and no
   for (const k of [itemKey(nit()), itemKey(other), itemKey(mine)]) assert.ok(keys.includes(k), `missing ${k}`);
 });
 
+test('a write overtaken within the same second is still retried (updated_at is only one-second granular)', async () => {
+  const gh = fakeGh();
+  await recordNits(gh, [nit({ pr: 4 })], { now: '2026-12-15T00:00:00Z' });
+  const other = nit({ path: 'docs/same.md', rule: 'rules', text: 'Same second.', pr: 9 });
+  // The other writer's edit lands with the same updated_at the reader saw: only the body shows the change.
+  gh.beforeNextGet = (it) => { it.body = renderNits(mergeNits(readNits(it.body), [other], '2026-12-15T00:00:01Z')).body; };
+  const mine = nit({ path: 'docs/mine.md', rule: 'rules', text: 'Mine too.', pr: 10 });
+  const r = await recordNits(gh, [mine], { now: '2026-12-15T00:00:02Z' });
+  const keys = readNits(gh.issues.get(r.number).body).items.map((i) => i.key);
+  for (const k of [itemKey(nit()), itemKey(other), itemKey(mine)]) assert.ok(keys.includes(k), `missing ${k}`);
+});
+
 test('a write that never verifies gives up after three attempts instead of reporting success', async () => {
   const gh = fakeGh();
   await recordNits(gh, [nit({ pr: 4 })], { now: '2026-12-15T00:00:00Z' });
