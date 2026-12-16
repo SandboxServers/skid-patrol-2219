@@ -1,11 +1,13 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
+import { fingerprint, dependencyKey } from './fingerprint.mjs';
+import { waitingText } from './dependency.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -162,7 +164,7 @@ const wake = (agent, subject, extra = {}) => {
 };
 
 /** Who implements an approved issue of each kind. */
-const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
+export const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
 
 /**
  * The model for a fix round. The first HAIKU_FIX_ROUNDS rounds run on Haiku, because a round follows the
@@ -221,6 +223,60 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
 }
 
 /**
+ * A dispatch that wakes an implementer on an issue is checked against the live issue: it must still be an open,
+ * approved, unhalted issue that a human approved and that has no open pull request yet. A stale or forged
+ * repair (closed issue, bot-added approval, work already in a PR) must not wake an agent.
+ * @param {number} number the issue the repair names
+ * @param {null | undefined | { pull?: boolean, open: boolean, halted: boolean, approved: boolean, approvedBy: 'human' | string | null, openPr: boolean }} info
+ * @returns {string|null} why the dispatch is refused, or null
+ */
+export function liveIssueRefusal(number, info) {
+  if (!info) return `issue #${number} could not be read`;
+  if (info.pull) return `#${number} is a pull request, not an issue`;
+  if (!info.open) return `issue #${number} is closed`;
+  if (info.halted) return `issue #${number} is halted`;
+  if (!info.approved) return `issue #${number} is not approved (${LABELS.specApproved} is not set)`;
+  if (info.approvedBy !== 'human') return `${LABELS.specApproved} on issue #${number} was not set by a human (${info.approvedBy ?? 'unknown'})`;
+  if (info.openPr) return `issue #${number} already has an open pull request`;
+  return null;
+}
+
+/**
+ * A `factory.reconcile` repair (factory-reconcile.yml, write job) wakes one agent on an item it found stuck.
+ * reconcile.mjs computed the hop and round from the item's own markers; route checks them and passes them on.
+ * The round is never incremented: a repair continues the pull request's current fix round.
+ */
+function routeReconcile(p, ctx) {
+  const s = p.subject ?? {};
+  const hop = Number(p.hop);
+  const round = Number(p.round);
+  if (!Number.isInteger(hop) || hop < 1 || hop > MAX_HOPS) return { wake: [], ignore: `reconcile repair has hop ${p.hop}; the chain is halted` };
+  if (!Number.isInteger(round) || round < 0 || round > MAX_FIX_ROUNDS) return { wake: [], ignore: `reconcile repair has round ${p.round}; it is outside 0..${MAX_FIX_ROUNDS}` };
+  if (!ROSTER[p.wake]) return { wake: [], ignore: `reconcile repair names unknown agent ${p.wake}` };
+  const number = Number(s.number);
+  if (!Number.isInteger(number) || number < 1) return { wake: [], ignore: 'reconcile repair has no subject number' };
+  if (s.type === 'issue') {
+    const why = liveIssueRefusal(number, ctx.issue);
+    if (why) return { wake: [], ignore: why };
+    return { wake: [{ ...wake(p.wake, { type: 'issue', number }, { data: p }), hop, round }] };
+  }
+  if (s.type !== 'pr') return { wake: [], ignore: `reconcile repair has subject type ${s.type}` };
+  const why = livePrRefusal({ pr: number, head_ref: s.headRef, head_sha: s.headSha }, ctx.pr);
+  if (why) return { wake: [], ignore: why };
+  // The same gates review.changes applies to the live PR: an opt-out wins, and only factory/ branches or
+  // opted-in PRs get a repair. A repair wakes the PR's own implementer, the review-fixer or a reviewer, nothing else.
+  const info = ctx.pr;
+  if (info?.noAutofix) return { wake: [], ignore: `pull request is labelled ${LABELS.noAutofix}; a human addresses its review` };
+  const factoryBranch = isFactoryBranch(String(info?.headRef ?? ''));
+  if (!factoryBranch && info?.autofix !== true) return { wake: [], ignore: `reconcile repairs a pull request only for factory/ branches or when it is opted in (labelled ${LABELS.autofix})` };
+  const allowed = [...(factoryBranch && IMPLEMENTERS.includes(info.agent) ? [info.agent] : []), 'review-fixer', 'code-reviewer', 'originality-reviewer'];
+  if (!allowed.includes(p.wake)) return { wake: [], ignore: `reconcile repair may not wake ${p.wake} on pull request #${number}` };
+  const subject = { type: 'pr', number, headRef: s.headRef, headSha: s.headSha };
+  const fixer = [...Object.values(IMPLEMENTER_FOR), 'review-fixer'].includes(p.wake);
+  return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? []) }), hop, round }] };
+}
+
+/**
  * An issue comment that may be an amendment. Pure: it never wakes anyone. The caller resolves the author's
  * permission and the pin (both need the network) for a `candidate`.
  */
@@ -252,6 +308,11 @@ function routeComment(payload, sender) {
 export function route(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
   const sender = classifySender(payload.sender, env);
+  // The tracking issue holds the reconcile summary; its edits and comments must never wake an agent or loop.
+  const tracking = Number(env.FACTORY_RECONCILE_ISSUE);
+  if ((event === 'issues' || event === 'issue_comment') && Number.isInteger(tracking) && tracking > 0 && Number(payload.issue?.number) === tracking) {
+    return { wake: [], ignore: `issue #${tracking} is the reconcile tracking issue; it never wakes an agent` };
+  }
   if (event === 'issue_comment') return routeComment(payload, sender);
   if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app` };
 
@@ -294,6 +355,17 @@ export function route(event, payload, ctx = {}) {
   if (event === 'pull_request') {
     const pr = payload.pull_request;
     // A merged code change to the default branch may start the docs batch. Forks count: their code merges too.
+    // A human clears an external dependency by removing its label; the next unreal run then proceeds.
+    // The factory's own label removal (clearDependencyEffects) comes back as this event: its record is already
+    // `cleared`, so it is ignored, and the status and comment are not written twice.
+    if (payload.action === 'unlabeled' && payload.label?.name === LABELS.awaitingLore) {
+      if (ctx.record?.status === 'cleared') return { wake: [], ignore: 'label removal is the factory\'s own clear; the wait is already cleared' };
+      return { wake: [], clearDependency: { issue: pr.number, headSha: pr.head?.sha, reason: 'label removed by a human', pendingDescription: `Wait removed by a person (#${pr.number}); re-run Factory CI on this commit for the integrated checks` } };
+    }
+    // A closed PR, or one no longer touching a binary asset, drops its dependency with a note (see staleNote).
+    if (payload.action === 'closed' && !pr.merged && ctx.dependency?.set) {
+      return { wake: [], clearDependency: { issue: pr.number, headSha: pr.head?.sha, reason: 'pull request closed' } };
+    }
     if (payload.action === 'closed') {
       const defaultBranch = payload.repository?.default_branch ?? 'main';
       if (!pr.merged) return { wake: [], ignore: 'pull_request.closed without a merge wakes no one' };
@@ -321,12 +393,69 @@ export function route(event, payload, ctx = {}) {
 
   if (event === 'repository_dispatch') {
     const p = payload.client_payload ?? {};
+    if (payload.action === 'factory.reconcile') return routeReconcile(p, ctx);
     const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
+    if (payload.action === 'infra.retry') {
+      // The one automatic retry of an infrastructure failure (finalize.mjs): the same agent, the same hop and round,
+      // on another runner. It spends no hop and no fix round; cli.mjs keeps the hop and round it finds here.
+      const orig = p.wake && typeof p.wake === 'object' ? p.wake : {};
+      if (Number(p.infra_attempt) !== 2) return { wake: [], ignore: 'infra.retry must carry infra_attempt 2' };
+      if (!ROSTER[orig.agent]) return { wake: [], ignore: 'infra.retry names no known agent' };
+      if (!Number.isInteger(orig.hop) || orig.hop < 1 || orig.hop > MAX_HOPS) return { wake: [], ignore: 'infra.retry carries no valid hop' };
+      if (!Number.isInteger(orig.round ?? 0) || (orig.round ?? 0) < 0) return { wake: [], ignore: 'infra.retry carries no valid round' };
+      const exclude = typeof p.exclude_runner === 'string' && p.exclude_runner.length <= 60 ? p.exclude_runner : null;
+      // The wake may be minutes old: it is checked against the live pull request, as every other dispatch that names one.
+      // cli.mjs reads ctx.pr for infra.retry from this same subject (infraRetryPr). A missing read refuses.
+      const s = orig.subject;
+      if (s?.type === 'pr') {
+        const why = livePrRefusal({ pr: Number(s.number), head_ref: s.headRef, head_sha: s.headSha }, ctx.pr);
+        if (why) return { wake: [], ignore: why };
+      }
+      // The retry keeps the lane the failed wake had. nit-sweeper's Source/ group runs on Windows (wake()), and the
+      // roster's hosted lane must not overwrite that. The roster fills only what the payload does not carry.
+      const lane = orig.lane === 'windows' || orig.lane === 'hosted' ? orig.lane : ROSTER[orig.agent].lane;
+      const base = { ...orig };
+      delete base.runs_on;
+      const retry = { ...ROSTER[orig.agent], ...base, agent: orig.agent, lane, infra_attempt: 2, exclude_runner: exclude, event: 'infra.retry' };
+      return { wake: [lane === 'windows' ? { ...retry, runs_on: runsOn(orig.agent) } : retry] };
+    }
+    // The probe (cli dependency-probe) found the Lore workspace matches lore-manifest.json. No model runs.
+    if (payload.action === 'dependency.cleared') {
+      if (!p.pr) return { wake: [], ignore: 'dependency.cleared without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
+      if (!ctx.dependency?.set) return { wake: [], ignore: 'no dependency is set on this pull request' };
+      if (ctx.dependency.generic) return { wake: [], ignore: 'a generic wait clears only when its label is removed' };
+      return { wake: [], clearDependency: { issue: p.pr, headSha: p.head_sha, reason: String(p.reason ?? 'the Lore workspace matches lore-manifest.json').slice(0, 200) } };
+    }
     if (payload.action === 'build.failed') {
+      if (p.infra) return { wake: [], ignore: 'build.failed for an infrastructure failure: the runner is at fault, not the build' };
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p, ...hostedLane(ctx.files ?? []) })] };
+      // The probe cleared the wait in the run that failed (`dependency_cleared`): the stage did run, so its failure
+      // is diagnosed. The label may still be on until dependency.cleared is applied, so the wait is not read.
+      const dep = p.dependency_cleared === true ? undefined : ctx.dependency;
+      if (p.stage === 'unreal' && dep?.set) {
+        return { wake: [], ignore: `waiting on ${waitingText(dep, p.pr)}` };
+      }
+      // An unchanged failure (same checks, tests, errors, runtime files and dependency state) is not diagnosed again.
+      const fp = fingerprint({ check: `${p.stage}`, firstStep: p.stage, logTail: p.log_tail ?? '', changed: ctx.changedShas ?? [], dependency: dependencyKey(dep) });
+      // Only the newest diagnosis counts: the brief's rule is "unchanged since the last diagnosis". An A, B, A sequence
+      // diagnoses the second A, because the newest diagnosis is B.
+      const newest = (ctx.diagnoses ?? [])[0];
+      const seen = newest && newest.fingerprint === fp ? newest : null;
+      if (seen) return { wake: [], ignore: `same failure as diagnosis ${seen.commentId}`, sameFailure: { fingerprint: fp, diagnosis: seen, head: p.head_sha } };
+      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: { ...p, fingerprint: fp }, ...hostedLane(ctx.files ?? []) })] };
+    }
+    // The integrated Unreal stage reported its result for the head commit (report-unreal in factory-ci.yml). It
+    // sets the factory/unreal status: pending while a wait holds it, otherwise the run's own pass or failure.
+    if (payload.action === 'unreal.reported') {
+      if (!p.pr) return { wake: [], ignore: 'unreal.reported without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
+      if (!['waiting', 'passed', 'failed'].includes(p.outcome)) return { wake: [], ignore: `unreal outcome ${String(p.outcome)} sets no status` };
+      return { wake: [], unrealStatus: { outcome: p.outcome, issue: p.pr, waitingFor: String(p.waiting_for ?? '').slice(0, 200), headSha: p.head_sha } };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the

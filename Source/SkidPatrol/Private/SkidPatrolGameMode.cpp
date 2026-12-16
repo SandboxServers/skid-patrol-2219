@@ -11,6 +11,7 @@
 #include "SkidCourier.h"
 #include "SkidCourierRoute.h"
 #include "SkidGateMarker.h"
+#include "Capture/SkidCaptureSubsystem.h"
 #include "Engine/PlayerStartPIE.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerStart.h"
@@ -29,6 +30,20 @@ ASkidPatrolGameMode::ASkidPatrolGameMode()
 	bStartPlayersAsSpectators = false;
 }
 
+void ASkidPatrolGameMode::InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage)
+{
+	// The request's scheme is applied before any controller possesses a skid, so the first context is the right one.
+	Super::InitGame(MapName, Options, ErrorMessage);
+	if (USkidCaptureSubsystem* Capture = USkidCaptureSubsystem::Get(this))
+	{
+		ESkidCaptureScheme Scheme = ESkidCaptureScheme::Classic;
+		if (Capture->GetRequestedScheme(Scheme))
+		{
+			ForceControlScheme(Scheme == ESkidCaptureScheme::Modern ? ESkidControlScheme::Modern : ESkidControlScheme::Classic);
+		}
+	}
+}
+
 void ASkidPatrolGameMode::StartPlay()
 {
 	Super::StartPlay();
@@ -42,9 +57,30 @@ void ASkidPatrolGameMode::StartPlay()
 		{
 			UE_LOG(LogSkidGameMode, Error, TEXT("CourierRoute is set but the intercept did not start. Check the route asset."));
 		}
-		return;
 	}
-	SpawnPracticeDroneIfMissing();
+	else
+	{
+		SpawnPracticeDroneIfMissing();
+	}
+	// The capture hook scripts the controller on either kind of course.
+	if (USkidCaptureSubsystem* Capture = USkidCaptureSubsystem::Get(this))
+	{
+		Capture->AttachScriptedInput(GetWorld());
+	}
+}
+
+void ASkidPatrolGameMode::ForceControlScheme(ESkidControlScheme Scheme)
+{
+	bOverrideControlScheme = true;
+	ControlSchemeOverride = Scheme;
+}
+
+void ASkidPatrolGameMode::NotifyMissionEvent(FName EventName)
+{
+	if (USkidCaptureSubsystem* Capture = USkidCaptureSubsystem::Get(this))
+	{
+		Capture->NotifyCaptureEventName(EventName);
+	}
 }
 
 bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)

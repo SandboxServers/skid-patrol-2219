@@ -83,23 +83,118 @@ jobs:
     if: needs.scope.outputs.runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, windows, unreal-build]   # any build runner; the editor runner also carries this label
     timeout-minutes: 120
+    # Read-only. The probe reads the PR's labels and bot comments; nothing here writes to GitHub.
     permissions:
       contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      # Set when the runner failed Stage 0 or its preflight. report-failure then does not send build.failed (#93).
+      infra: ${{ steps.stage0.outputs.infra || steps.infra.outputs.infra }}
+      waiting: ${{ steps.dep.outputs.waiting }}
+      waiting_for: ${{ steps.dep.outputs.waiting_for }}
+      cleared: ${{ steps.dep.outputs.cleared }}
+      reason: ${{ steps.dep.outputs.reason }}
     defaults:
       run:
         shell: pwsh
     steps:
+      # Stage 0 of the runner check (#93): inline, before checkout, so no repository file runs yet. It checks the
+      # workspace is writable, git/node/pwsh are on PATH and the disk clears the 40 GB floor (matches
+      # DISK_FLOOR_WORKSPACE_GB in factory/lib/config.mjs). A failure stops the job here and sets the infra output.
+      - name: Stage 0 runner check
+        id: stage0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t0 = [DateTime]::UtcNow
+          $floorGb = 40
+          $ws = $env:GITHUB_WORKSPACE
+          $fails = [System.Collections.Generic.List[string]]::new()
+          function Test-Stage0([string]$Id, [bool]$Ok, [string]$Detail) {
+              $clean = ($Detail -replace '[\r\n]+', ' ').Trim()
+              Write-Output "CHECK $Id $(if ($Ok) { 'ok' } else { 'fail' }) $clean"
+              if (-not $Ok) { $fails.Add("${Id}: $clean") }
+          }
+          try {
+              New-Item -ItemType Directory -Force -Path $ws | Out-Null
+              $probe = Join-Path $ws (".stage0-probe-" + [guid]::NewGuid().ToString('N'))
+              try { [System.IO.File]::WriteAllText($probe, 'probe') } finally { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+              Test-Stage0 'workspace' $true "writable: $ws"
+          } catch { Test-Stage0 'workspace' $false "the workspace is not writable: $($_.Exception.Message)" }
+          $missing = @('git', 'node', 'pwsh') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) { Test-Stage0 'tools' $false "missing on PATH: $($missing -join ', ')" }
+          else { Test-Stage0 'tools' $true 'git, node and pwsh are on PATH' }
+          try {
+              $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $ws).Path)
+              $free = [math]::Floor((New-Object System.IO.DriveInfo $root).AvailableFreeSpace / 1GB)
+              Test-Stage0 'disk' ($free -ge $floorGb) "$free GB free on $root (floor $floorGb GB)"
+          } catch { Test-Stage0 'disk' $false "free space could not be read: $($_.Exception.Message)" }
+          $elapsed = ([DateTime]::UtcNow - $t0).TotalSeconds
+          if ($elapsed -gt 5) { Test-Stage0 'workspace' $false "Stage 0 took $([math]::Round($elapsed, 1)) s, past its 5 s budget" }
+          if ($fails.Count -gt 0) {
+              "infra=true" | Add-Content -Path $env:GITHUB_OUTPUT
+              "### Runner check failed before checkout: this runner is unhealthy, so the build did not run. CI does not retry it; re-run on a healthy runner. ($($fails[0]))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+              Write-Output "REASON: $($fails[0])"
+              exit 2
+          }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # While a PR waits on an external dependency (a binary asset not yet in the CI Lore workspace), the
+      # integrated checks below are skipped and the job says why. Source-only checks run in the harness job.
+      - id: dep
+        name: Dependency probe
+        if: github.event_name == 'pull_request'
+        run: node factory/cli.mjs dependency-probe --pr $env:PR
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+          SKID_LORE_WORKSPACE: ${{ vars.SKID_LORE_WORKSPACE }}
+          SKID_LORE_REVISIONS: ${{ vars.SKID_LORE_REVISIONS }}
+      - name: Waiting on a dependency
+        if: steps.dep.outputs.waiting == 'true'
+        run: Write-Output "::notice::Integrated Unreal checks skipped, waiting on $env:WAITING_FOR. Source-only checks ran in the harness job."
+        env:
+          WAITING_FOR: ${{ steps.dep.outputs.waiting_for }}
+      # Stage 1 runner health before any compile (#93). Read-only; run-preflight.ps1 stops a hang at 60 s. No editor
+      # or agent checks run here (no -EditorJob or -AgentJob). Pinned to the commit the event named. A failure
+      # stops the job here: CI does not retry it. It runs after the dependency probe, and not at all while a PR waits:
+      # the wait is the probe's (a PR's Lore submit is #62's), so a waiting PR's runner is not failed for it. Nothing
+      # compiles on a waiting run.
+      - name: Preflight (runner health)
+        id: preflight
+        if: steps.dep.outputs.waiting != 'true'
+        continue-on-error: true
+        run: |
+          $p = @{ OutFile = 'ci-preflight.txt'; WorkRoot = $env:GITHUB_WORKSPACE; ExpectedSha = $env:HEAD_SHA }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
+          exit $LASTEXITCODE
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ github.sha }}
+      - id: infra
+        name: Classify a failed preflight
+        if: steps.preflight.outcome == 'failure'
+        run: |
+          node factory/cli.mjs infra --text ci-preflight.txt --out ci-infra
+          "infra=true" | Add-Content -Path $env:GITHUB_OUTPUT
+          "### Runner preflight failed: this runner is unhealthy, so the build did not run. CI does not retry it; re-run on a healthy runner." | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          exit 2
       - name: Lore content
+        if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
       - name: Compile Win64
+        if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/unreal/build.ps1 *>&1 | Tee-Object -FilePath ci-build-win64.log
       # LINUX_MULTIARCH_ROOT is the runner machine's variable, which a workflow `if:` cannot see (the env
       # context holds only what the workflow sets), so the check runs in the shell. Set the repository
       # variable SKID_REQUIRE_LINUX=1 to make a missing toolchain fail the run instead of skipping.
       - name: Compile Linux
+        if: steps.dep.outputs.waiting != 'true'
         run: |
           if (-not $env:LINUX_MULTIARCH_ROOT) {
             if ($env:SKID_REQUIRE_LINUX -eq '1') { Write-Error 'Linux build required (SKID_REQUIRE_LINUX=1), but LINUX_MULTIARCH_ROOT is not set on this runner. Install the UE Linux cross-compile toolchain and restart the runner service.'; exit 1 }
@@ -110,13 +205,16 @@ jobs:
         env:
           SKID_REQUIRE_LINUX: ${{ vars.SKID_REQUIRE_LINUX }}
       - name: Automation tests
+        if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/unreal/test.ps1 *>&1 | Tee-Object -FilePath ci-test.log
       - name: Keep logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: ci-logs
-          path: ci-*.log
+          path: |
+            ci-*.log
+            ci-preflight.txt
           retention-days: 7
 
   report-failure:
@@ -147,19 +245,108 @@ jobs:
         with:
           app-id: ${{ vars.FACTORY_APP_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      # A failed log that carries an infrastructure signature (a locked DLL, a broken checkout) names a runner
+      # problem, not a build problem. The same classifier the preflight uses reads each log (#93). Exit 2 means a
+      # match; any other non-zero exit is a classifier crash, which must not hide a real build failure.
+      - name: Classify the failed logs
+        id: classify
+        run: |
+          for f in logs/*.log; do
+            [ -f "$f" ] || continue
+            rc=0
+            node factory/cli.mjs infra --log "$f" --out "$RUNNER_TEMP/ci-infra" || rc=$?
+            if [ "$rc" -eq 2 ]; then
+              echo "infra=true" >> "$GITHUB_OUTPUT"
+              echo "### A failed log matches an infrastructure signature, so build-doctor was not woken. Re-run on a healthy runner." >> "$GITHUB_STEP_SUMMARY"
+              break
+            elif [ "$rc" -ne 0 ]; then
+              echo "::warning::the log classifier failed (exit $rc); the failure is treated as a build failure"
+            fi
+          done
+      # An infrastructure failure is not a build failure: no agent is woken to fix code (#93). Only the unreal stage is
+      # gated on the infra flags: a real harness failure is a code failure and always reaches build-doctor, even when
+      # the unreal runner failed its preflight (the harness job runs on ubuntu and has no runner check).
       - name: Dispatch build.failed
-        if: steps.app.outputs.token != ''
+        if: steps.app.outputs.token != '' && (needs.harness.result == 'failure' || (needs.unreal.outputs.infra != 'true' && steps.classify.outputs.infra != 'true'))
         run: |
           STAGE=$([ "$HARNESS" = failure ] && echo harness || echo unreal)
           TAIL=$(cat logs/*.log 2>/dev/null | tail -c 6000 || true)
-          PAYLOAD=$(jq -n --arg stage "$STAGE" --arg tail "$TAIL" --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" --argjson pr "$PR" --arg run "$RUN_URL" \
-            '{pr:$pr, head_ref:$ref, head_sha:$sha, stage:$stage, log_tail:$tail, run_url:$run}')
+          # The probe may have cleared the wait in the run that failed; routing then reads the wait as cleared.
+          DEP_CLEARED=$([ "$CLEARED" = true ] && echo true || echo false)
+          PAYLOAD=$(jq -n --arg stage "$STAGE" --arg tail "$TAIL" --arg ref "$HEAD_REF" --arg sha "$HEAD_SHA" --argjson pr "$PR" --arg run "$RUN_URL" --argjson cleared "$DEP_CLEARED" \
+            '{pr:$pr, head_ref:$ref, head_sha:$sha, stage:$stage, log_tail:$tail, run_url:$run, dependency_cleared:$cleared}')
           node factory/cli.mjs dispatch --type build.failed --payload "$PAYLOAD" --thread "$PR" --actor "$ACTOR"
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           HARNESS: ${{ needs.harness.result }}
+          CLEARED: ${{ needs.unreal.outputs.cleared }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           ACTOR: ${{ github.actor }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  # Reports the integrated Unreal stage for this head commit. It runs after `unreal` whatever that job's result, so
+  # a failure after a probe clear still reports. The App token is used only here, never in the self-hosted build job.
+  #  - the probe cleared a wait (the CI Lore workspace matches lore-manifest.json): dependency.cleared removes the
+  #    label and records the clear. It sets no status; this run's own result does (below).
+  #  - unreal.reported sets factory/unreal for the head: pending while a wait holds, else this run's pass or failure.
+  # A skipped unreal job (no runtime change, or a fork) reports nothing.
+  report-unreal:
+    needs: unreal
+    if: always() && github.event_name == 'pull_request' && needs.unreal.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted dispatch code, not the PR's
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - id: outcome
+        name: Outcome of the integrated stage
+        run: |
+          if [ "$UNREAL" = success ] && [ "$WAITING" = true ]; then o=waiting
+          elif [ "$UNREAL" = success ]; then o=passed
+          elif [ "$UNREAL" = failure ]; then o=failed
+          else o=none; fi
+          echo "outcome=$o" >> "$GITHUB_OUTPUT"
+        env:
+          UNREAL: ${{ needs.unreal.result }}
+          WAITING: ${{ needs.unreal.outputs.waiting }}
+      - name: Dispatch dependency.cleared
+        if: steps.app.outputs.token != '' && needs.unreal.outputs.cleared == 'true'
+        run: |
+          PAYLOAD=$(jq -n --argjson pr "$PR" --arg sha "$HEAD_SHA" --arg reason "$REASON" \
+            '{pr:$pr, head_sha:$sha, reason:$reason}')
+          node factory/cli.mjs dispatch --type dependency.cleared --payload "$PAYLOAD" --thread "$PR" --actor "$ACTOR"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REASON: ${{ needs.unreal.outputs.reason }}
+          ACTOR: ${{ github.actor }}
+      - name: Dispatch unreal.reported
+        if: steps.app.outputs.token != '' && steps.outcome.outputs.outcome != 'none'
+        run: |
+          PAYLOAD=$(jq -n --argjson pr "$PR" --arg sha "$HEAD_SHA" --arg outcome "$OUTCOME" --arg waiting "$WAITING_FOR" --arg run "$RUN_URL" \
+            '{pr:$pr, head_sha:$sha, outcome:$outcome, waiting_for:$waiting, run_url:$run}')
+          node factory/cli.mjs dispatch --type unreal.reported --payload "$PAYLOAD" --thread "$PR" --actor "$ACTOR"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OUTCOME: ${{ steps.outcome.outputs.outcome }}
+          WAITING_FOR: ${{ needs.unreal.outputs.waiting_for }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ACTOR: ${{ github.actor }}

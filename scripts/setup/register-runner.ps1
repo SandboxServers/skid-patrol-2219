@@ -67,7 +67,8 @@ if ((Test-Path (Join-Path $Dir '.runner')) -and -not $Replace) {
 
     $labels = if ($Role -eq 'build') { 'windows,unreal-build' } else { 'windows,unreal-editor,unreal-build' + $(if ($Slot -eq 1) { ',unreal' } else { '' }) }
     $envLines = @()
-    if ($Role -eq 'editor') { $envLines += "SKID_MCP_PORT=$(8000 + $Slot)" }
+    # The slot is recorded for the scorecard's runner health (#93). A build runner has no slot: -Slot means nothing there.
+    if ($Role -eq 'editor') { $envLines += "SKID_MCP_PORT=$(8000 + $Slot)"; $envLines += "SKID_RUNNER_SLOT=$Slot" }
     # A runner reads only its own .env, not the shell it was started from, so CI jobs would otherwise miss the Lore workspace.
     $lore = [Environment]::GetEnvironmentVariable('SKID_LORE_WORKSPACE', 'User')
     if ($lore) { $envLines += "SKID_LORE_WORKSPACE=$lore" }

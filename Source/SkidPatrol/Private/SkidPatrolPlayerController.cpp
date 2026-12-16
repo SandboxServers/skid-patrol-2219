@@ -268,6 +268,10 @@ USkidCombatComponent* ASkidPatrolPlayerController::GetCombat() const
 
 void ASkidPatrolPlayerController::OnFirePressed()
 {
+	if (IsScriptedInput())
+	{
+		return;
+	}
 	if (USkidCombatComponent* Combat = GetCombat())
 	{
 		Combat->LatchFireTap();
@@ -312,6 +316,12 @@ void ASkidPatrolPlayerController::ApplyContextFor(ESkidControlScheme Scheme)
 
 void ASkidPatrolPlayerController::SetControlScheme(ESkidControlScheme NewScheme)
 {
+	// A scripted run keeps the scheme it started with; no runtime choice can change it.
+	if (IsScriptedInput())
+	{
+		return;
+	}
+
 	// The choice is always stored, so it applies at possession even when stored before the input exists.
 	RuntimeScheme = NewScheme;
 	if (!bInputBuilt || (bContextApplied && NewScheme == AppliedScheme))
@@ -338,6 +348,10 @@ void ASkidPatrolPlayerController::ToggleControlScheme()
 
 void ASkidPatrolPlayerController::OnToggleSchemePressed()
 {
+	if (IsScriptedInput())
+	{
+		return;
+	}
 	ToggleControlScheme();
 }
 
@@ -411,7 +425,49 @@ void ASkidPatrolPlayerController::PlayerTick(float DeltaTime)
 	{
 		Run->AdvanceRealSeconds(DeltaTime);
 	}
+
+	if (ScriptedSource)
+	{
+		// The scripted frame replaces the devices. A tick with no frame is neutral: nothing held, no reset.
+		FSkidFrameInput Frame;
+		if (!ScriptedSource(Frame))
+		{
+			Frame = FSkidFrameInput();
+		}
+
+		// The device fire action latches a tap on press; a scripted press latches on its rising edge.
+		if (Frame.bFire && !bScriptedFirePrev)
+		{
+			if (USkidCombatComponent* Combat = GetCombat())
+			{
+				Combat->LatchFireTap();
+			}
+		}
+		bScriptedFirePrev = Frame.bFire;
+
+		ApplyFrameInput(Frame);
+		return;
+	}
+
+	bScriptedFirePrev = false;
 	ApplyFrameInput(SampleFrameInput());
+}
+
+void ASkidPatrolPlayerController::SetScriptedInputSource(FScriptedInputSource Source)
+{
+	ScriptedSource = MoveTemp(Source);
+	bScriptedFirePrev = false;
+}
+
+void ASkidPatrolPlayerController::ClearScriptedInputSource()
+{
+	ScriptedSource = nullptr;
+	bScriptedFirePrev = false;
+}
+
+bool ASkidPatrolPlayerController::IsScriptedInput() const
+{
+	return static_cast<bool>(ScriptedSource);
 }
 
 void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& Sampled)
@@ -422,6 +478,19 @@ void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& Sampled
 		return;
 	}
 	const FSkidFrameInput In = bGameplayInputLocked ? LockedInput(Sampled) : Sampled;
+
+	// A scripted reset takes the same path as the reset action, before the rest of the frame applies.
+	if (In.bReset)
+	{
+		if (USkidInterceptRun* Run = GetActiveRun())
+		{
+			Run->RequestRestart();
+		}
+		else
+		{
+			DoReset();
+		}
+	}
 
 	if (GetActiveScheme() == ESkidControlScheme::Modern)
 	{
@@ -513,6 +582,10 @@ USkidInterceptRun* ASkidPatrolPlayerController::GetActiveRun() const
 
 void ASkidPatrolPlayerController::OnResetPressed()
 {
+	if (IsScriptedInput())
+	{
+		return;
+	}
 	// With a run, the run owns retry: it resets the skid, courier and objective together, and it is refused during the
 	// lockout. An in-place reset here would move the skid during the lockout and skip the courier reset, so it is not used.
 	if (USkidInterceptRun* Run = GetActiveRun())
@@ -520,6 +593,11 @@ void ASkidPatrolPlayerController::OnResetPressed()
 		Run->RequestRestart();
 		return;
 	}
+	DoReset();
+}
+
+void ASkidPatrolPlayerController::DoReset()
+{
 	if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
 	{
 		Skid->RequestReset();
@@ -532,6 +610,10 @@ void ASkidPatrolPlayerController::OnResetPressed()
 
 void ASkidPatrolPlayerController::OnQuitPressed()
 {
+	if (IsScriptedInput())
+	{
+		return;
+	}
 	ConsoleCommand(TEXT("quit"));
 }
 

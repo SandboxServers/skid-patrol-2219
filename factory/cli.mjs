@@ -11,6 +11,7 @@
 //   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
+//   node factory/cli.mjs reconcile --mode scan|write [--dir out/reconcile]   find stuck work; write repairs (factory-reconcile.yml)
 //   node factory/cli.mjs labels                        sync factory labels to the repository
 //   node factory/cli.mjs --commands                    print the subcommand names, one per line (the finalize step asks the default branch's copy)
 
@@ -19,6 +20,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { diagnosesOf } from './lib/fingerprint.mjs';
+import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
@@ -31,8 +34,10 @@ import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify
 import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
-import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
+import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
+import { readSnapshot } from './lib/reconcile-gh.mjs';
+import { reconcile, renderTracking, scanNote, trackingSignature } from './lib/reconcile.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
@@ -45,6 +50,7 @@ import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
+import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -79,8 +85,22 @@ const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wa
 // The PR a dispatch wakes an agent on. build-doctor needs the file list too (it picks hosted or Windows from it),
 // so build.failed counts as well as review.changes.
 export function dispatchPrNumber(event, payload) {
+  if (event === 'repository_dispatch' && payload.action === 'factory.reconcile') {
+    const s = payload.client_payload?.subject;
+    return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
+  }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+}
+
+/**
+ * The pull request an infra.retry re-runs: the subject of the wake it carries. routes.mjs checks that PR against the
+ * live pull request (livePrRefusal), so the route job reads it live too. Undefined when the wake is not about a PR.
+ */
+export function infraRetryPr(p) {
+  const s = p?.wake?.subject;
+  const n = Number(s?.number);
+  return s?.type === 'pr' && Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
 /**
@@ -202,6 +222,33 @@ export async function docsFacts(gh, now = new Date()) {
   }
 }
 
+function runUrlOf() {
+  return process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+}
+
+// Live reads for a PR's external dependency and its earlier diagnoses. Only factory-signed comments count.
+async function prDependencyContext(gh, number) {
+  const issue = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+  const bot = factoryBotLogin();
+  const comments = (await gh.paged(`/repos/{repo}/issues/${number}/comments`)).map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, body: c.body ?? '' }));
+  const diagnoses = diagnosesOf(comments, bot);
+  // The newest bot record is read even when the label is gone: a person who removed the label still needs it cleared.
+  const record = latestDependencyRecord(comments, { bot });
+  return { dependency: dependencyState({ labels: issue.labels ?? [], comments, bot }), record, diagnoses, changedShas: await prFileShas(gh, number) };
+}
+
+// One "Same failure" comment per fingerprint, edited in place with the count of repeats.
+async function sameFailureComment(gh, issue, sf) {
+  const bot = factoryBotLogin();
+  const tag = `<!-- skid-factory:same-failure fp=${sf.fingerprint} -->`;
+  const existing = (await gh.paged(`/repos/{repo}/issues/${issue}/comments`)).find((c) => c.user?.login === bot && (c.body ?? '').includes(tag));
+  const seen = existing ? Number((existing.body.match(/seen (\d+) times/) ?? [0, 1])[1]) + 1 : 2;
+  const link = `https://github.com/${process.env.GITHUB_REPOSITORY ?? ''}/issues/${issue}#issuecomment-${sf.diagnosis.commentId}`;
+  const body = `Same failure as [the earlier diagnosis](${link}) (seen ${seen} times, latest at ${String(sf.head ?? '').slice(0, 12)}). No build doctor run: nothing that matters has changed.\n\n${tag}`;
+  summary(`Same failure as diagnosis ${sf.diagnosis.commentId} on #${issue}; no build doctor run.`);
+  await execute(gh, [existing ? { op: 'updateComment', id: existing.id, body } : { op: 'comment', issue, body }]);
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
@@ -221,8 +268,14 @@ async function cmdRoute(a) {
   const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
-  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
-    ? await prInfo(gh, payload.client_payload.pr) : undefined;
+  const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
+    : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
+    : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
+  // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
+  const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
+    ? Number(payload.client_payload.subject.number) : undefined;
+  const issue = gh && Number.isInteger(liveIssue) ? await issueInfo(gh, liveIssue) : undefined;
   // verify is skipped for docs-only or story-only changes, and for pull requests that close no pinned issue.
   const pinned = event === 'repository_dispatch' && payload.action === 'verify.requested' && gh && Number.isInteger(payload.client_payload?.pr)
     ? (await specForPr(gh, payload.client_payload.pr).catch((e) => { console.error(`could not read the contract of #${payload.client_payload.pr}: ${e.message}`); return { pinned: false }; })).pinned : undefined;
@@ -237,9 +290,30 @@ async function cmdRoute(a) {
   const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
   // The docs batch's facts are read only when a docs decision can follow (see needsDocsFacts); offline, none are read.
   const docs = gh && needsDocsFacts(event, payload) ? await docsFacts(gh) : undefined;
-  const decision = route(event, payload, { files, pr, spec, pinned, amend, nits, docs });
+  // A PR's dependency and earlier diagnoses are read live only where a route can act on them.
+  const depPr = event === 'pull_request' && ['unlabeled', 'closed'].includes(payload.action) ? prNumber
+    : (event === 'repository_dispatch' && ['build.failed', 'dependency.cleared'].includes(payload.action) ? dispatchPr : undefined);
+  const depCtx = depPr && gh ? await prDependencyContext(gh, depPr) : {};
+  const decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, ...depCtx });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
+  if (decision.clearDependency && gh) {
+    const d = decision.clearDependency;
+    // The live wait when the label is still on; otherwise the newest bot record (a label removed by a person).
+    const rec = depCtx.record;
+    const state = depCtx.dependency?.set ? depCtx.dependency : { set: false, generic: false, kind: rec?.kind ?? 'lore', waitingFor: rec?.waiting_for ?? '', whoActs: rec?.who_acts ?? '', assets: rec?.assets ?? [], revision: rec?.revision ?? null, commentId: rec?.status === 'waiting' ? rec.commentId : null, head: rec?.head ?? null, setAt: rec?.set_at ?? null };
+    // A person's removal leaves factory/unreal pending until a Factory CI run on this commit reports. A probe clear
+    // needs no re-run: the run that probed it runs the integrated checks and reports them itself.
+    const note = d.pendingDescription
+      ? `Dependency cleared: ${d.reason}. Re-run Factory CI on this commit to run the integrated checks; \`factory/unreal\` stays pending until it does.`
+      : `Dependency cleared: ${d.reason}. The integrated checks ran in the Factory CI run that found it clear.`;
+    await execute(gh, clearDependencyEffects({ issue: d.issue, state, note, headSha: d.headSha, runUrl: runUrlOf(), pendingDescription: d.pendingDescription ?? null }));
+  }
+  if (decision.unrealStatus && gh) {
+    const fx = unrealStatusFor({ ...decision.unrealStatus, runUrl: runUrlOf() });
+    if (fx) await execute(gh, [fx]);
+  }
+  if (decision.sameFailure && gh && threadNumber) await sameFailureComment(gh, threadNumber, decision.sameFailure);
 
   if (decision.gateViolation) {
     summary(`Gate violation: ${decision.gateViolation}`);
@@ -282,12 +356,17 @@ async function cmdRoute(a) {
   // A blocking review starts a fix round: the round count goes up and the hop count restarts at 1, so a
   // PR is capped at MAX_FIX_ROUNDS rounds rather than at five steps in all.
   const isFix = event === 'repository_dispatch' && payload.action === 'review.changes';
+  // A reconcile repair carries the hop and round its item's markers gave it (reconcile.mjs); route checks them.
+  const isReconcile = event === 'repository_dispatch' && payload.action === 'factory.reconcile';
   const rawRound = event === 'repository_dispatch' ? Number(payload.client_payload?.round ?? 0) : undefined;
   // A malformed round (NaN, negative, fractional) counts as 0 rather than poisoning the cap.
   const dispatchRound = rawRound === undefined ? undefined : Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : 0;
   const inRound = senderIsHuman ? 0 : dispatchRound ?? (threadNumber && gh ? latestRound(texts.length ? texts : await threadTexts(gh, threadNumber)) : 0);
-  const round = isFix ? inRound + 1 : inRound;
-  const hop = isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
+  // An infra.retry keeps the hop and round of the run it retries (routes.mjs validated them): it spends neither.
+  const isInfraRetry = event === 'repository_dispatch' && payload.action === 'infra.retry';
+  const retryWake = isInfraRetry ? payload.client_payload?.wake ?? {} : null;
+  const round = isReconcile ? Number(payload.client_payload?.round) : isFix ? inRound + 1 : isInfraRetry ? Number(retryWake.round ?? 0) : inRound;
+  const hop = isReconcile ? Number(payload.client_payload?.hop) : isFix ? 1 : isInfraRetry ? Number(retryWake.hop) : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
 
   if (hop === null) {
     const msg = `Factory halted: this chain has run ${MAX_HOPS} agent steps without a human. Remove \`${LABELS.halted}\` and act to restart it.`;
@@ -408,6 +487,29 @@ export async function routeComment(gh, payload, decision) {
   if (note) await execute(gh, [note]);
   const outcome = note ? 'notice posted' : `nothing to post (${accepted ? 'accepted' : ign.reason})`;
   summary(`Amendment ${who} checked (${seen}): ${accepted ? 'accepted' : `ignored: ${ign.reason}`}; ${outcome}.`);
+}
+
+/**
+ * The live state a reconcile repair on an issue is checked against: open, halted, approved, who last set
+ * spec:approved (a human or a bot), and whether an open pull request already closes it. Undefined when it
+ * cannot be read, which refuses the repair.
+ */
+async function issueInfo(gh, number) {
+  try {
+    const i = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+    if (i.pull_request) return { pull: true };
+    const labels = (i.labels ?? []).map((l) => l.name);
+    const events = await gh.paged(`/repos/{repo}/issues/${number}/events`);
+    const approval = events.filter((e) => e.event === 'labeled' && e.label?.name === LABELS.specApproved).pop();
+    const prs = await gh.paged('/repos/{repo}/pulls?state=open');
+    return {
+      open: i.state === 'open',
+      halted: labels.includes(LABELS.halted),
+      approved: labels.includes(LABELS.specApproved),
+      approvedBy: approval ? (classifySender(approval.actor) === 'human' ? 'human' : (approval.actor?.login ?? null)) : null,
+      openPr: prs.some((p) => linkedIssueNumber(p.body, p.head?.ref) === number),
+    };
+  } catch (e) { console.error(`could not read issue #${number}: ${e.message}`); return undefined; }
 }
 
 /** Who opened a PR (the first hop marker in its body names the agent), and its state. */
@@ -624,7 +726,10 @@ export async function cmdRun(a, { gh: given } = {}) {
     amendments = { pinned: false, list: found.amendments.map(({ id, author, body }) => ({ id, author, body })) };
     summary(`${found.amendments.length} amendment(s) to fold in; ${found.ignored.length} ignored.`);
   }
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads });
+  // Reviewers and the test-engineer are told a known external wait (and not to report it as a defect).
+  const dependency = (agent === 'code-reviewer' || agent === 'test-engineer') && gh && w.subject?.number
+    ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -843,6 +948,12 @@ async function executeRecording(gh, effects, outDir, subject) {
   const landed = [];
   try {
     const out = await execute(gh, effects, { onEffect: (e) => landed.push(e.op) });
+    // A pull request opened already awaiting Lore gets its dependency comment now that its number exists.
+    for (const e of effects) {
+      if (e.op !== 'createPr' || !e.dependency || !e.result?.number) continue;
+      const existing = await prDependencyContext(gh, e.result.number);
+      await execute(gh, setDependencyEffects({ issue: e.result.number, record: e.dependency, existingCommentId: existing.dependency.commentId ?? null, headSha: e.result.head?.sha ?? null, runUrl: runUrlOf() }));
+    }
     mergeRunJson(outDir, appliedFields(effects, landed, false));
     return out;
   } catch (e) {
@@ -944,7 +1055,9 @@ export async function cmdApply(a, { gh: given } = {}) {
   const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
   // The docs batch opens its pull request only when none is open: read that now, unknown means refuse (see planEffects).
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr });
+  // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
+  const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
@@ -1175,6 +1288,98 @@ function cmdScope(a) {
   console.log(`scope: ${files.length} changed file(s); runtime=${runtime}`);
 }
 
+/**
+ * `reconcile --mode scan|write`: find stuck factory work and plan the repairs. No model call.
+ * scan: reads GitHub with the read-only token, plans, and writes findings.json, repairs.json and tracking.json
+ *       to the directory (default out/reconcile) plus the job summary. It writes nothing to GitHub.
+ * write: with the App token, executes the planned repairs and the summary edit. It reads only that directory.
+ * The summary comment is edited only when its signature changes; a repair that throws is reported and fails the job.
+ */
+async function cmdReconcile(a) {
+  const dir = resolve(String(a.dir ?? join(ROOT, 'out', 'reconcile')));
+  mkdirSync(dir, { recursive: true });
+  if (a.mode === 'scan') return reconcileScan(dir);
+  if (a.mode === 'write') return reconcileWrite(dir);
+  throw new Error('reconcile needs --mode scan or --mode write');
+}
+
+async function reconcileScan(dir) {
+  const now = Date.now();
+  const snapshot = await readSnapshot(client(), { env: process.env, root: ROOT, now });
+  const plan = reconcile(snapshot, now);
+  const prev = snapshot.tracking?.body ?? null;
+  const { sig, body } = renderTracking({ findings: plan.findings, repairs: plan.repairs, prev, now });
+  const changed = trackingSignature(prev) !== sig;
+  writeFileSync(join(dir, 'findings.json'), JSON.stringify(plan.findings, null, 2));
+  writeFileSync(join(dir, 'repairs.json'), JSON.stringify(plan.repairs, null, 2));
+  writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: snapshot.trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig }, null, 2));
+  summary(`${body}\n\n${scanNote({ trackingIssue: snapshot.trackingIssue, changed })}`);
+  console.log(`reconcile: ${plan.findings.length} finding(s), ${plan.repairs.length} repair(s), summary ${changed ? 'changed' : 'unchanged'}`);
+}
+
+async function reconcileWrite(dir) {
+  const repairs = JSON.parse(readFileSync(join(dir, 'repairs.json'), 'utf8'));
+  const tracking = JSON.parse(readFileSync(join(dir, 'tracking.json'), 'utf8'));
+  const gh = client();
+  const failed = [];
+  for (const r of repairs) {
+    try {
+      await execute(gh, [r.effect]);
+    } catch (e) {
+      // The attempt stays recorded in the summary, so the guard counts it: a failed write is not retried at once.
+      failed.push(`${r.key}: ${e.message}`);
+      console.error(`reconcile repair ${r.key} failed: ${e.message}`);
+    }
+  }
+  if (tracking.changed && tracking.issue) {
+    const body = `${tracking.body}\n${marker(0, 'reconcile', 0)}`;
+    const effect = tracking.id ? { op: 'updateComment', id: tracking.id, body } : { op: 'comment', issue: tracking.issue, body };
+    await execute(gh, [effect]);
+  }
+  summary(`Reconcile wrote ${repairs.length - failed.length}/${repairs.length} repair(s)${failed.length ? `; failed: ${failed.join('; ')}` : ''}.`);
+  if (failed.length) throw new Error(`${failed.length} reconcile repair(s) failed`);
+}
+
+/**
+ * `dependency-probe --pr N`: the read-only check the unreal job runs before it compiles. It reads the PR's
+ * dependency (labels and bot comments), its changed files, lore-manifest.json and the CI Lore workspace
+ * (SKID_LORE_WORKSPACE). It writes no labels, comments or statuses; the dispatch job records a clear.
+ * Outputs: `waiting` (skip the integrated checks), `cleared` (the wait clears now), `reason`, `waiting_for`.
+ * SKID_LORE_REVISIONS (comma-separated) lists the revisions the workspace reports present. Without it the
+ * revision check fails closed: a Lore wait then clears only by a person removing the label (open question 5, #63).
+ */
+async function cmdDependencyProbe(a) {
+  const number = Number(a.pr ?? process.env.PR_NUMBER);
+  const out = (waiting, cleared, reason, waitingFor = '') => {
+    const clean = (s) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+    setOutput('waiting', String(waiting));
+    setOutput('cleared', String(cleared));
+    setOutput('reason', clean(reason));
+    setOutput('waiting_for', clean(waitingFor));
+    console.log(`dependency: ${cleared ? 'cleared' : waiting ? 'waiting' : 'none'}${reason ? `: ${reason}` : ''}`);
+  };
+  if (!Number.isInteger(number)) return out(false, false, 'no pull request');
+  const gh = client();
+  const { dependency: dep, changedShas } = await prDependencyContext(gh, number);
+  if (!dep.set) return out(false, false, 'no dependency is set');
+  const changedPaths = changedShas.map((f) => f.path);
+  const stale = staleNote(dep, changedPaths);
+  if (stale) return out(false, true, stale);
+  if (dep.generic) return out(true, false, 'a label with no dependency record; a person removes it to clear', dep.waitingFor);
+  const manifestPath = join(ROOT, 'lore-manifest.json');
+  const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : null;
+  const workspace = process.env.SKID_LORE_WORKSPACE ? String(process.env.SKID_LORE_WORKSPACE) : '';
+  const present = new Set(String(process.env.SKID_LORE_REVISIONS ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+  const probe = probeLore({
+    manifest,
+    changedPaths,
+    readFile: (p) => (workspace && existsSync(join(workspace, p)) ? readFileSync(join(workspace, p)) : null),
+    sha256: (bytes) => createHash('sha256').update(bytes).digest('hex'),
+    revisionPresent: (r) => present.has(r),
+  });
+  return out(!probe.clear, probe.clear, probe.reason, dep.waitingFor);
+}
+
 async function cmdLabels() {
   const gh = client();
   const existing = new Map((await gh.paged('/repos/{repo}/labels')).map((l) => [l.name, l]));
@@ -1368,7 +1573,55 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+/**
+ * `infra`: classify a preflight output file into out/infra.json (the class, check, runner, slot, attempt and the
+ * retry decision). Exit 0 when healthy (no infra.json is written), 2 when a check failed, so the workflow can stop.
+ * `--cleaned-from FILE` is the first preflight's output, given when the re-check passed after a guarded clean: the
+ * healthy runner is then stamped `recovery: cleaned` (only for a workspace_corrupt first failure), and no retry runs.
+ * `--log FILE` classifies a failed job's log instead of a preflight: exit 2 when the log carries an infrastructure
+ * signature (a locked DLL, a broken checkout), so CI does not send build.failed for it (#93). It writes nothing
+ * for a log that matches no signature, and never stamps a runner.
+ * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--slot ID] [--attempt 1] [--out out]
+ *        cli.mjs infra --log logs/ci-build-win64.log [--out out]
+ */
+async function cmdInfra(a) {
+  const logMode = a.log !== undefined;
+  const textFile = String(logMode ? a.log : (a.text ?? ''));
+  const text = textFile && existsSync(textFile) ? readFileSync(textFile, 'utf8') : '';
+  const outDir = String(a.out ?? 'out');
+  // The slot is resolved once, here, so the failure path and the healthy stamp read the same value (#93).
+  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
+  if (logMode) {
+    const hit = classifyText(text, ctx);
+    if (!hit) { console.log('infra: no infrastructure signature in the log'); return; }
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'infra.json'), JSON.stringify(hit, null, 2));
+    console.log(`infra: log matches ${hit.class} (${hit.check ?? 'no check'})`);
+    process.exitCode = 2;
+    return;
+  }
+  const cls = classifyPreflight(text, ctx);
+  mkdirSync(outDir, { recursive: true });
+  if (!cls) {
+    // Healthy: record which runner passed, so finalize stamps this run with it (runner, slot, attempt). A pass after
+    // the guarded clean is a recovery that worked: the same runner ran the job, so nothing is retried (#93).
+    const slot = ctx.slot;
+    let recovery = null;
+    if (a['cleaned-from'] && existsSync(String(a['cleaned-from']))) {
+      const first = classifyPreflight(readFileSync(String(a['cleaned-from']), 'utf8'), ctx);
+      if (first?.class === 'workspace_corrupt') recovery = 'cleaned';
+    }
+    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, slot, infra_attempt: ctx.infraAttempt, ok: true, recovery }, null, 2));
+    if (recovery) console.log('infra: preflight healthy after the clean (recovery: cleaned)');
+    console.log('infra: preflight healthy');
+    return;
+  }
+  writeFileSync(join(outDir, 'infra.json'), JSON.stringify(cls, null, 2));
+  console.log(`infra: ${cls.class} (${cls.check ?? 'no check'}), recovery ${cls.recovery}`);
+  process.exitCode = 2;
+}
+
+export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

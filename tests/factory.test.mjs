@@ -14,7 +14,7 @@ import { findSpec, pinComment, latestPin, resolveContract, sha256 } from '../fac
 import { stripUnknown } from '../factory/lib/validate.mjs';
 import { mkdtempSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { MAX_HOPS, LABELS, factoryBotLogin } from '../factory/lib/config.mjs';
+import { MAX_HOPS, MAX_FIX_ROUNDS, LABELS, factoryBotLogin } from '../factory/lib/config.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const env = { FACTORY_BOT_LOGIN: 'skid-factory[bot]' };
@@ -120,6 +120,98 @@ test('dispatch, workflow_run and tag routing', () => {
   }
   const tag = route('push', { ref: 'refs/tags/v0.1.0', sender: human }, { env });
   assert.deepEqual(tag.wake[0].subject, { type: 'tag', tag: 'v0.1.0' });
+});
+
+test('factory.reconcile: an issue repair wakes its agent at the planned hop and round, and nothing else', () => {
+  // the live issue: open, approved by a human, unhalted, no pull request yet
+  const live = { open: true, halted: false, approved: true, approvedBy: 'human', openPr: false };
+  const rec = (client_payload, over = {}) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload }, { env, issue: live, ...over });
+  const issueRepair = (over = {}) => ({ subject: { type: 'issue', number: 12 }, wake: 'cpp-implementer', hop: 1, round: 0, ...over });
+  const ok = rec(issueRepair());
+  assert.equal(ok.wake.length, 1);
+  assert.equal(ok.wake[0].agent, 'cpp-implementer');
+  assert.equal(ok.wake[0].hop, 1);
+  assert.equal(ok.wake[0].round, 0);
+  // every hop 1..MAX_HOPS is accepted; 0 and past the cap are refused (the chain is halted)
+  for (let hop = 1; hop <= MAX_HOPS; hop++) assert.equal(rec(issueRepair({ hop })).wake.length, 1, `hop ${hop}`);
+  assert.equal(rec(issueRepair({ hop: 0 })).wake.length, 0);
+  assert.equal(rec(issueRepair({ hop: MAX_HOPS + 1 })).wake.length, 0);
+  // rounds 0..MAX_FIX_ROUNDS are accepted; past the cap is refused
+  assert.equal(rec(issueRepair({ round: MAX_FIX_ROUNDS })).wake.length, 1);
+  assert.equal(rec(issueRepair({ round: MAX_FIX_ROUNDS + 1 })).wake.length, 0);
+  // unknown agents and missing subject numbers are refused
+  assert.equal(rec(issueRepair({ wake: 'nobody' })).wake.length, 0);
+  assert.equal(rec(issueRepair({ subject: { type: 'issue' } })).wake.length, 0);
+  // a subject type the route does not know is refused
+  assert.equal(rec(issueRepair({ subject: { type: 'tag', number: 3 } })).wake.length, 0);
+});
+
+test('factory.reconcile: an issue repair is refused unless the live issue is open, approved by a human, unhalted and without a PR', () => {
+  const rec = (issue) => route('repository_dispatch', {
+    action: 'factory.reconcile', sender: bot,
+    client_payload: { subject: { type: 'issue', number: 12 }, wake: 'cpp-implementer', hop: 1, round: 0 },
+  }, { env, issue });
+  const live = { open: true, halted: false, approved: true, approvedBy: 'human', openPr: false };
+  assert.equal(rec(live).wake.length, 1);
+  // a bot-added spec:approved never wakes an implementer, even when the label is on the issue
+  const botApproved = rec({ ...live, approvedBy: 'skid-factory[bot]' });
+  assert.equal(botApproved.wake.length, 0);
+  assert.match(botApproved.ignore, /was not set by a human/);
+  assert.equal(rec({ ...live, approvedBy: null }).wake.length, 0);
+  // closed, halted, not approved, a PR already open, a pull request, or an issue that could not be read
+  assert.match(rec({ ...live, open: false }).ignore, /is closed/);
+  assert.match(rec({ ...live, halted: true }).ignore, /is halted/);
+  assert.match(rec({ ...live, approved: false }).ignore, /is not approved/);
+  assert.match(rec({ ...live, openPr: true }).ignore, /already has an open pull request/);
+  assert.match(rec({ pull: true }).ignore, /is a pull request/);
+  assert.match(rec(undefined).ignore, /could not be read/);
+  assert.equal(rec({ ...live, open: false }).wake.length, 0);
+});
+
+test('factory.reconcile: a PR repair wakes only for the live head it names', () => {
+  const live = { open: true, halted: false, fork: false, headRef: 'factory/issue-4', headSha: 's4', agent: 'cpp-implementer' };
+  const prRepair = (over = {}) => ({
+    subject: { type: 'pr', number: 4, headRef: 'factory/issue-4', headSha: 's4' }, wake: 'code-reviewer', hop: 2, round: 0, ...over,
+  });
+  const rec = (pr, over = {}) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload: prRepair(over) }, { env, pr });
+  const w = rec(live).wake;
+  assert.equal(w.length, 1);
+  assert.equal(w[0].agent, 'code-reviewer');
+  assert.equal(w[0].hop, 2);
+  // a fixer wake on a review round keeps the round
+  const fix = rec(live, { wake: 'cpp-implementer', round: 3 }).wake;
+  assert.equal(fix.length, 1);
+  assert.equal(fix[0].round, 3);
+  // refused: the head moved, the PR is halted, closed or a fork, or the PR cannot be read
+  for (const over of [{ open: false }, { halted: true }, { fork: true }, { headSha: 'newer' }, { headRef: 'other' }]) {
+    assert.equal(rec({ ...live, ...over }).wake.length, 0, JSON.stringify(over));
+  }
+  assert.equal(rec(undefined).wake.length, 0);
+  // a reconcile repair that names a round past the cap is refused even on a live PR
+  assert.equal(rec(live, { wake: 'cpp-implementer', round: MAX_FIX_ROUNDS + 1 }).wake.length, 0);
+});
+
+test('factory.reconcile: a PR repair honours the opt-out and wakes only the PR agent, the fixer or a reviewer', () => {
+  const live = { open: true, halted: false, fork: false, headRef: 'factory/issue-4', headSha: 's4', agent: 'cpp-implementer' };
+  const prRepair = (wake) => ({ subject: { type: 'pr', number: 4, headRef: 'factory/issue-4', headSha: 's4' }, wake, hop: 2, round: 0 });
+  const rec = (pr, wake) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload: prRepair(wake) }, { env, pr });
+  // a human who opted out gets no repair, whoever would be woken
+  assert.equal(rec({ ...live, noAutofix: true }, 'code-reviewer').wake.length, 0);
+  // any other roster agent is refused on a PR, even on a factory branch
+  assert.equal(rec(live, 'story-writer').wake.length, 0);
+  assert.equal(rec(live, 'triage').wake.length, 0);
+  // the factory PR's own implementer, the review-fixer and the two reviewers are allowed
+  for (const w of ['cpp-implementer', 'review-fixer', 'code-reviewer', 'originality-reviewer']) {
+    assert.equal(rec(live, w).wake.length, 1, w);
+  }
+  // a human PR is repaired only when opted in, and then only by the review-fixer or a reviewer
+  const human = { open: true, halted: false, fork: false, headRef: 'feature/x', headSha: 'h4', agent: null };
+  const humanRepair = (wake) => ({ subject: { type: 'pr', number: 4, headRef: 'feature/x', headSha: 'h4' }, wake, hop: 2, round: 0 });
+  const recHuman = (pr, wake) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload: humanRepair(wake) }, { env, pr });
+  assert.equal(recHuman(human, 'review-fixer').wake.length, 0);
+  const optedIn = { ...human, autofix: true };
+  assert.equal(recHuman(optedIn, 'review-fixer').wake.length, 1);
+  assert.equal(recHuman(optedIn, 'cpp-implementer').wake.length, 0);
 });
 
 test('every wake carries the roster lane, model and effort', () => {
