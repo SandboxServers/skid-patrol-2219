@@ -9,3 +9,7 @@
 # Binary assets (Content/**/*.uasset, *.umap, art, audio) live in Lore, not git: see .loreignore.
 *.uasset binary
 *.umap   binary
+
+# Tests parse these as LF text; a Windows checkout must not turn them into CRLF.
+.github/workflows/*.yml text eol=lf
+docs/.docs-watermark text eol=lf

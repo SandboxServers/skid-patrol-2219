@@ -344,8 +344,22 @@ test('the hosted agent job holds a read-only token and a per-agent concurrency g
 test('actionlint passes on the factory workflows when it is installed', (t) => {
   const probe = spawnSync('actionlint', ['-version'], { encoding: 'utf8' });
   if (probe.error || probe.status !== 0) { t.skip('actionlint is not installed here'); return; }
-  const r = spawnSync('actionlint', [join(ROOT, '.github/workflows/factory.yml')], { encoding: 'utf8' });
+  const files = ['factory.yml', 'factory-reconcile.yml'].map((f) => join(ROOT, '.github/workflows', f));
+  const r = spawnSync('actionlint', files, { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+test('factory-reconcile.yml: scheduled, default-branch code, read-only scan, no workflow-level concurrency', () => {
+  const text = readFileSync(join(ROOT, '.github/workflows/factory-reconcile.yml'), 'utf8');
+  assert.match(text, /cron: '\*\/20 \* \* \* \*'/);
+  assert.match(text, /workflow_dispatch/);
+  assert.match(text, /^permissions: \{\}$/m);
+  assert.doesNotMatch(text, /^concurrency:/m, 'concurrency must not be at workflow level');
+  assert.equal((text.match(/cancel-in-progress: false/g) ?? []).length, 2, 'both jobs');
+  assert.match(text, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  for (const line of text.split('\n').filter((l) => /^\s*run:/.test(l))) {
+    assert.doesNotMatch(line, /github\.event/, `event text interpolated into a run: script: ${line}`);
+  }
 });
 
 test('CLAUDE.md stays under 200 lines', () => {
