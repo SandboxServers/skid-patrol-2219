@@ -30,7 +30,7 @@ import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDep
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
-import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect } from './lib/effects.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
 import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
@@ -39,7 +39,7 @@ import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify
 import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
-import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, note, readThreads, resolveAmendPermissions } from './lib/github.mjs';
+import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, note, readThreads, resolveAmendPermissions, openDocsPrs } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
@@ -162,17 +162,29 @@ async function milestoneAt(gh, ref) {
   return typeof id === 'string' && id ? id : null;
 }
 
-/** The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read. */
-async function openDocsPrNumber(gh) {
-  const owner = (process.env.GITHUB_REPOSITORY ?? '').split('/')[0];
-  if (!owner) return undefined;
+/**
+ * The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read.
+ * Every docs lookup goes through openDocsPrs, so the batch and its checks read the same thing.
+ */
+export async function openDocsPrNumber(gh) {
   try {
-    const open = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${owner}:${DOCS_BRANCH}`);
-    return open[0]?.number ?? null;
+    const [open] = await openDocsPrs(gh);
+    return open?.number ?? null;
   } catch (e) {
-    console.error(`docs pull request not read: ${e.message}`);
+    console.error(`docs pull request not read: ${sanitize(e.message)}`);
     return undefined;
   }
+}
+
+/**
+ * Why the docs batch must not push, or null. A push replaces factory/docs, which is the branch of the open docs
+ * pull request, so it is refused while one is open, and whenever the open pull request cannot be read.
+ */
+export async function docsPushRefusal(gh) {
+  const n = await openDocsPrNumber(gh);
+  if (n === undefined) return `the open ${DOCS_BRANCH} pull request could not be read; not pushing`;
+  if (n !== null) return `pull request #${n} from ${DOCS_BRANCH} is open, so its branch is not replaced; no new docs pull request`;
+  return null;
 }
 
 /** A dry run's `--open-docs-pr`: a number, `none` for no open docs pull request, or undefined (the plan then refuses). */
@@ -1133,6 +1145,22 @@ export async function storeRoundRecord({ gh, agent, w, result, outDir }) {
   }
 }
 
+/** Whether these effects open the docs batch's pull request. */
+function docsOpened(effects) {
+  return effects.some((e) => e.op === 'createPr' && e.head === DOCS_BRANCH && Number.isInteger(e.result?.number));
+}
+
+/**
+ * Closes any factory/docs duplicate the factory opened, keeping the lowest-numbered one (docsDuplicateEffects). A
+ * failure is logged, not thrown: the pull request this run opened is already published.
+ */
+async function closeDocsDuplicates(gh) {
+  try {
+    const fx = docsDuplicateEffects(await openDocsPrs(gh), factoryBotLogin());
+    if (fx.length) await execute(gh, fx);
+  } catch (e) { console.error(`docs duplicate check: ${sanitize(e.message)}`); }
+}
+
 /**
  * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
  * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
@@ -1247,6 +1275,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A review says where its nits went: the bulk-fix issue's number, when it exists yet.
   const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
   // The docs batch opens its pull request only when none is open: read that now, unknown means refuse (see planEffects).
+  // This apply job runs after the push job, so the read is after the push (the push refuses while one is open, see pushBundle).
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
@@ -1257,6 +1286,8 @@ export async function cmdApply(a, { gh: given } = {}) {
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
+  // Two batches can both read no open docs pull request: a duplicate the factory opened is closed, the lowest number kept.
+  if (docsOpened(effects)) await closeDocsDuplicates(gh);
   // The round record goes after the review's own effects and is read back by the next round, never by this one.
   // It is not behind the incremental switch: a full review always leaves one (#122 amendment 7767434209).
   const recorded = await storeRoundRecord({ gh, agent, w, result, outDir });
@@ -1508,19 +1539,29 @@ async function cmdPush(a) {
   const plan = pushPlan(agent, result, w.subject);
   if (!plan) { summary(`${agent}: no branch to push`); return; }
   // Commits made on a PR's head only go out if that head is still the one the agent started from.
-  const stale = await staleReason(client(), w.subject);
+  const gh = client();
+  const stale = await staleReason(gh, w.subject);
   if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
-  const sha = pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject });
+  const sha = await pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject, gh });
+  if (sha === null) return;   // refused and said so in the summary: no pushed.json, so apply records no push
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
   summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
 
 /**
  * The push core, shared by `push` and `republish`: verify the bundle, fetch its branch under refs/factory-incoming,
- * check a docs batch, push to origin and return the pushed sha. Review fixes add to an existing branch, so they
- * must fast-forward; a fresh branch may be replaced.
+ * check a docs batch, push to origin and return the pushed sha, or null when a docs push is refused. Review fixes add
+ * to an existing branch, so they must fast-forward; a fresh branch may be replaced.
+ *
+ * A docs batch is refused before anything is fetched when a docs pull request is open or cannot be read. This is the
+ * check before the push; the apply job reads again after it and closes any duplicate (see cmdApply). The window
+ * between this read and the push is still open: a concurrent batch can replace the branch in those seconds.
  */
-export function pushBundle({ bundle, plan, agent, result, subject }) {
+export async function pushBundle({ bundle, plan, agent, result, subject, gh }) {
+  if (agent === 'docs-keeper') {
+    const why = await docsPushRefusal(gh);
+    if (why) { summary(`${agent}: not pushing: ${why}`); return null; }
+  }
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
   if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
@@ -1884,7 +1925,7 @@ async function cmdRepublish(a) {
     if (refused) throw new Refused(refused.outcome, refused.reason);
     await markLanded(gh, effects, runId, process.env.GITHUB_REPOSITORY);
   }
-  const toRun = effects.filter((e) => !e.landed);
+  let toRun = effects.filter((e) => !e.landed);
   if (live !== head) {
     // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
     // Fetched locally only; the push itself is still pushBundle's.
@@ -1912,7 +1953,8 @@ async function cmdRepublish(a) {
   }
 
   if (live !== head) {
-    try { pushBundle({ bundle, plan, agent, result, subject: wake.subject }); }
+    let sha;
+    try { sha = await pushBundle({ bundle, plan, agent, result, subject: wake.subject, gh }); }
     catch (e) {
       try {
         mkdirSync(join(outDir, 'republish'), { recursive: true });
@@ -1920,9 +1962,18 @@ async function cmdRepublish(a) {
       } catch (werr) { console.error(`failure not recorded: ${werr.message}`); }
       throw new Refused(permissionDenied(e.message) ? 'permission_denied' : 'publication_failed', sanitize(e.message));
     }
+    if (sha === null) throw new Refused('publication_failed', `the ${DOCS_BRANCH} branch was not pushed: a docs pull request is open or could not be read; nothing was published`);
+  }
+  if (agent === 'docs-keeper') {
+    // The read before the push is not the last word: a docs pull request opened since then is adopted, not duplicated.
+    const n = await openDocsPrNumber(gh);
+    if (n === undefined) throw new Refused('publication_failed', `the open ${DOCS_BRANCH} pull request could not be read after the push; no pull request was opened`);
+    const i = n === null ? -1 : toRun.findIndex((e) => e.op === 'createPr' && e.head === DOCS_BRANCH);
+    if (i >= 0) toRun = toRun.map((e, j) => (j === i ? { op: 'note', message: `docs-keeper: pull request #${n} from ${DOCS_BRANCH} is open; no new docs pull request` } : e));
   }
 
   await execute(gh, toRun, {});
+  if (docsOpened(toRun)) await closeDocsDuplicates(gh);
   const pr = effects.find((e) => e.op === 'createPr')?.result?.number ?? null;
   const login = process.env.GITHUB_ACTOR ?? '';
   const actor = /^[A-Za-z0-9-]+$/.test(login) ? '`' + login + '`' : 'a person';
