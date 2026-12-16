@@ -179,6 +179,8 @@ FSkidParSweepRoute SkidParSweep::RunSweep(const USkidCourierRoute* Route, const 
 	int32 ReplayChecks = 0;
 	int32 ReplayMismatches = 0;
 	int32 DistinctErrorTraces = 0;
+	// Range entry and first shot of each lane at no late start, at the first configured rate: the diagnosis for the stop time.
+	double CleanInRange = 0.0, CleanFirstShot = 0.0, MainInRange = 0.0, MainFirstShot = 0.0;
 
 	for (ESkidReferencePilot Pilot : SweepPilots)
 	{
@@ -203,6 +205,21 @@ FSkidParSweepRoute SkidParSweep::RunSweep(const USkidCourierRoute* Route, const 
 						Variant.Seed = Config.BaseSeed + static_cast<uint64>(Run);
 						WithError[Rate].Add(FSkidInterceptSim::Run(Route, Pilot, FrameSeconds, Variant));
 					}
+				}
+			}
+
+			if (LateStart == 0.0 && NumRates > 0)
+			{
+				const FSkidInterceptSimResult& Probe = NoError[0][0];
+				if (Pilot == ESkidReferencePilot::ServiceLaneClean)
+				{
+					CleanInRange = Probe.FirstInRangeSeconds;
+					CleanFirstShot = Probe.FirstShotSeconds;
+				}
+				else if (Pilot == ESkidReferencePilot::MainChannel)
+				{
+					MainInRange = Probe.FirstInRangeSeconds;
+					MainFirstShot = Probe.FirstShotSeconds;
 				}
 			}
 
@@ -271,6 +288,8 @@ FSkidParSweepRoute SkidParSweep::RunSweep(const USkidCourierRoute* Route, const 
 	{
 		Out.Findings.Add(TEXT("Clean service lane does not win at the reference settings. The intent cannot be checked."));
 	}
+	Out.Findings.Add(FString::Printf(TEXT("Range entry and first shot, no late start and no error: service lane in range at %.2f s, first shot at %.2f s; main channel in range at %.2f s, first shot at %.2f s."),
+		CleanInRange, CleanFirstShot, MainInRange, MainFirstShot));
 	Out.Findings.Add(FString::Printf(TEXT("Stored ParSeconds %.0f s against measured par %.0f s: within 2 s: %s."),
 		Out.StoredParSeconds, Out.MeasuredParSeconds, *YesNo(FMath::Abs(Out.StoredParSeconds - Out.MeasuredParSeconds) <= ParToleranceSeconds)));
 	Out.Findings.Add(FString::Printf(TEXT("A 90 s clear at full hull, against the stored par, grades %s. Misses S: %s."),
