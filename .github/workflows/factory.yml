@@ -548,9 +548,9 @@ jobs:
           FACTORY_CAN_WRITE_WORKFLOWS: ${{ vars.FACTORY_CAN_WRITE_WORKFLOWS }}
         run: |
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          resume=()
-          if [ "$RESUME" = "true" ]; then resume=(--resume); fi
-          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out "${resume[@]}"
+          resume_args=()
+          if [ "$RESUME" = "true" ]; then resume_args=(--resume); fi
+          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out "${resume_args[@]}"
 
   # The ready ping, after every apply. It is its own job so one group can serialize it per PR: the
   # group has no agent in its key, so two reviewers that finish together run one at a time, and the
