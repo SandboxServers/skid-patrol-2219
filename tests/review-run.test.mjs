@@ -90,14 +90,14 @@ async function runReview(gh, options = {}) {
   };
 }
 
-test('cmdRun with the switch off: no review reads, no review fields in run.json, no previous-review package in the prompt', async () => {
+test('cmdRun with the switch off: no review reads, run.json records a full review with no decision, no previous-review package in the prompt', async () => {
   const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
   const { run, prompt } = await runReview(gh);
   assert.equal(gh.calls.some((c) => /\/compare\/|\/commits\/|^GQL/.test(c)), false, 'no compare, status or thread read: ' + gh.calls.join(' | '));
-  assert.equal('review_mode' in run, false);
-  assert.equal('review_triggers' in run, false);
-  assert.equal('review_changed' in run, false);
-  assert.equal('review_audit' in run, false);
+  assert.equal(run.review_mode, 'full');
+  assert.equal(run.review_triggers, null, 'the decision never ran, so no triggers');
+  assert.equal(run.review_changed, null);
+  assert.equal(run.review_audit, null);
   assert.equal(prompt.includes('section="previous-review"'), false);
   assert.equal(run.outcome, 'failed', 'the shim ends the run, as the test intends');
 });
@@ -129,7 +129,8 @@ test('cmdRun with --incremental false overrides a switch that is on: no review r
   const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
   const { run, prompt } = await runReview(gh, { incremental: 'false' });
   assert.equal(gh.calls.some((c) => /\/compare\/|\/commits\/|^GQL/.test(c)), false);
-  assert.equal('review_mode' in run, false);
+  assert.equal(run.review_mode, 'full');
+  assert.equal(run.review_triggers, null);
   assert.equal(prompt.includes('section="previous-review"'), false);
 });
 
