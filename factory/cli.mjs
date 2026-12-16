@@ -36,6 +36,7 @@ import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
 import { renderReport } from './lib/scorecard.mjs';
+import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -376,6 +377,10 @@ async function cmdRun(a) {
   mkdirSync(outDir, { recursive: true });
   const model = a.model ?? w.model ?? ROSTER[agent].model;
   const effort = a.effort ?? w.effort ?? ROSTER[agent].effort;
+  // What the run was woken for, recorded before anything can stop it or call the model. pins.json starts empty
+  // and is filled in once the contract is resolved.
+  writeFileSync(join(outDir, 'wake.json'), JSON.stringify(wakeRecord(w, { agent, round: w.round ?? 0 }), null, 2));
+  writeFileSync(join(outDir, 'pins.json'), '{}\n');
   const record = (outcome, modelCalls, stdout) => {
     const t = telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) });
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
@@ -431,6 +436,7 @@ async function cmdRun(a) {
     if (!r.ok) return agent === 'verify' ? noEvidence(`the approved contract cannot be verified: ${r.reason}`) : stop(r.reason);
     contract = r;
   }
+  writeFileSync(join(outDir, 'pins.json'), JSON.stringify(pinsRecord(contract), null, 2));
 
   if (agent === 'verify') {
     // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
@@ -807,8 +813,19 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
 
 const git = (args, opts = {}) => {
   const r = spawnSync('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args], { cwd: ROOT, encoding: 'utf8', ...opts });
-  if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr || r.stdout}`);
+  if (r.status !== 0) {
+    // The status travels with the error so failure.json can record an exit code; the message keeps git's words for the log.
+    const e = new Error(`git ${args[0]} failed: ${r.stderr || r.stdout}`);
+    e.status = r.status || 1;
+    throw e;
+  }
   return (r.stdout ?? '').trim();
+};
+
+/** The remote tip of a branch as this checkout knows it, or null when origin has no such branch. */
+const remoteTip = (branch) => {
+  const r = spawnSync('git', ['rev-parse', '-q', '--verify', `refs/remotes/origin/${branch}`], { cwd: ROOT, encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() : null;
 };
 
 /**
@@ -831,6 +848,8 @@ function cmdBundle(a) {
   const plan = pushPlan(agent, result, w.subject);
   const out = String(a.out ?? 'branch.bundle');
   if (!plan) { summary(`${agent}: nothing to push`); return; }
+  // The tip the bundle was cut against: what the push must fast-forward from, recorded for a later republish.
+  writeFileSync(join(dirname(resultPath) || '.', 'base.json'), JSON.stringify(baseRecord(plan.remote, remoteTip(plan.remote)), null, 2));
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
   if (agent === 'nit-sweeper') {
@@ -876,17 +895,44 @@ async function cmdPush(a) {
   // Commits made on a PR's head only go out if that head is still the one the agent started from.
   const stale = await staleReason(client(), w.subject);
   if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
-  const bundle = String(a.bundle ?? 'branch.bundle');
-  git(['bundle', 'verify', bundle]);
-  git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
-  if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
-  // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
-  const fastForwardOnly = plan.local === plan.remote && pushMode(agent, w.subject) === 'ff';
-  git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
-  const sha = git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
+  const sha = pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject });
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
   summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
+
+/**
+ * The push core, shared by `push` and `republish`: verify the bundle, fetch its branch under refs/factory-incoming,
+ * check a docs batch, push to origin and return the pushed sha. Review fixes add to an existing branch, so they
+ * must fast-forward; a fresh branch may be replaced.
+ */
+export function pushBundle({ bundle, plan, agent, result, subject }) {
+  git(['bundle', 'verify', bundle]);
+  git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
+  const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
+  git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
+  return git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
+}
+
+/**
+ * failure.json for a failed push or apply step: the step, its exit code and a sanitized class, beside the
+ * result. The first failure is kept: it is the one that stopped the rest of the run.
+ */
+function recordFailure(a, step, e) {
+  try {
+    const dir = a.result ? (dirname(String(a.result)) || '.') : String(a.out ?? 'out');
+    const f = join(dir, 'failure.json');
+    if (existsSync(f)) return;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(f, JSON.stringify(failureRecord(step, e), null, 2));
+  } catch (werr) { console.error(`failure not recorded: ${werr.message}`); }
+}
+
+/** Runs a push or apply step; a failure is recorded in out/failure.json, then rethrown so the step fails. */
+const recordingFailures = (step, fn) => async (a) => {
+  try { return await fn(a); }
+  catch (e) { recordFailure(a, step, e); throw e; }
+};
 
 async function cmdDispatch(a) {
   const payload = typeof a.payload === 'string' ? JSON.parse(a.payload) : {};
@@ -970,7 +1016,7 @@ function cmdCaptureCalibrate(a) {
   if (c.simMismatch || c.incomparable) process.exit(1);
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
