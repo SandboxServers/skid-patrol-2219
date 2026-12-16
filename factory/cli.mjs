@@ -6,6 +6,8 @@
 //   node factory/cli.mjs apply --agent A --wake JSON --result result.json [--dry-run]
 //   node factory/cli.mjs bundle --wake JSON --result result.json --out branch.bundle   (agent job)
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
+//   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
+//   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs labels                        sync factory labels to the repository
@@ -30,13 +32,17 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { finalizeRun } from './lib/finalize.mjs';
 import { renderReport } from './lib/scorecard.mjs';
+import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
+import { permissionDenied, sanitize } from './lib/outcome.mjs';
+import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -376,6 +382,10 @@ async function cmdRun(a) {
   mkdirSync(outDir, { recursive: true });
   const model = a.model ?? w.model ?? ROSTER[agent].model;
   const effort = a.effort ?? w.effort ?? ROSTER[agent].effort;
+  // What the run was woken for, recorded before anything can stop it or call the model. pins.json starts empty
+  // and is filled in once the contract is resolved.
+  writeFileSync(join(outDir, 'wake.json'), JSON.stringify(wakeRecord(w, { agent, round: w.round ?? 0 }), null, 2));
+  writeFileSync(join(outDir, 'pins.json'), '{}\n');
   const record = (outcome, modelCalls, stdout) => {
     const t = telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) });
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
@@ -431,6 +441,7 @@ async function cmdRun(a) {
     if (!r.ok) return agent === 'verify' ? noEvidence(`the approved contract cannot be verified: ${r.reason}`) : stop(r.reason);
     contract = r;
   }
+  writeFileSync(join(outDir, 'pins.json'), JSON.stringify(pinsRecord(contract), null, 2));
 
   if (agent === 'verify') {
     // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
@@ -659,18 +670,35 @@ async function cmdScorecard(a) {
   console.log(body ?? `#${n} has no scorecard yet`);
 }
 
-/** Apply job, when the agent left no result: say so on the start comment instead of leaving it `started`. */
-async function cmdFinish(a) {
-  const w = parseWake(a);
-  const gh = client();
-  await scorecard(gh, w.subject, String(a.out ?? 'out'));   // a failed run still cost something
-  const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
-  // verify set its pending status when it was woken; a run that produced nothing must not leave it pending.
-  if (w.agent === 'verify' && Number.isInteger(w.subject?.number) && w.subject?.headSha) {
-    await execute(gh, [{ op: 'status', sha: w.subject.headSha, context: STATUS.verify, state: 'error', description: 'No evidence: the verify run produced no result', targetUrl: runUrl }]);
-  }
-  if (!w.start) return;
-  await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
+/**
+ * The last step of the apply job, always run. It reads what the run left in out/ and the outcome of each step,
+ * decides the run's one outcome and publishes it (start comment, run.json, ledger, summary, `::error::`). It never
+ * fails the job: every write is best effort inside finalizeRun. Sets `outcome` and `preserve` as step outputs.
+ */
+async function cmdFinalize(a) {
+  const outDir = String(a.out ?? 'out');
+  let wake = {};
+  try { wake = parseWake(a) ?? {}; } catch (e) { console.error(`finalize: no usable wake: ${e.message}`); }
+  let gh = null;
+  try { gh = client(); } catch { gh = null; }   // no token: the outcome is still decided and written to the summary
+  const { outcome, preserve } = await finalizeRun({ wake, outDir, env: process.env, gh, log: summary, annotate: (m) => console.log(m), now: new Date() });
+  try { setOutput('outcome', outcome); setOutput('preserve', preserve ? 'true' : 'false'); }
+  catch (e) { console.error(`finalize: step outputs not written: ${e.message}`); }
+}
+
+/** Add fields to out/run.json when it exists, so the finalizer can name what landed or was dropped. Never throws. */
+function mergeRunJson(outDir, fields) {
+  try {
+    const f = join(outDir, 'run.json');
+    if (existsSync(f)) writeFileSync(f, JSON.stringify({ ...readJson(f), ...fields }, null, 2));
+  } catch (e) { console.error(`run.json not updated: ${e.message}`); }
+}
+
+/** execute, but a failure part-way records in run.json which writes had already reached GitHub. */
+async function executeRecording(gh, effects, outDir) {
+  const landed = [];
+  try { return await execute(gh, effects, { onEffect: (e) => landed.push(e.op) }); }
+  catch (e) { mergeRunJson(outDir, { landed }); throw e; }
 }
 
 /** The reviewers whose findings can be non-blocking nits for the bulk-fix issue. */
@@ -727,6 +755,7 @@ async function cmdApply(a) {
   const stale = await staleReason(gh, w.subject, pushed?.sha);
   if (stale) {
     summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
+    mergeRunJson(outDir, { dropped: stale });
     if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(agent, `result dropped: ${stale}`, runUrl) }]);
     await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
@@ -737,7 +766,7 @@ async function cmdApply(a) {
   const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
-  await execute(gh, effects);
+  await executeRecording(gh, effects, outDir);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
@@ -777,6 +806,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
     const stale = await staleReason(gh, w.subject);
     if (stale) {
       summary(`Not applying verify's result: ${stale}. The new head gets its own run.`);
+      mergeRunJson(outDir, { dropped: stale });
       if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody('verify', `result dropped: ${stale}`, runUrl) }]);
       await scorecard(gh, w.subject, outDir);
       return;
@@ -798,7 +828,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
   const existing = dry ? null : await evidenceCommentOf(gh, n);
   const effects = placeEvidenceComment(planned, { startId: w.start, existingId: existing?.id, number: n, agent: 'verify', runUrl });
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-  await execute(gh, effects);
+  await executeRecording(gh, effects, outDir);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
   await scorecard(gh, w.subject, outDir);
   const ready = await announceIfReady(gh, n, { execute });
@@ -807,8 +837,19 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
 
 const git = (args, opts = {}) => {
   const r = spawnSync('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args], { cwd: ROOT, encoding: 'utf8', ...opts });
-  if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr || r.stdout}`);
+  if (r.status !== 0) {
+    // The status travels with the error so failure.json can record an exit code; the message keeps git's words for the log.
+    const e = new Error(`git ${args[0]} failed: ${r.stderr || r.stdout}`);
+    e.status = r.status || 1;
+    throw e;
+  }
   return (r.stdout ?? '').trim();
+};
+
+/** The remote tip of a branch as this checkout knows it, or null when origin has no such branch. */
+const remoteTip = (branch) => {
+  const r = spawnSync('git', ['rev-parse', '-q', '--verify', `refs/remotes/origin/${branch}`], { cwd: ROOT, encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() : null;
 };
 
 /**
@@ -831,6 +872,8 @@ function cmdBundle(a) {
   const plan = pushPlan(agent, result, w.subject);
   const out = String(a.out ?? 'branch.bundle');
   if (!plan) { summary(`${agent}: nothing to push`); return; }
+  // The tip the bundle was cut against: what the push must fast-forward from, recorded for a later republish.
+  writeFileSync(join(dirname(resultPath) || '.', 'base.json'), JSON.stringify(baseRecord(plan.remote, remoteTip(plan.remote)), null, 2));
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
   if (agent === 'nit-sweeper') {
@@ -876,17 +919,44 @@ async function cmdPush(a) {
   // Commits made on a PR's head only go out if that head is still the one the agent started from.
   const stale = await staleReason(client(), w.subject);
   if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
-  const bundle = String(a.bundle ?? 'branch.bundle');
-  git(['bundle', 'verify', bundle]);
-  git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
-  if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
-  // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
-  const fastForwardOnly = plan.local === plan.remote && pushMode(agent, w.subject) === 'ff';
-  git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
-  const sha = git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
+  const sha = pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject });
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
   summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
+
+/**
+ * The push core, shared by `push` and `republish`: verify the bundle, fetch its branch under refs/factory-incoming,
+ * check a docs batch, push to origin and return the pushed sha. Review fixes add to an existing branch, so they
+ * must fast-forward; a fresh branch may be replaced.
+ */
+export function pushBundle({ bundle, plan, agent, result, subject }) {
+  git(['bundle', 'verify', bundle]);
+  git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
+  const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
+  git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
+  return git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
+}
+
+/**
+ * failure.json for a failed push or apply step: the step, its exit code and a sanitized class, beside the
+ * result. The first failure is kept: it is the one that stopped the rest of the run.
+ */
+function recordFailure(a, step, e) {
+  try {
+    const dir = a.result ? (dirname(String(a.result)) || '.') : String(a.out ?? 'out');
+    const f = join(dir, 'failure.json');
+    if (existsSync(f)) return;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(f, JSON.stringify(failureRecord(step, e), null, 2));
+  } catch (werr) { console.error(`failure not recorded: ${werr.message}`); }
+}
+
+/** Runs a push or apply step; a failure is recorded in out/failure.json, then rethrown so the step fails. */
+const recordingFailures = (step, fn) => async (a) => {
+  try { return await fn(a); }
+  catch (e) { recordFailure(a, step, e); throw e; }
+};
 
 async function cmdDispatch(a) {
   const payload = typeof a.payload === 'string' ? JSON.parse(a.payload) : {};
@@ -970,7 +1040,149 @@ function cmdCaptureCalibrate(a) {
   if (c.simMismatch || c.incomparable) process.exit(1);
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: cmdApply, bundle: cmdBundle, push: cmdPush, dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+/** A refusal a human can read: the outcome it lands on, then why. Nothing was written to GitHub. */
+class Refused extends Error {
+  constructor(outcome, reason) { super(`republish refused: ${outcome}: ${reason}`); this.outcome = outcome; }
+}
+
+const readIfExists = (f) => (existsSync(f) ? readJson(f) : null);
+
+/** The sha a bundle carries for `refs/heads/<local>`, or null. */
+function bundleHead(bundle, local) {
+  const line = git(['bundle', 'list-heads', bundle]).split('\n').find((l) => l.endsWith(` refs/heads/${local}`));
+  return line ? line.split(' ')[0] : null;
+}
+
+/** The live sha of the remote branch (ls-remote, not local refs), or null when it does not exist. */
+function liveTip(branch) {
+  const out = git(['ls-remote', 'origin', `refs/heads/${branch}`]);
+  return out ? out.split(/\s+/)[0] : null;
+}
+
+/** The issue a subject belongs to: the issue itself, or the one a PR links to. */
+async function subjectIssue(gh, subject) {
+  if (subject?.type === 'issue') return subject.number;
+  if (subject?.type !== 'pr') return null;
+  const pr = await gh.req('GET', `/repos/{repo}/pulls/${subject.number}`);
+  return linkedIssueNumber(pr.body, pr.head?.ref);
+}
+
+/**
+ * `republish --run N`: a person re-runs the publish of a run whose push or apply failed, from the bundle, result
+ * and pins its artifact kept. Every check runs before anything reaches GitHub, and a refusal names the outcome it
+ * lands on. Never adds spec:approved, never merges. `--dry-run` reads and prints the plan only.
+ */
+async function cmdRepublish(a) {
+  const runId = String(a.run ?? '');
+  if (!/^\d+$/.test(runId)) throw new Refused('validation_failed', '--run must be the numeric id of the run');
+  if (String(process.env.GITHUB_ACTOR ?? '').endsWith('[bot]')) throw new Refused('permission_denied', 'republish is for a person, not a bot');
+  const outDir = String(a.out ?? 'out');
+  const wake = readIfExists(join(outDir, 'wake.json'));
+  if (!wake?.agent) throw new Refused('validation_failed', `no wake.json in ${outDir}`);
+  const agent = wake.agent;
+  if (a.agent !== undefined && String(a.agent) !== agent) throw new Refused('validation_failed', `--agent ${a.agent} is not this run's agent (${agent})`);
+  if (!ROSTER[agent]) throw new Refused('validation_failed', `unknown agent ${agent}`);
+  // The preserved artifact carries the finalized run.json: the publish outcome of this apply run.
+  const refusal = runRefusal(readIfExists(join(outDir, 'run.json')), runId);
+  if (refusal) throw new Refused(refusal.outcome, refusal.reason);
+
+  const resultPath = join(outDir, 'result.json');
+  const bundle = resolve(outDir, 'branch.bundle');
+  if (!existsSync(resultPath) || !existsSync(bundle)) throw new Refused('validation_failed', 'the run kept no result.json or branch.bundle');
+  let result;
+  try { result = acceptResult(agent, readJson(resultPath), 'republish'); }
+  catch (e) { throw new Refused('validation_failed', sanitize(e.message)); }
+  try { git(['bundle', 'verify', bundle]); }
+  catch (e) { throw new Refused('validation_failed', `the bundle does not verify: ${sanitize(e.message)}`); }
+  const plan = pushPlan(agent, result, wake.subject);
+  if (!plan) throw new Refused('validation_failed', 'this run has no branch to publish');
+  const head = bundleHead(bundle, plan.local);
+  if (!head) throw new Refused('validation_failed', `the bundle has no branch ${plan.local}`);
+  const base = readIfExists(join(outDir, 'base.json'));
+  if (!base) throw new Refused('validation_failed', 'the run kept no base.json');
+  const pins = readIfExists(join(outDir, 'pins.json')) ?? {};
+
+  const gh = client();
+  // A second republish of the same run would publish again: the start comment says whether one already went out.
+  if (wake.start) {
+    const start = await gh.req('GET', `/repos/{repo}/issues/comments/${wake.start}`);
+    if (alreadyRepublished(start.body, runId)) throw new Refused('completed', `run ${runId} was already republished`);
+  }
+  // The bundle's own head counts as current: a push that landed before the failure is not stale.
+  const stale = await staleReason(gh, wake.subject, head);
+  if (stale) throw new Refused('stale', stale);
+  if (wake.subject?.type === 'issue') {
+    const issue = await gh.req('GET', `/repos/{repo}/issues/${wake.subject.number}`);
+    if (issue.state !== 'open') throw new Refused('stale', `issue #${wake.subject.number} is ${issue.state}`);
+  }
+  const live = liveTip(plan.remote);
+  if (live !== head && live !== (base.tip || null)) throw new Refused('stale', `${plan.remote} moved since the run started (now ${String(live).slice(0, 12)}, run started at ${String(base.tip).slice(0, 12)})`);
+
+  const hasPins = Boolean(pins.brief || pins.plan || pins.amendments?.length);
+  if (hasPins) {
+    const issueNumber = await subjectIssue(gh, wake.subject);
+    if (!issueNumber) throw new Refused('blocked', 'the pinned spec has no linked issue to check');
+    const ctx = await issueContext(gh, issueNumber);
+    if (!ctx.labels.includes(LABELS.specApproved)) throw new Refused('blocked', `issue #${issueNumber} no longer carries ${LABELS.specApproved}`);
+    const contract = resolveContract(ctx, { pin: { brief: pins.brief ?? null, plan: pins.plan ?? null, amendments: pins.amendments ?? [] }, requireBrief: Boolean(pins.brief) });
+    if (!contract.ok) throw new Refused('blocked', contract.reason);
+  }
+
+  const threads = await snapshotThreads(gh, wake.subject, agent);
+  const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : null;
+  const effects = planEffects(agent, result, { hop: wake.hop, round: wake.round ?? 0, subject: wake.subject, data: wake.data, runUrl, defaultBranch: 'main', pushed: true, threads });
+  if (live !== head) {
+    // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
+    // Fetched locally only; the push itself is still pushBundle's.
+    const incoming = `refs/factory-incoming/${plan.remote}`;
+    let changed;
+    try {
+      git(['fetch', '--no-tags', bundle, `+refs/heads/${plan.local}:${incoming}`]);   // a scratch ref: always the bundle's head
+      changed = git(['diff', '--name-only', `refs/remotes/origin/main...${incoming}`]).split('\n').filter(Boolean);
+    } catch (e) { throw new Refused('validation_failed', `cannot compare the branch with origin/main: ${sanitize(e.message)}`); }
+    const wf = workflowRefusal(changed, { allowed: workflowsAllowed(process.env) });
+    if (wf) throw new Refused(wf.outcome, wf.reason);
+  }
+  if (a['dry-run']) {
+    console.log(JSON.stringify({ dry_run: true, agent, branch: plan.remote, head, live, effects }, null, 2));
+    return;
+  }
+
+  if (live !== head) {
+    try { pushBundle({ bundle, plan, agent, result, subject: wake.subject }); }
+    catch (e) {
+      try {
+        mkdirSync(join(outDir, 'republish'), { recursive: true });
+        writeFileSync(join(outDir, 'republish', 'failure.json'), JSON.stringify(failureRecord('republish', e), null, 2));
+      } catch (werr) { console.error(`failure not recorded: ${werr.message}`); }
+      throw new Refused(permissionDenied(e.message) ? 'permission_denied' : 'publication_failed', sanitize(e.message));
+    }
+  }
+
+  await execute(gh, effects, {});
+  const pr = effects.find((e) => e.op === 'createPr')?.result?.number ?? null;
+  const login = process.env.GITHUB_ACTOR ?? '';
+  const actor = /^[A-Za-z0-9-]+$/.test(login) ? '`' + login + '`' : 'a person';
+  if (wake.start) {
+    const note = finishedBody(agent, `republished by ${actor} as run ${runId}${pr ? ` (PR #${pr})` : ''}`, runUrl);
+    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body: `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}\n${republishedMarker(runId)}` }]); }
+    catch (e) { console.error(`start comment not updated: ${e.message}`); }
+  }
+  // The republish's own record. The original run.json (publication_failed) is left as it was.
+  const telemetry = republishedTelemetry({
+    agent, hop: wake.hop, event: wake.event, subject: wake.subject, head, runId,
+    runAttempt: process.env.GITHUB_RUN_ATTEMPT, runIdNow: process.env.GITHUB_RUN_ID,
+  });
+  try {
+    mkdirSync(join(outDir, 'republish'), { recursive: true });
+    writeFileSync(join(outDir, 'republish', 'run.json'), JSON.stringify(telemetry, null, 2));
+  } catch (e) { console.error(`republish record not written: ${e.message}`); }
+  try { await recordRun(gh, wake.subject, telemetry, { events: [] }); }
+  catch (e) { console.error(`scorecard not updated: ${e.message}`); }
+  summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
+}
+
+const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
