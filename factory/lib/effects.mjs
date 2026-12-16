@@ -2,6 +2,15 @@
 // Pure: returns a list of effects; github.mjs executes them. Agents never hold write tokens.
 
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin, DOCS_BRANCH } from './config.mjs';
+import { failureMarker } from './fingerprint.mjs';
+import { newRecord, setDependencyEffects, whoActsFor } from './dependency.mjs';
+
+/** The Lore wait a content-builder PR starts in: named assets, and who acts (FACTORY_REVIEWERS as the fallback). */
+function loreRecord(assets) {
+  const reviewers = (process.env.FACTORY_REVIEWERS ?? '').split(/[\s,]+/).filter(Boolean).map((h) => h.replace(/^@/, ''));
+  const w = whoActsFor('lore', { assets, reviewers });
+  return newRecord({ kind: 'lore', waitingFor: w.waitingFor, whoActs: w.whoActs, assets });
+}
 import { marker, withRound } from './hop.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
@@ -430,7 +439,8 @@ function planEffectsRaw(agent, out, ctx) {
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         break;
       }
-      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
+      // The PR is awaiting Lore from the start: its dependency comment is written once the PR number exists (cli).
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, ...(out.lore_assets?.length ? { dependency: loreRecord(out.lore_assets) } : {}), body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
     }
@@ -550,9 +560,14 @@ function planEffectsRaw(agent, out, ctx) {
       if (plan?.newPrInto) {
         fx.push({ op: 'createPr', head: plan.remote, base: plan.newPrInto, title: `Build fix for #${n}`, body: signed(`A build fix for #${n}, as a pull request into \`${plan.newPrInto}\` because the factory never pushes to a human's branch.\n\n${out.diagnosis_markdown}${nextSteps([human('merge this pull request into your branch to take the fix.')], hop)}`, hop, agent), issue: n });
       } else {
-        fx.push({ op: 'comment', issue: n, body: say(`## Build doctor: ${out.fixed ? 'fix pushed' : 'needs a human'}\n\n${out.diagnosis_markdown}`, out.fixed ? auto('Factory CI re-runs on the pushed fix.') : human(`read the diagnosis and fix it by hand; \`${LABELS.blocker}\` is set. Remove it when resolved.`)) });
+        fx.push({ op: 'comment', issue: n, body: say(`## Build doctor: ${out.fixed ? 'fix pushed' : 'needs a human'}\n\n${out.diagnosis_markdown}${ctx.data?.fingerprint ? `\n\n${failureMarker({ fingerprint: ctx.data.fingerprint, run: ctx.data.run_url, head: ctx.data.head_sha })}` : ''}`, out.fixed ? auto('Factory CI re-runs on the pushed fix.') : human(`read the diagnosis and fix it by hand; \`${LABELS.blocker}\` is set. Remove it when resolved.`)) });
       }
       if (!out.fixed) fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
+      // A diagnosis that says the fix lives in a binary asset records the wait on the PR (label and comment).
+      if (out.awaiting && !plan?.newPrInto) {
+        const record = newRecord({ kind: out.awaiting.kind, waitingFor: out.awaiting.waiting_for, whoActs: out.awaiting.who_acts, head: subject.headSha });
+        fx.push(...setDependencyEffects({ issue: n, record, existingCommentId: ctx.dependency?.commentId ?? null, headSha: subject.headSha, runUrl: ctx.runUrl }));
+      }
       break;
     }
     case 'playtest-analyst': {
