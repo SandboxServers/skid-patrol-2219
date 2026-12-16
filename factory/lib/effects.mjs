@@ -19,6 +19,7 @@ import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactor
 import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
 import { fixedMarker } from './nits.mjs';
 import { closingLine, neutraliseClosing, setClosingLine } from './closing.mjs';
+import { playtestFindingMarker, reportKey } from './playtest-findings.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -650,8 +651,11 @@ function planEffectsRaw(agent, out, ctx) {
     }
     case 'playtest-analyst': {
       const build = ctx.data?.build ? `\n\nFound in build \`${ctx.data.build}\`${ctx.data.report_url ? ` ([report](${ctx.data.report_url}))` : ''}.` : '';
+      // Each finding's issue carries a marker of the report and the finding; the apply step files it once (see playtest-findings.mjs).
+      const report = reportKey(ctx.data);
       for (const f of out.findings) {
-        fx.push({ op: 'createIssue', title: f.title, body: signed(`${f.body_markdown}${build}`, hop, agent), labels: [LABELS.playtest, `kind:${f.kind}`, `severity:${f.severity}`] });
+        const dedupe = playtestFindingMarker(report, f);
+        fx.push({ op: 'createIssue', title: f.title, body: `${signed(`${f.body_markdown}${build}`, hop, agent)}\n${dedupe}`, labels: [LABELS.playtest, `kind:${f.kind}`, `severity:${f.severity}`], dedupe });
       }
       break;
     }

@@ -14,6 +14,7 @@ export function note(msg) {
   if (file) { try { appendFileSync(file, `- ${msg}\n`); } catch { /* no summary file: the console line is enough */ } }
 }
 import { recordNits } from './nits.mjs';
+import { issuesWithMarker, keepOldestFinding } from './playtest-findings.mjs';
 import { AMEND_ROLES } from './config.mjs';
 import { permissionCandidate } from './contract.mjs';
 
@@ -285,8 +286,18 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
         break;
       case 'close':
         await gh.req('PATCH', `/repos/{repo}/issues/${e.issue}`, { state: 'closed', state_reason: e.reason }); break;
-      case 'createIssue':
-        e.result = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: e.labels }); break;
+      case 'createIssue': {
+        // A deduped issue (a playtest finding) is searched for before the POST: a replay finds the issue it filed.
+        // A failed search throws, as a failed POST does, so the job never files a second copy it could not see.
+        if (e.dedupe) {
+          const [first] = await issuesWithMarker(gh, e.dedupe);
+          if (first) { e.result = first; e.skipped = 'duplicate'; break; }
+        }
+        e.result = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: e.labels });
+        // Two writers can both search before either POSTs. After our POST, keep the oldest and close the rest.
+        if (e.dedupe) e.result = await keepOldestFinding(gh, e.result, e.dedupe, note);
+        break;
+      }
       case 'createPr': {
         try {
           e.result = await gh.req('POST', `/repos/{repo}/pulls`, { head: e.head, base: e.base, title: e.title, body: e.body });
