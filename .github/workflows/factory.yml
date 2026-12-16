@@ -88,6 +88,31 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
+  # Reconcile watchdog (#135). Beside route, not in it: this job alone holds actions: write, to start one reconcile
+  # sweep when the newest is over 25 minutes old. It wakes no agent, adds no label, posts no comment, and never
+  # fails: a failed lookup or dispatch is logged and the wake carries on, as route does not wait on it.
+  reconcile-watchdog:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/amend')
+    permissions:
+      contents: read
+      actions: write         # dispatches factory-reconcile.yml only (GITHUB_TOKEN; see docs/factory.md#reconcile)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted default-branch code
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start a reconcile sweep if the newest one is stale
+        run: node factory/reconcile-watchdog.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
   agent-hosted:
     needs: route
     if: needs.route.outputs.hosted != '' && needs.route.outputs.hosted != '[]'

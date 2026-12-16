@@ -1,12 +1,14 @@
-# Reconcile: every 20 minutes, find factory work that has stalled (an approved issue nobody started, a
-# "started" comment whose run ended, a PR missing its reviewers, a blocking review nobody answered) and repair
-# what is safe to repair without a model. No model call anywhere in this workflow.
+# Reconcile: about every 20 minutes (at :07, :27 and :47, off the busy minutes), find factory work that has stalled
+# (an approved issue nobody started, a "started" comment whose run ended, a PR missing its reviewers, a blocking
+# review nobody answered) and repair what is safe to repair without a model. No model call anywhere in this workflow.
+# `schedule` is best-effort, so the factory's route job also starts a sweep when the newest one is over 25 minutes
+# old (factory/reconcile-watchdog.mjs, #135). Cadence and the slip warning: docs/factory.md#reconcile.
 # Design: docs/factory.md#reconcile · Logic: factory/lib/reconcile.mjs · Reader: factory/lib/reconcile-gh.mjs
 name: Factory reconcile
 
 on:
   schedule:
-    - cron: '*/20 * * * *'
+    - cron: '7,27,47 * * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -39,6 +41,13 @@ jobs:
           node-version: 22
       - name: Plan repairs (read-only token)
         run: node factory/cli.mjs reconcile --mode scan --dir out/reconcile
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # #135: the previous run and a slip warning in the job summary. Read-only; never fails the scan.
+      - name: Cadence line (job summary)
+        if: always()
+        continue-on-error: true
+        run: node factory/reconcile-cadence.mjs
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v4
