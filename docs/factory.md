@@ -134,15 +134,19 @@ A finding is a conversation on its line, not a line in the review body. The logi
 
 Issue #122. Later review rounds on a PR should see what changed since the last review, not the whole PR. The rules are in `factory/lib/review-round.mjs`; the thresholds, boundary paths and switches are in `factory/lib/config.mjs`.
 
-**Status: part 1 only.** Part 1 is pure groundwork. It defines the record, the digests, the triggers, the escalation cap, the audit sample and the package. Nothing calls it yet, and `INCREMENTAL_REVIEW_ENABLED` is `false`, so every review round is a full review and runtime behaviour is unchanged.
+**Status: part 2a-ii wired (#122); part 2b pending.** Part 1 defined the record, the digests, the triggers, the escalation cap, the audit sample and the package. Part 2a-ii wires them into the runtime, in two places:
 
-Not wired yet (part 2):
+- `cmdRun` plans a code-reviewer round when the switch is on. `INCREMENTAL_REVIEW_ENABLED` is the default, and `--incremental true|false` overrides it per run. With the switch on, the run reads the PR's bot record, its threads, its files, the record's ancestry and the head's failing checks, then decides full or incremental. The failing checks are the commit statuses in `failure` or `error` and the completed check runs whose conclusion is not `success`, `neutral` or `skipped`. A list GitHub truncates at 100 makes the round full. An incremental round's prompt carries the package (below). `run.json` gets `review_mode`, `review_triggers`, `review_changed` (the changed paths) and `review_audit`. A failed plan logs a notice and runs the round in full. With the switch off, `cmdRun` makes no review reads and the prompt is unchanged.
+- `cmdApply` writes the record after each full code-reviewer review: one bot-authored hidden comment, edited in place on later rounds. This write is **not** behind the switch, so with the switch off a full review still adds or edits that one bot comment. Records carry `thread: null`, because thread ids only exist after the threads are created. An incremental round does not rewrite the record; the record stays the last full review's. The write runs after the review's own effects and is **best-effort**: a failed write is logged (`round record not written`) and the apply carries on to its thread events, verify and summary. The cost of a missing record is one full round, because the next round then has no valid record to build on.
+- **Open for a human:** the check-runs read needs `checks: read` on the agent job's token. The agent jobs in `.github/workflows/factory.yml` grant `contents`, `issues` and `pull-requests` read only. Until `checks: read` is granted, that read is refused, `failingChecks` throws, and every round runs in full. That fails closed, so it is safe, but incremental rounds will not trigger in practice until the grant is added. Grant it (read-only) before turning `INCREMENTAL_REVIEW_ENABLED` on.
 
-- `cmdRun` does not decide the mode or build the incremental package.
-- The apply step does not write the record.
+`INCREMENTAL_REVIEW_ENABLED` stays `false` in this change, so runtime review rounds are still full until the switch is turned on separately.
+
+Not wired yet (part 2b):
+
 - Threads are not closed on an incremental round.
 - The `needs_full_review` hop is not sent; `reviewerEscalation` and `escalationAllowed` exist and are tested only.
-- The scorecard has no incremental rows yet.
+- The scorecard has no incremental rows yet: `review_mode`, escalation by trigger, cost and time-to-acceptance replace the `repeated_finding` placeholder.
 
 **The record.** Each review round leaves a hidden marker, `<!-- skid-factory:review-round v=1 data=<base64url JSON> -->`, in the factory bot's review comment. Only comments by the factory bot count. Another author's marker (a forged one, or one quoted by a human) is ignored. A bot marker that does not parse, or names another PR, is untrusted if it is newer than the newest valid record, and that forces a full review. A record over 50,000 characters is not written, which also forces a full review. The record holds:
 
@@ -156,7 +160,7 @@ Not wired yet (part 2):
 
 **Digests.** A file's digest is a SHA-256 of its own added and removed lines, in order, truncated to 16 hex characters. Context lines, `@@` headers and line numbers are left out. So a hunk that only moves, because a merge of `main` shifted it, keeps its digest. A merge of `main` that brings other people's code adds no file to the PR's diff, so it does not change the changed set.
 
-**Triggers.** A round is full, whatever the diff, when any of these holds. Part 2 writes the reason to `run.json` and the start comment; part 1 returns it from `decideReviewMode`.
+**Triggers.** A round is full, whatever the diff, when any of these holds. `run.json` records the reasons (`review_triggers`); `decideReviewMode` returns them.
 
 | Trigger | When |
 |---|---|
@@ -174,7 +178,7 @@ Not wired yet (part 2):
 
 **The package.** An incremental round's prompt has these sections, each fenced with a random nonce tag, so issue or PR text cannot close one: the previous review (at most 30 comments, each capped at 1,500 characters, with "N more not shown"), the carried contract rules (at most 40), the requirements, the changed files' diffs, the failing test names (at most 40), and the open threads with their ids. The changed-file diffs are not capped, so a very large change is caught by the `size` trigger before it gets here.
 
-**Rollout.** Turning the switch on is a separate change, after part 2 is wired and the scorecard shows incremental rounds agree with full ones (the audit sample is how that is measured). Until then the switch stays off.
+**Rollout.** Turning the switch on is a separate change, after part 2b is wired and the scorecard shows incremental rounds agree with full ones (the audit sample is how that is measured). Until then the switch stays off.
 
 ## External dependencies
 
