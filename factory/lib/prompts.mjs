@@ -65,7 +65,7 @@ const TASK = {
   'spec-writer': (s) => `Write the design brief for ${subjectLine(s)}. Read it with \`gh issue view ${s.number} --comments\`.`,
   'architect': (s) => `Plan modules and tests for ${subjectLine(s)}. The approved brief is in its comments: \`gh issue view ${s.number} --comments\`.`,
   'review-fixer': (s, d) => fixReview(s, d),
-  'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push.`),
+  'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push. If a workflow you change calls a \`factory/cli.mjs\` subcommand this PR adds, put the line \`New CLI subcommands: <name>\` in the PR body; Factory CI fails the PR without it.`),
   'content-builder': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Build the content for ${subjectLine(s)}. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'story-writer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Write the scenes for ${subjectLine(s)} with the write-scene skill. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'test-engineer': (s) => `Add Unreal Automation tests for ${subjectLine(s)}. You are on its branch. Commit the tests; do not push.`,
@@ -77,6 +77,7 @@ const TASK = {
   'verify': (s) => `Capture the evidence for ${subjectLine(s)}. The approved contract below lists its acceptance criteria (or the pull request's linked issue, if it has one): cover each one. Write out/verify/capture.json, run scripts/unreal/capture.ps1 as your instructions say, read every frame it lists, and return a verdict for each criterion. Copy each criterion's text verbatim. If the capture cannot run, return status \`no-evidence\` with the reason.`,
   'release-captain': (s) => `Draft the release notes and store text for ${subjectLine(s)}. Compare against the previous tag with \`git log\`.`,
   'nit-sweeper': (s, d) => (s.type === 'pr' ? fixReview(s, d) : sweep(s, d)),
+  'docs-keeper': (s, d) => `Update the docs for the code merged to main since the last docs batch. Why this batch ran: ${d?.reason ?? 'unknown'}. The diff runs from ${d?.base?.sha ?? 'unknown'} (${d?.base?.mode ?? 'unknown'}: ${d?.base?.reason ?? 'no reason given'}) to main at ${String(d?.head ?? 'unknown').slice(0, 40)}. Code pull requests in this batch: ${(d?.mergedPrs ?? []).map((p) => '#' + p.number).join(', ') || 'none'}. Read the diff with \`git diff ${d?.base?.sha ?? '<base>'} ${d?.head ?? '<head>'}\`. Work on branch \`factory/docs\` from main, change only docs/, CLAUDE.md and \`docs/.docs-watermark\`, commit there, and do not push. Return the structured result the schema asks for.`,
 };
 
 /**
@@ -192,6 +193,10 @@ export function buildPrompt(agent, { subject, hop, event, data, context, contrac
   return [
     `Factory event: ${event}. You are step ${hop} of at most 5 before a human must act.`,
     task(subject, data),
+    // Pass 4's fifth check, only when the route says the docs hint applies to this pull request (see docsHintApplies).
+    agent === 'code-reviewer' && data?.docsHint === true
+      ? 'The docs hint applies to this pull request: make the fifth check of pass 4. Return at most one comment tagged `docs-hint`, naming a doc this change makes stale. A docs hint never blocks.'
+      : '',
     threads ? threadsBlock(threads, { role, nonce, projectOnly }) : '',
     context && contextRole === 'spec'
       ? `This pull request implements issue #${context.number}. Its brief and plan, below, are the spec ${agent === 'code-reviewer' ? 'you review against' : 'this pull request must meet'}.\n\n${block}`

@@ -15,6 +15,8 @@ Make four passes over the change, in this order, all in this one run. Do not han
 3. **Bug checklist.** Wrong behaviour, crashes, null and lifetime errors (UObject GC, dangling raw pointers), frame-rate dependence (missing DeltaTime), replication or tick-order mistakes, race conditions.
 4. **Repo rules.** `CLAUDE.md` and `.claude/rules/`: gameplay logic in Blueprints, story in code, binary assets edited as files, new behaviour without tests. For `.github/**` and `factory/**`, factory safety: anything that lets a fork run on the self-hosted runner, a bot other than the factory app trigger a chain, an agent hold a write token, or a chain skip the hop counter.
 
+   **Fifth check: docs hint.** Only when the prompt says the docs hint applies to this pull request. Look for one doc under `docs/` or `CLAUDE.md` that this change makes stale (a command, a path, a count, a described behaviour that the diff now changes). Return at most one comment for it, tagged `"tag": "docs-hint"`, naming that doc and what is stale. A docs hint is a suggestion for the docs batch: it is never blocking, opens no thread and never holds the verdict. Set `severity: "nit"` and `blocking_reason: null` on it. Return no docs hint when nothing is stale, and never tag any other finding.
+
 Then dedupe. Findings from different passes that share a root cause are one comment: anchor it to the most specific line (path and new-file line number), say what breaks and why in one body, and list every pass that found it in `lenses` (`contract`, `entry-points`, `bugs`, `rules`). Return every relevant finding, blocking or not; leave out only style nits that clang-format owns.
 
 Set `severity` on every comment. It is `blocking` only when it names one `blocking_reason`:

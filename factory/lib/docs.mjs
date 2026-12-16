@@ -8,7 +8,7 @@ const DAY_MS = 86400000;
 /** The SHA in the watermark file: exactly one full 40-character lowercase SHA, then an optional newline. Else null. */
 export function parseWatermark(text) {
   if (typeof text !== 'string') return null;
-  const m = /^([0-9a-f]{40})\n?$/.exec(text);
+  const m = /^([0-9a-f]{40})\r?\n?$/.exec(text);
   return m ? m[1] : null;
 }
 

@@ -44,9 +44,37 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `verify.requested` dispatch (after the reviewers, perf, tests and CI are green on a head commit). Off in this build: `VERIFY_ENABLED = false` in `factory/lib/config.mjs`, so nothing is dispatched and the route ignores one | verify (captures evidence; a route-decided skip stays on hosted and sets the status without a model) | Windows editor, or hosted when skipped |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
-| weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+| weekly schedule, manual `workflow_dispatch` of `factory.yml`, or a code pull request merged to `main` (`pull_request` closed and merged), when the [docs batch](#docs-batch) rules say so | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)), one batch on `factory/docs` | hosted |
 | weekly schedule or manual `workflow_dispatch` of `factory.yml`, while the `factory:nits` issue has open items | nit-sweeper, one run per area group (at most six; a group touching `Source/` runs on the Windows lane so it can compile) | hosted, or Windows |
 | `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
+
+## Docs batch
+
+docs-keeper keeps `docs/` and `CLAUDE.md` true to the merged code. It is a batch on the hosted lane: one run covers every code pull request merged since the watermark, not one run per merge. The rules live in `factory/lib/docs.mjs` and `factory/lib/routes.mjs`; the constants in `factory/lib/config.mjs`.
+
+**Triggers.** The route job gathers the facts itself (`docsFacts` in `factory/cli.mjs`), because its checkout is sparse and does not hold the history. The weekly schedule and a manual `workflow_dispatch` of `factory.yml` also wake nit-sweeper; each is decided on its own, and neither suppresses the other. A code pull request closed and merged into `main` triggers the batch too. A pull request closed without merging, one into another branch, and a docs-only merge wake nothing.
+
+**When it runs** (`docsTrigger`), checked in order:
+
+1. An open `factory/docs` pull request wins: nothing wakes until it merges or closes.
+2. A changed milestone id (`factory/milestone.json`) wakes it, even with no code pull requests.
+3. No code pull requests since the watermark: no wake and no model call.
+4. At least `DOCS_PR_THRESHOLD` (5) code pull requests wake it.
+5. Otherwise, one code pull request wakes it when the watermark is `DOCS_MAX_AGE_DAYS` (7) days old, or is missing or malformed.
+
+A code pull request is any merged change outside `docs/`, `CLAUDE.md` and the watermark file.
+
+**Watermark.** `docs/.docs-watermark` holds the full SHA of `main` that the docs were last brought up to. A batch diffs from it to the head of `main`. The watermark moves when the batch's pull request merges, so a person's merge is what advances it. A watermark counts only when it parses and `main` contains it.
+
+**First run.** A missing, malformed or unreachable watermark never diffs from the repository root. The base is the merge of the newest pull request within `DOCS_FIRST_RUN_DAYS` (14). With no merge in that window the run wakes nothing and says why. The pull request body names the first-run base and what it does not cover.
+
+**One pull request at a time.** Only one `factory/docs` pull request is open. A run that finds one open opens nothing, and `apply` refuses a second. A batch that is closed without merging leaves the watermark where it was, so its changes are part of the next batch's diff.
+
+**Watermark-only batches.** A batch with no drift still commits the watermark and opens a watermark-only pull request, so the watermark moves when a person merges it. A run whose watermark already equals the head, with nothing else to change, opens nothing.
+
+**Scope.** docs-keeper changes only `docs/`, `CLAUDE.md` and the watermark file. It never changes story data, `docs/story/`, `docs/art-briefs/`, `docs/originality/`, code or binaries; `apply` refuses the bundle when it does. Where the code contradicts a design decision, it leaves the doc alone and lists the contradiction in the pull request body.
+
+**Docs hint.** On a code pull request, code-reviewer may make one `docs-hint` comment naming a doc that the change makes stale. The hint shows once in the review body as `Docs hint: …`. It is never blocking, opens no thread, never changes the verdict or status, never triggers `review.changes` and never goes to the nits issue. It applies only to a code pull request that does not already touch `docs/` or `CLAUDE.md`, and never to a `factory/docs` pull request. A second tagged comment is dropped with a note, and a tagged `blocking` is demoted to a hint.
 
 ## What blocks a PR
 
@@ -111,7 +139,7 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 - the latest Factory CI run for that exact commit concluded `success` (checked directly, and linked in the announcement).
 - While verify is on (`VERIFY_ENABLED`), `factory/verify` is set: success, or an error whose description begins `No evidence:`. Verify is advisory, so a "No evidence" result still pings, with the reason in bold. The ping links the evidence comment and lists any `not_matched` criteria in bold (see [Verify](#verify)). While verify is off (this build), the ping does not wait for `factory/verify` and has no verify line.
 
-The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
+The check runs in its own `ready` job after apply (`factory/lib/ready.mjs`, `node factory/cli.mjs ready`). That job is serialized per PR by the concurrency group `factory-ready-pr-<n>` in `.github/workflows/factory.yml`, so two reviewers that finish together never race: the group has no agent in its key. The check posts the ping first, then re-reads the PR's comments; the lowest comment id carrying this head SHA's marker wins, and a losing post deletes itself and sends no reviewer request or label. It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
 ## Acting on reviews
 
@@ -161,6 +189,7 @@ Verify is the screenshot and GIF proof on a factory PR, posted before a human is
 `scripts/unreal/capture.ps1` has three modes. `-Preflight` checks the project, the engine, the game binaries and the reference map `Content/Maps/L_Harborline_Course.umap`, runs the probe, and then refuses. `-Capture <request.json>` checks the request and runs it. `-Determinism` runs the reference track `factory/capture/harborline-course.json` twice and compares the runs with `capture-compare`. Every run has a five-minute timeout and uses no Unreal MCP server. Exit codes: 0 done; 1 the request or a check failed; 2 cannot run, with the last line `REASON: ...`.
 
 **Switched off.** `$HookBuilt` in `capture.ps1` is `false`, so every mode refuses with `REASON: hook built, not yet calibrated and switched on (see #86)` and exits 2. Turning it on needs the tolerance calibrated on the reference runner (BATTLESTATION-unreal, RTX 4090), a determinism run that passes, and reviewed PNGs. That is #86, with a human deciding. Until then the PR body must not cite a capture as evidence. With the gate on, verify would post `No evidence: <reason>` with no model call, and every PR that is not skipped would get that error, so the gate stays off.
+**Game-side hook: partly built.** The pure capture types (request, manifest, schedule, input state, warm-up gate, frame-step audit, SHA-256, GIF writer and sim-state hasher) now live in `SkidPatrolCore` under `Public/Capture/` (#95). The game adapter, `capture.ps1` and the determinism test are not built, so frame-indexed input replay and capture still do not run. `capture.ps1 -Preflight` refuses with a `REASON:` line and exits 2. With the gate on, verify would post `No evidence: <reason>` with no model call, and every PR that is not skipped would get that error. The gate keeps that from happening in this build. Building the hook is a human decision: it needs a systems issue and plan, which a human files.
 
 **Limits.** At most 8 files per PR, 1.5 MB per PNG, 6 MB per GIF, GIFs up to 8 s at 12 fps or slower, 640 px wide. `vetEvidence` checks the actual bytes (PNG and GIF signatures, GIF frame delays), not the file name, and names every file it drops. Files are untrusted: apply validates and uploads them and never runs them.
 
@@ -206,6 +235,30 @@ While an issue or PR is open the apply job only adds each run (stopped ones too)
 
 For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Review threads are counted too: factory threads opened, resolved, reopened and still open, with the rounds from open to resolve, and human threads for context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
+**Lifecycle fields in each run.** Every ledger entry may carry these, and an old entry without them reads as `–` in the report, never as zero:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `queued_s` | whole seconds, or absent | From the run's creation to the agent job starting, read from the Actions API once, at the start of the job. Best effort: no run id, a failed or slow lookup (about 5 s, one try), or a gap that runs backwards leaves it absent, and the job still runs. |
+| `disposition` | `applied`, `dropped`, `none` | What the apply step did with the run's result. `applied`: the result was published (or was tried). `dropped`: the PR head moved or the PR closed while the agent ran, so nothing was published. `none`: the run stopped before a result (`stop.json`), so there was nothing to publish. |
+| `disposition_reason` | one line, at most 200 characters | Why a result was dropped, with credentials and tokens redacted. Present with `dropped`. |
+| `publish` | `ok`, or `{ "failed": [ops] }` | For an applied run: `ok` when every effect landed; otherwise the ops that did not land, the op that threw and the ones never attempted after it. Absent for `dropped` and `none`. |
+| `work` | object, implementers only | The implementer's work package: `criteria` (acceptance criteria in the brief), `review_round`, `modules` (the `Source/` modules the change touched, against `main`), `files_added`, and `unattended`. `unattended` is true only when the implementer reported `ready`, its commit was pushed and published, and its result listed no `lore_assets`. A run with `lore_assets` is false even when pushed, because a human must submit those binaries to Lore from the editor before merging. Written at the run and completed at apply. |
+
+A stale-head drop is recorded as outcome `stale` with `disposition: dropped`. It used to be recorded as `result`, which made a dropped run read as a finished one. Recording never fails the job: `--dry-run` records nothing, and a failed write is logged and skipped.
+
+`node factory/cli.mjs scorecard report` takes three flags on top of `--limit` and `--json`:
+
+- `--out <dir>` creates the directory and writes exactly two files, `factory-metrics.md` and `factory-metrics.json`. A directory inside the repository is refused unless both files are git-ignored, so a report never shows up as a change to commit.
+- `--summary` appends the markdown to `$GITHUB_STEP_SUMMARY`. Outside Actions, where that variable is unset, it prints a notice and exits 0.
+- `--load <path>` reads the runner's load CSV. It defaults to `$SKID_RUNNER_LOAD_CSV`, then `C:\actions-runner\metrics\load.csv`.
+
+With no output flag the markdown goes to stdout. A missing input (no GitHub access for the history, no load file) is shown in the report and never fails the command.
+
+Rates in the report show their sample sizes (`n/d`). The runner-load section is descriptive only: it recommends nothing.
+
+**Load file contract.** One row per sample, with a header line. Headers are matched case-insensitively, and `-` or spaces read as `_`. Required: a time column (`time`, `timestamp`, `datetime`, `date_time`, `ts` or `at`, parsed with JavaScript's `Date.parse`; write an explicit zone such as `Z` or `+00:00`, because a time with no zone is read as the host's local time), active jobs (`active_jobs`, `active`, `jobs`, and a few variants) as a whole number, and free RAM (`free_ram_gb`, `ram_gb`, `free_ram_mb`, `ram_mb`, and variants). A RAM column whose name ends in `_mb` is divided by 1024; a bare `ram` is read as GB. CPU and GPU percentages (`cpu`, `cpu_pct`, `gpu`, `gpu_pct`, and variants) are optional. A row with a fractional or negative job count, an unreadable time, a non-numeric value or the wrong number of cells is skipped and counted in the report. A missing file, an empty file, or a file missing a required column renders as one line in the Runner load section, naming the cause. The factory does not collect this file; it is written by the runner host.
+
 ## Outcomes
 
 Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcome.mjs`, and nothing else invents these strings. The finalize step (`cli.mjs finalize`, always run, even after a failure or cancel) reads what the run left behind, decides the outcome, writes it to `run.json` and the start comment, and says which writes landed.
@@ -215,7 +268,7 @@ Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcom
 | `completed` | The result was validated and published. | Nothing. |
 | `blocked` | The factory stopped before the work could finish (a pinned contract was edited, a prerequisite was missing, or the agent reported a blocker). | A human fixes the named cause. For a pinned contract change, edit the contract, then remove and re-add `spec:approved`. |
 | `rejected` | The factory refused the request itself (a non-human approval, an issue with no single kind). | A human corrects the issue and re-applies the label. |
-| `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped. | None; the new head gets its own run. |
+| `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped (`disposition: dropped`). Such a run used to be recorded as `result`; it is now always `stale`. | None; the new head gets its own run. |
 | `cancelled` | The Actions run was cancelled. | Re-trigger the event, or re-add the label. |
 | `agent_failed` | The model run failed: non-zero exit, timeout, or no structured output. | Re-run the step. This is the only outcome where a fresh model call is the recovery. |
 | `validation_failed` | The saved result or bundle failed validation, or a republish pre-flight check refused. | A maintainer reads the run log. Do not republish. |
@@ -223,6 +276,8 @@ Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcom
 | `permission_denied` | GitHub refused the write because the token lacks the `workflows` permission (or another 403). | A maintainer grants the permission, then runs `republish`. No new model call. |
 
 Two rules decide the tricky cases. A `permission_denied` is only a refusal that names the `workflows` permission or returns 403; any other failed write is `publication_failed`. And `stale` and `permission_denied` take precedence over `publication_failed`, because they say more about what to do.
+
+**A workflow PR that adds a subcommand.** The finalize step runs the default branch's `cli.mjs`, and a PR that adds a subcommand (say `prune`) and calls it from a workflow reaches finalize before main has it. Finalize first asks main for its subcommand names (`cli.mjs --commands`; a main without that flag answers with its usage line instead). When main lacks `finalize` itself, the step skips: it writes a `::notice::` and a "Finalize skipped" job-summary section, writes no `out/run.json` and no preserve output, and exits 0. The run therefore records no outcome and the start comment is not updated. Every other failure keeps its exit code, and `apply` and `push` are unchanged. Factory CI enforces the other half of the rule: a pull request whose changed workflows call a subcommand the base's `cli.mjs` lacks fails unless its description has a line `New CLI subcommands: <name>[, <name>…]` naming it. The failure message shows the line to add. The check runs on `opened`, `synchronize` and `reopened` only, so editing the description does not re-run it, and a UI re-run reuses the original payload: after adding the line, push a commit (an empty one is fine) or close and reopen the pull request. The first runs after such a PR merges are the first real use of the skip path, so a reviewer should check their logs.
 
 **Preserved runs.** `publication_failed` and `permission_denied` are the two preserved outcomes. Their result, branch bundle and records go into the artifact `factory-<agent>-preserved`, kept 30 days (the start comment says when it expires). Nothing else is preserved: a failed agent run has no finished work to keep.
 
@@ -316,6 +371,7 @@ Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes p
 | perf-sentinel wakes on `check_run` success | Wakes on `workflow_run` of **Factory CI** | Check runs created by Actions do not trigger workflows. |
 | Lore for code and binaries | Binaries in Lore; code and text on GitHub, both in the same folder | The factory uses GitHub as its event bus. Agents can't submit to Lore (it has no write path that goes through `apply`), so content-builder's assets travel in the run artifact and a human submits them. |
 | perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
+| docs-keeper as a weekly cloud scheduled task (Anthropic cloud, `/schedule`) that opens `factory/docs-<date>` | A hosted batch woken by the router: the weekly schedule, a manual dispatch, a merged code pull request, and the [docs batch](#docs-batch) rules. Every batch uses one `factory/docs` branch, and only one of its pull requests is open at a time. | A cloud task sits outside the factory's event bus, so it cannot see merges, the watermark or the open pull request. One branch and one open pull request keep the docs queue reviewable. |
 | One concurrency group per bulk-fix issue (`factory-nits`) | No shared group. Nits are recorded and settled by read-modify-write on the issue: re-read to check `updated_at`, write, then verify the items are present; three attempts (`factory/lib/nits.mjs`). | GitHub keeps one pending run per group and cancels the rest, so a shared group would drop nits in a burst, the fault the per-thread groups avoid. The window between the verify read and another writer's write is not closed: a nit lost there is not re-filed automatically. |
 
 ## Setting it up

@@ -33,6 +33,8 @@ on:
 
 permissions: {}
 
+# The ready job (after apply) is the one PR-keyed exception: its group has no agent, so the readiness
+# check runs once per PR at a time (see factory/lib/ready.mjs).
 # No workflow-level concurrency. GitHub keeps one pending run per group and cancels the rest, so a
 # burst of labels on one issue (triage adds several at once) used to drop the one that mattered.
 # Instead the agent and apply jobs queue per thread and agent: events that wake no one never enter a
@@ -294,6 +296,48 @@ jobs:
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out
 
+  # The ready ping, after every apply. It is its own job so one group can serialize it per PR: the
+  # group has no agent in its key, so two reviewers that finish together run one at a time, and the
+  # second reads the first's comment. The apply jobs keep their agent-keyed groups, so no apply
+  # effect waits on or is cancelled by this job.
+  ready:
+    needs: [route, apply]
+    if: always() && needs.route.outputs.count != '' && needs.route.outputs.count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write          # the ping comment, and deleting a losing one
+      pull-requests: write   # requested reviewers
+      statuses: read
+    concurrency:
+      group: factory-ready-pr-${{ matrix.wake.subject.type == 'pr' && matrix.wake.subject.number || 'none' }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        wake: ${{ fromJSON(needs.route.outputs.wake) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Announce ready (serialized per PR)
+        run: node factory/cli.mjs ready --wake "$WAKE"
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+
   apply:
     needs: [route, agent-hosted, agent-windows]
     if: always() && needs.route.outputs.count != '' && needs.route.outputs.count != '0'
@@ -361,7 +405,22 @@ jobs:
       - id: finalize
         name: Finalize outcome
         if: always()
-        run: node factory/cli.mjs finalize --wake "$WAKE" --out out
+        run: |
+          # This job runs the default branch's cli.mjs (the trusted checkout above). A workflow PR that adds a
+          # subcommand reaches this step before main has it, so ask main for its names first. Only when main lacks
+          # finalize does the step skip: a notice, no outcome, no out/ files, no preserve output. Every other failure
+          # keeps its exit code. main answers --commands with its names; a main without that flag answers with its
+          # usage line (exit 64, "usage: factory/cli.mjs <a|b|...>"), and that line is read instead.
+          probe=$(mktemp)
+          names=$(node factory/cli.mjs --commands 2>"$probe") || names=$(sed -n 's/^usage: factory\/cli\.mjs <\(.*\)>$/\1/p' "$probe" | head -n 1 | tr '|' '\n')
+          rm -f "$probe"
+          if [ -n "$names" ] && ! printf '%s\n' "$names" | grep -qx 'finalize'; then
+            msg="finalize: \`factory/cli.mjs finalize\` is not in the default branch's cli.mjs (a workflow PR adding it?). Skipped. The outcome is not recorded for this run."
+            echo "::notice::$msg"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '### Finalize skipped\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"; fi
+            exit 0
+          fi
+          node factory/cli.mjs finalize --wake "$WAKE" --out out
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           PUSH_OUTCOME: ${{ steps.push.outcome }}
