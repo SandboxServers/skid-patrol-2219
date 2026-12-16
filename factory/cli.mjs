@@ -39,7 +39,7 @@ import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS, INCREMENTAL_REVIEW_ENABLED } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
@@ -49,6 +49,7 @@ import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended 
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
+import { reviewRoundPlan } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
@@ -636,9 +637,12 @@ export async function cmdRun(a, { gh: given } = {}) {
   // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
   // apply adds what the change touched.
   let work = null;
+  // The review round's fields (review_mode, triggers, changed paths, audit), set once a code-reviewer round is planned.
+  let roundFields = null;
   const record = (outcome, modelCalls, stdout) => {
     const t = { ...telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) }), queued_s: queued };
     if (work) t.work = work;
+    if (roundFields) Object.assign(t, roundFields);
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
     summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
   };
@@ -757,7 +761,20 @@ export async function cmdRun(a, { gh: given } = {}) {
   // Reviewers and the test-engineer are told a known external wait (and not to report it as a defect).
   const dependency = (agent === 'code-reviewer' || agent === 'test-engineer') && gh && w.subject?.number
     ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency });
+  // Incremental review (#122), behind INCREMENTAL_REVIEW_ENABLED (`--incremental` overrides it). A later code-reviewer
+  // round gets the prior findings and the changed files. With the switch off this makes no GitHub call and the prompt is unchanged.
+  let incremental;
+  if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
+    const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
+    try {
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn });
+      incremental = plan.incremental;
+      roundFields = plan.review;
+    } catch (e) {
+      console.error(`incremental review: this round runs in full; the plan could not be made: ${e.message}`);
+    }
+  }
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
