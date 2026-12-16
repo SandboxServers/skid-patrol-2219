@@ -2,12 +2,34 @@
 
 #include "SkidCombatComponent.h"
 #include "SkidPracticeDrone.h"
+#include "SkidCourierRoute.h"
+#include "SkidCourseLanes.h"
 #include "SkidHoverMovementComponent.h"
 #include "SkidHitscan.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "CollisionQueryParams.h"
 #include "WorldCollision.h"
+
+namespace
+{
+	/** The feedback event a shot raises, if any. Ignored raises nothing. */
+	TOptional<ESkidCombatFeedback> FeedbackFor(ESkidShotOutcome Outcome)
+	{
+		switch (Outcome)
+		{
+			case ESkidShotOutcome::ShieldHit:
+				return ESkidCombatFeedback::ShieldHit;
+			case ESkidShotOutcome::ArmourHit:
+				return ESkidCombatFeedback::ArmourHit;
+			case ESkidShotOutcome::Destroyed:
+				return ESkidCombatFeedback::Destroyed;
+			case ESkidShotOutcome::Ignored:
+				break;
+		}
+		return TOptional<ESkidCombatFeedback>();
+	}
+}
 
 USkidCombatComponent::USkidCombatComponent()
 {
@@ -31,20 +53,32 @@ void USkidCombatComponent::SetAimSource(bool bUseAimPointNow, FVector2D InAimPoi
 	AimPoint = InAimPoint;
 }
 
-void USkidCombatComponent::RegisterTarget(ASkidPracticeDrone* Target)
+void USkidCombatComponent::SetLaneContext(const USkidCourierRoute* Route)
 {
-	if (!Target)
+	LaneRoute = Route;
+}
+
+void USkidCombatComponent::RegisterTarget(TScriptInterface<ISkidShotTarget> Target)
+{
+	ISkidShotTarget* Interface = Target.GetInterface();
+	if (!Interface)
 	{
 		return;
 	}
-	for (const TWeakObjectPtr<ASkidPracticeDrone>& Existing : Targets)
+	for (const TWeakInterfacePtr<ISkidShotTarget>& Existing : Targets)
 	{
-		if (Existing.Get() == Target)
+		if (Existing.GetObject() == Target.GetObject())
 		{
 			return;
 		}
 	}
-	Targets.Add(Target);
+	Targets.Add(Interface);
+}
+
+void USkidCombatComponent::UnregisterTarget(TScriptInterface<ISkidShotTarget> Target)
+{
+	Targets.RemoveAll([&Target](const TWeakInterfacePtr<ISkidShotTarget>& Existing)
+		{ return !Existing.IsValid() || Existing.GetObject() == Target.GetObject(); });
 }
 
 void USkidCombatComponent::BindToStepSource(USkidHoverMovementComponent* Source)
@@ -83,11 +117,13 @@ void USkidCombatComponent::ResetCombat()
 	Trigger.Reset();
 	bFirstStepPending = false;
 	ShotCount = 0;
+	ShotBlockedCount = 0;
+	BlockedCueCooldownSeconds = 0.f;
 	ShotStepLog.Reset();
 	LastShotHit.Reset();
-	for (const TWeakObjectPtr<ASkidPracticeDrone>& Target : Targets)
+	for (const TWeakInterfacePtr<ISkidShotTarget>& Target : Targets)
 	{
-		if (ASkidPracticeDrone* Drone = Target.Get())
+		if (ASkidPracticeDrone* Drone = Cast<ASkidPracticeDrone>(Target.GetObject()))
 		{
 			Drone->ResetDrone();
 		}
@@ -98,14 +134,15 @@ void USkidCombatComponent::ResetCombat()
 void USkidCombatComponent::HandleFixedStep(float StepSeconds, int64 StepIndex)
 {
 	++StepsSeen;
+	BlockedCueCooldownSeconds = FMath::Max(0.f, BlockedCueCooldownSeconds - StepSeconds);
 
 	// Fallback placement: a drone spawned before the skid's hover plane was known sits at the PlayerStart height until
 	// the first step that knows the plane. It is placed before this step's shot, so the shot meets it.
 	if (StepSource.IsValid() && StepSource->IsHoverPlaneCaptured())
 	{
-		for (const TWeakObjectPtr<ASkidPracticeDrone>& Target : Targets)
+		for (const TWeakInterfacePtr<ISkidShotTarget>& Target : Targets)
 		{
-			if (ASkidPracticeDrone* Drone = Target.Get())
+			if (ASkidPracticeDrone* Drone = Cast<ASkidPracticeDrone>(Target.GetObject()))
 			{
 				if (!Drone->IsPlacedAtHover())
 				{
@@ -135,9 +172,9 @@ void USkidCombatComponent::HandleFixedStep(float StepSeconds, int64 StepIndex)
 		Raise(ESkidCombatFeedback::WeaponReady);
 	}
 
-	for (const TWeakObjectPtr<ASkidPracticeDrone>& Target : Targets)
+	for (const TWeakInterfacePtr<ISkidShotTarget>& Target : Targets)
 	{
-		if (ASkidPracticeDrone* Drone = Target.Get())
+		if (ASkidPracticeDrone* Drone = Cast<ASkidPracticeDrone>(Target.GetObject()))
 		{
 			Drone->StepFixed(StepSeconds);
 		}
@@ -178,29 +215,61 @@ void USkidCombatComponent::FireShot(int64 StepIndex)
 	FCollisionQueryParams QueryParams(FName(TEXT("SkidPracticeShot")), false);
 	QueryParams.AddIgnoredActor(Owner);
 
-	// Only the practice drone takes the shot. Other dynamic actors on the line are passed over, not hit, so a prop
-	// or another pawn cannot absorb a shot meant for the drone.
+	// Only a shot target takes the shot. Other dynamic actors on the line are passed over, not hit, so a prop or
+	// another pawn cannot absorb a shot meant for a target. The trace is already limited to the weapon's range.
 	TArray<FHitResult> Hits;
 	World->LineTraceMultiByObjectType(Hits, Start, End, ObjectParams, QueryParams);
-	ASkidPracticeDrone* Drone = nullptr;
+	ISkidShotTarget* Target = nullptr;
 	for (const FHitResult& Candidate : Hits)
 	{
-		if (ASkidPracticeDrone* Found = Cast<ASkidPracticeDrone>(Candidate.GetActor()))
+		if (ISkidShotTarget* Found = Cast<ISkidShotTarget>(Candidate.GetActor()))
 		{
-			Drone = Found;
+			Target = Found;
+			LastShotHit = Candidate.GetActor();
 			break;
 		}
 	}
-	LastShotHit = Drone;
-	if (!Drone)
+	if (!Target)
+	{
+		LastShotHit.Reset();
+		return;
+	}
+	if (!Target->CanReceiveShot())
 	{
 		return;
 	}
-	const TOptional<ESkidCombatFeedback> Feedback = Drone->ReceiveShot(WeaponSpec.DamagePerHit, Dir);
+
+	// The lane rule applies only to a gated target, and only when a course is set. Practice has no course.
+	if (Target->IsLaneGated())
+	{
+		if (const USkidCourierRoute* Route = LaneRoute.Get())
+		{
+			const FVector2D Shooter(Origin.X, Origin.Y);
+			const int32 ShooterLane = FSkidCourseLanes::ClassifyShooterLane(Shooter, *Route);
+			if (!FSkidCourseLanes::ShotCounts(ShooterLane, Target->GetShotLane(), Target->GetShotLaneDistanceCm(), Route->GetFinalStraightStartCm()))
+			{
+				RaiseShotBlocked();
+				return;
+			}
+		}
+	}
+
+	const TOptional<ESkidCombatFeedback> Feedback = FeedbackFor(Target->ReceiveShot(WeaponSpec.DamagePerHit, Dir));
 	if (Feedback.IsSet())
 	{
 		Raise(Feedback.GetValue());
 	}
+}
+
+void USkidCombatComponent::RaiseShotBlocked()
+{
+	++ShotBlockedCount;
+	if (BlockedCueCooldownSeconds > 0.f)
+	{
+		return;
+	}
+	BlockedCueCooldownSeconds = ShotBlockedMinIntervalSeconds;
+	Raise(ESkidCombatFeedback::ShotBlocked);
 }
 
 void USkidCombatComponent::Raise(ESkidCombatFeedback Event)

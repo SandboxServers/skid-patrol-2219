@@ -7,6 +7,7 @@
 #include "SkidDamageModel.h"
 #include "SkidCombatFeedback.h"
 #include "SkidPracticeDroneModel.h"
+#include "SkidShotTarget.h"
 #include "SkidPracticeDrone.generated.h"
 
 class USphereComponent;
@@ -18,7 +19,7 @@ class UMaterialInstanceDynamic;
  * the collision, the hit visuals and the completion event. Visual timers advance in Tick and never touch gameplay.
  */
 UCLASS()
-class SKIDPATROL_API ASkidPracticeDrone : public AActor
+class SKIDPATROL_API ASkidPracticeDrone : public AActor, public ISkidShotTarget
 {
 	GENERATED_BODY()
 
@@ -47,8 +48,11 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Drone")
 	float GetWreckSecondsRemaining() const { return Model.WreckSecondsRemaining; }
 
-	/** Applies one hit and raises its visual. Returns the feedback, or nothing for a hit on the wreck. */
-	TOptional<ESkidCombatFeedback> ReceiveShot(float Damage, FVector2D ShotDirection);
+	/** Applies one hit and raises its visual. Ignored for a hit on the wreck. Not lane-gated. */
+	virtual ESkidShotOutcome ReceiveShot(float Damage, FVector2D ShotDirection) override;
+	virtual FVector2D GetShotTargetPositionCm() const override;
+	virtual float GetShotTargetRadiusCm() const override;
+	virtual bool CanReceiveShot() const override;
 
 	/** Advances the gameplay state by one fixed step. */
 	void StepFixed(float DeltaSeconds);

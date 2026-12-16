@@ -99,12 +99,28 @@ ASkidPracticeDrone::ASkidPracticeDrone()
 	BurstMesh->SetVisibility(false);
 }
 
-TOptional<ESkidCombatFeedback> ASkidPracticeDrone::ReceiveShot(float Damage, FVector2D ShotDirection)
+FVector2D ASkidPracticeDrone::GetShotTargetPositionCm() const
+{
+	const FVector Location = GetActorLocation();
+	return FVector2D(Location.X, Location.Y);
+}
+
+float ASkidPracticeDrone::GetShotTargetRadiusCm() const
+{
+	return CollisionRoot ? CollisionRoot->GetScaledSphereRadius() : 0.f;
+}
+
+bool ASkidPracticeDrone::CanReceiveShot() const
+{
+	return !Model.IsDestroyed();
+}
+
+ESkidShotOutcome ASkidPracticeDrone::ReceiveShot(float Damage, FVector2D ShotDirection)
 {
 	const TOptional<ESkidCombatFeedback> Feedback = Model.ApplyHit(Damage);
 	if (!Feedback.IsSet())
 	{
-		return Feedback;
+		return ESkidShotOutcome::Ignored;
 	}
 
 	const FVector2D Dir = ShotDirection.IsNearlyZero() ? FVector2D(1.f, 0.f) : ShotDirection.GetSafeNormal();
@@ -132,7 +148,17 @@ TOptional<ESkidCombatFeedback> ASkidPracticeDrone::ReceiveShot(float Damage, FVe
 	}
 
 	ApplyVisibility();
-	return Feedback;
+	switch (Feedback.GetValue())
+	{
+	case ESkidCombatFeedback::ShieldHit:
+		return ESkidShotOutcome::ShieldHit;
+	case ESkidCombatFeedback::ArmourHit:
+		return ESkidShotOutcome::ArmourHit;
+	case ESkidCombatFeedback::Destroyed:
+		return ESkidShotOutcome::Destroyed;
+	default:
+		return ESkidShotOutcome::Ignored;
+	}
 }
 
 void ASkidPracticeDrone::StepFixed(float DeltaSeconds)
