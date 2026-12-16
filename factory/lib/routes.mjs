@@ -544,6 +544,14 @@ function routeWake(event, payload, ctx = {}) {
         ? wake('verify', prSubject, { data: p, lane: 'hosted', skipCapture: true, skip })
         : wake('verify', prSubject, { data: p })] };
     }
+    // A reviewer asked for a full review of this head (#122, needs_full_review). The hop and round come from the
+    // dispatch (cmdRoute): the rerun takes one hop and spends no fix round. Only a live head is reviewed.
+    if (payload.action === 'review.rerun') {
+      if (!p.pr) return { wake: [], ignore: 'review.rerun without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
+      return { wake: [wake('code-reviewer', subject, { data: { ...p, full_review: true } })] };
+    }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };
     return { wake: [], ignore: `dispatch ${payload.action} wakes no one` };

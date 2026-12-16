@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed, unlabeled]
   repository_dispatch:
-    types: [build.failed, dependency.cleared, factory.reconcile, infra.retry, playtest.reported, review.changes, session.summary, unreal.reported, verify.requested]
+    types: [build.failed, dependency.cleared, factory.reconcile, infra.retry, playtest.reported, review.changes, review.rerun, session.summary, unreal.reported, verify.requested]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]
@@ -127,6 +127,7 @@ jobs:
         env:
           HEAD_REF: ${{ matrix.wake.subject.headRef }}
       - name: Run agent (read-only token)
+        id: agent
         run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json --max-turns 150
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
@@ -137,12 +138,29 @@ jobs:
         run: node factory/cli.mjs bundle --wake "$WAKE" --result out/result.json --out out/branch.bundle
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
+      # Best effort (#91, part 2a): what an unfinished run left is kept as a checkpoint. It never fails the job and posts nothing.
+      - name: Checkpoint unfinished work
+        if: always() && steps.agent.outcome != 'skipped'
+        continue-on-error: true
+        run: node factory/cli.mjs checkpoint --wake "$WAKE" --result out/result.json --out out/checkpoint --ended "$AGENT_OUTCOME"
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
-          path: out/
+          path: |
+            out/
+            !out/checkpoint/
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-${{ matrix.wake.agent }}-checkpoint
+          path: out/checkpoint/
+          retention-days: 30
+          if-no-files-found: ignore
       # Only written when a run fails or a tool is denied. It can quote issue text and tool output,
       # and this repository is public, so it is kept apart from the result and only briefly.
       - uses: actions/upload-artifact@v4
@@ -343,6 +361,7 @@ jobs:
         run: |
           "at=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_OUTPUT
       - name: Run agent (read-only token)
+        id: agent
         run: node factory/cli.mjs run --wake "$env:WAKE" --out out/result.json --max-turns 150
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
@@ -363,12 +382,29 @@ jobs:
         run: pwsh -NoProfile -File scripts/lore/collect-assets.ps1 -Since "$env:START" -Out out/assets
         env:
           START: ${{ steps.start.outputs.at }}
+      # Best effort (#91, part 2a): what an unfinished run left is kept as a checkpoint. It never fails the job and posts nothing.
+      - name: Checkpoint unfinished work
+        if: always() && steps.agent.outcome != 'skipped'
+        continue-on-error: true
+        run: node factory/cli.mjs checkpoint --wake "$env:WAKE" --result out/result.json --out out/checkpoint --ended "$env:AGENT_OUTCOME"
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
-          path: out/
+          path: |
+            out/
+            !out/checkpoint/
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-${{ matrix.wake.agent }}-checkpoint
+          path: out/checkpoint/
+          retention-days: 30
+          if-no-files-found: ignore
       # Only written when a run fails or a tool is denied. It can quote issue text and tool output,
       # and this repository is public, so it is kept apart from the result and only briefly.
       - uses: actions/upload-artifact@v4
