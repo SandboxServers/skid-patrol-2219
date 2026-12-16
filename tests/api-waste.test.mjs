@@ -22,18 +22,6 @@ function job(name) {
   return next < 0 ? rest : rest.slice(0, next + 1);
 }
 
-test('route job label pre-filter lists exactly the labels routes.mjs wakes on', () => {
-  const m = job('route').match(/fromJSON\('(\[[^']*\])'\), github\.event\.label\.name/);
-  assert.ok(m, 'the label filter is present');
-  assert.deepEqual(new Set(JSON.parse(m[1])), new Set([LABELS.needsSpec, LABELS.needsPlan, LABELS.specApproved]));
-});
-
-test('route job still lets /amend comments through and drops other comments', () => {
-  const r = job('route');
-  assert.match(r, /startsWith\(github\.event\.comment\.body, '\/amend'\)/);
-  assert.match(r, /github\.event_name != 'issue_comment'/);
-});
-
 test('an issue labeled with a label outside the filter wakes no one in routes.mjs', () => {
   const payload = { action: 'labeled', label: { name: 'area:factory' }, sender: { login: 'x', type: 'User' }, issue: { number: 3, labels: [{ name: 'area:factory' }] }, repository: { full_name: 'o/r' } };
   const d = route('issues', payload, { env: {} });
@@ -41,11 +29,13 @@ test('an issue labeled with a label outside the filter wakes no one in routes.mj
 });
 
 test('the reconcile watchdog is limited to low-volume events', () => {
-  const m = job('reconcile-watchdog').match(/if: contains\(fromJSON\('(\[[^']*\])'\), github\.event_name\)/);
-  assert.ok(m);
+  const block = job('reconcile-watchdog');
+  const m = block.match(/contains\(fromJSON\('(\[[^']*\])'\), github\.event_name\)/);
+  assert.ok(m, 'the watchdog gate lists its events');
   const events = JSON.parse(m[1]);
-  assert.ok(!events.includes('issue_comment') && !events.includes('issues'));
-  for (const e of ['workflow_run', 'repository_dispatch', 'schedule']) assert.ok(events.includes(e), e);
+  assert.ok(!events.includes('issue_comment') && !events.includes('issues') && !events.includes('pull_request'));
+  for (const e of ['repository_dispatch', 'schedule']) assert.ok(events.includes(e), e);
+  assert.match(block, /github\.event\.workflow_run\.conclusion != 'cancelled'/);
 });
 
 test('the ready job runs on route.outputs.ready and its matrix reads the same list', () => {

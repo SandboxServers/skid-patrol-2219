@@ -8,6 +8,7 @@
 import { OUTCOMES, normalizeOutcome, isCompleted, isPreserved } from './outcome.mjs';
 import { runnerHealth } from './infra.mjs';
 import { classKey } from './policy.mjs';
+import { overBudget, budgetText, workflowSummary } from './workflow-cost.mjs';
 
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
@@ -147,17 +148,28 @@ export function ledgerMarker(ledger) {
   return marker;
 }
 
+/** The Workflow cost block (workflow-cost.mjs), kept with the ledger when there is one. */
+const keepWorkflow = (l) => (l.workflow && typeof l.workflow === 'object' ? { workflow: l.workflow } : {});
+
 export function parseLedger(body) {
+  const empty = { v: 1, runs: [], threads: [] };
   const m = LEDGER_RE.exec(body ?? '');
-  if (!m) return { v: 1, runs: [], threads: [] };
+  if (!m) return empty;
   try {
     const l = JSON.parse(m[1]);
-    return { v: 1, runs: Array.isArray(l.runs) ? l.runs : [], threads: Array.isArray(l.threads) ? l.threads : [] };
-  } catch { return { v: 1, runs: [], threads: [] }; }
+    return { v: 1, runs: Array.isArray(l.runs) ? l.runs : [], threads: Array.isArray(l.threads) ? l.threads : [], ...keepWorkflow(l) };
+  } catch { return empty; }
 }
 
 /** One review thread seen twice: the earliest open and resolve rounds win, and reopened is kept if either says so. */
 const mergeThread = (a, b) => (a ? { ...a, resolved: a.resolved ?? b.resolved ?? null, reopened: Boolean(a.reopened || b.reopened) } : b);
+
+/** The newest Workflow cost block among the ledgers (by its computed_at), if any. */
+function newestWorkflow(ledgers) {
+  const ws = ledgers.map((l) => l.workflow).filter((w) => w && typeof w === 'object');
+  if (!ws.length) return {};
+  return { workflow: ws.reduce((a, b) => (String(b.computed_at ?? '') >= String(a.computed_at ?? '') ? b : a)) };
+}
 
 /** Combine ledgers (duplicate cards, a racing writer): each run once, oldest first; each thread once. */
 export function mergeLedgers(...ledgers) {
@@ -169,6 +181,7 @@ export function mergeLedgers(...ledgers) {
     v: 1,
     runs: [...seen.values()].sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(-MAX_RUNS),
     threads: [...threads.values()].sort((a, b) => (a.opened ?? 0) - (b.opened ?? 0)).slice(-MAX_THREADS),
+    ...newestWorkflow(ledgers),
   };
 }
 
@@ -181,7 +194,7 @@ export function addRun(ledger, entry, { replace = false } = {}) {
   const runs = !has ? [...ledger.runs, entry]
     : replace ? ledger.runs.map((r) => (r.key === entry.key ? entry : r))
       : ledger.runs;
-  return { v: 1, runs: runs.slice(-MAX_RUNS), threads: ledger.threads ?? [] };
+  return { v: 1, runs: runs.slice(-MAX_RUNS), threads: ledger.threads ?? [], ...keepWorkflow(ledger) };
 }
 
 /**
@@ -196,7 +209,7 @@ export function addThreadEvents(ledger, events = []) {
     else if (e.type === 'resolved' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: null, resolved: e.round ?? 0, reopened: false });
     else if (e.type === 'resolved' && threads[i].resolved == null) threads[i] = { ...threads[i], resolved: e.round ?? 0 };
   }
-  return { v: 1, runs: ledger.runs, threads: threads.slice(-MAX_THREADS) };
+  return { v: 1, runs: ledger.runs, threads: threads.slice(-MAX_THREADS), ...keepWorkflow(ledger) };
 }
 
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
@@ -303,15 +316,52 @@ export function render({ ledger, facts, subject }) {
     ['Review threads (human)', p.human_threads ? `${p.human_threads.total} (${p.human_threads.resolved} resolved)` : null],
   ].filter(([, v]) => v != null);
   if (facts2.length) lines.push('| Process | |', '|---|---|', ...facts2.map(([k, v]) => `| ${k} | ${cell(v)} |`), '');
+  if (subject?.type === 'pr') lines.push(...workflowLines(ledger.workflow));
   lines.push('<sub>Costs are the CLI\'s estimates. Human commits and fix runs approximate rework. Written by the factory from run telemetry and GitHub; no model was called.</sub>');
   lines.push(ledgerMarker(ledger));
   return lines.join('\n');
 }
 
+/**
+ * The Workflow cost table of a PR's card (#179, WP1): each figure with its sample, read from the Actions API. A block that
+ * was never read, or could not be, shows – with the cause. Over a set budget it adds a warning line; it never blocks.
+ */
+export function workflowLines(w) {
+  const head = ['', '| Workflow cost (Actions API) | |', '|---|---|'];
+  const budget = `| Budget | ${budgetText()} |`;
+  if (!w) return [...head, '| Read | – (not read: no workflow cost was recorded for this PR) |', budget, ''];
+  if (w.error) return [...head, `| Read | – (not read: ${w.error}) |`, budget, ''];
+  const c = w.cancelled ?? {};
+  const cancelled = (c.superseded ?? 0) + (c.other ?? 0);
+  const failed = w.failed?.total ?? 0;
+  const failedJobs = Object.entries(w.failed?.by_job ?? {}).map(([j, n]) => `${j} ×${n}`).join(', ');
+  const re = w.re_review;
+  const rows = [
+    ['Workflow runs started', `${w.started} (sample: ${w.sample?.runs ?? w.started} runs, ${w.sample?.jobs ?? 0} jobs${w.incomplete ? `; ${w.incomplete} still running` : ''})`],
+    ['Skipped', w.skipped],
+    ['Cancelled', `${cancelled} (superseded by a newer head: ${c.superseded ?? 0}; other: ${c.other ?? 0})`],
+    ['Failed', failed ? `${failed}${failedJobs ? ` (${failedJobs})` : ''}` : 0],
+    ['Runner minutes, hosted', w.minutes_hosted],
+    ['Runner minutes, self-hosted', w.minutes_self_hosted],
+    ['Minutes in runs that woke no agent', w.minutes_wasted],
+    ['Skipped jobs, share of all jobs', w.skipped_job_share == null ? '–' : `${w.skipped_job_share}%`],
+    ['Recovery-induced agent runs', w.recovery_runs ?? '–'],
+    ['Re-review wakes (new push, fix round, rerun)', re ? `${re.new_push} new push, ${re.fix_round} fix round, ${re.rerun} rerun` : '–'],
+    ['Reviewer wakes on merge-only pushes', w.merge_only_wakes ?? '–'],
+    ['Queue time (not counted as minutes)', `${w.queue_s} s`],
+  ];
+  const out = [...head, ...rows.map(([k, v]) => `| ${k} | ${cell(v)} |`), budget];
+  const over = overBudget(w);
+  if (over.length) out.push('', `**Budget warning (not a failure):** ${over.join('; ')}.`);
+  out.push('');
+  return out;
+}
+
+const outcomeText = (counts) => Object.entries(counts).map(([o, n]) => `${o} ${n}`).join(', ');
+
 /** `#<pr>, <miss>, <outcome>` for the escape line; `no PR` when no merged PR owns the defect. */
 const escapeText = (e) => `${e.pr != null ? `#${e.pr}` : 'no PR'}, ${e.miss}, ${e.outcome}`;
 
-const outcomeText = (counts) =>Object.entries(counts).map(([o, n]) => `${o} ${n}`).join(', ');
 
 /**
  * Runs whose work was saved but did not reach GitHub, across the items. `republished` is true when a later run
@@ -333,13 +383,18 @@ export function failedPublications(items) {
   return out;
 }
 
-/** Retro view over many ledgers: [{ number, kind, ledger, facts }]. */
-export function aggregate(items) {
+/**
+ * Retro view over many ledgers: [{ number, kind, ledger, facts }]. `unattributed` is the Workflow cost's Unattributed
+ * figures (runs and minutes no item claims), or null when they were not read.
+ */
+export function aggregate(items, { unattributed = null } = {}) {
   const all = items.flatMap((i) => i.ledger.runs);
   const merged = items.filter((i) => i.kind === 'pr' && i.facts?.merged_at);
   const cost = (i) => sum(i.ledger.runs.map((r) => r.cost));
   const total = summarize(all);
+  const workflowBlocks = merged.map((i) => ({ number: i.number, workflow: i.ledger.workflow ?? null }));
   return {
+    workflow: workflowSummary(workflowBlocks, { unattributed }),
     items: items.length, runs: all.length, total: total.total, byAgent: total.byAgent,
     outcomes: total.total.outcomes, failed_publications: failedPublications(items), runner_health: runnerHealth(all),
     merged: merged.length, cost_per_merged_pr: merged.length ? r2(sum(merged.map(cost)) / merged.length) : null,
@@ -350,11 +405,37 @@ export function aggregate(items) {
   };
 }
 
+/**
+ * The Workflow cost table for a retro (#179, WP1): median, p90, worst and total per field over merged PRs, the skip rate,
+ * the top causes, the Unattributed line, the reviewer wakes on merge-only pushes, and the PRs over budget.
+ */
+export function workflowReportLines(wf) {
+  if (!wf) return [];
+  const t = wf.totals;
+  const L = ['', `Workflow cost, merged PRs (sample: ${wf.prs} PR(s) with data${wf.unread ? `; ${wf.unread} not read, no cost recorded` : ''}):`, '',
+    '| Field | Median | P90 | Worst | Total |', '|---|--:|--:|--:|--:|'];
+  const row = (label, f, total) => `| ${label} | ${f ? f.median : '–'} | ${f ? f.p90 : '–'} | ${f ? f.worst : '–'} | ${total ?? '–'} |`;
+  L.push(row('Workflow runs started', wf.started, t.started), row('Runs skipped', wf.skipped, t.skipped), row('Runs cancelled', wf.cancelled, t.cancelled),
+    row('Runs failed', wf.failed, t.failed), row('Hosted runner minutes', wf.minutes_hosted, t.minutes_hosted), row('Self-hosted runner minutes', wf.minutes_self_hosted, t.minutes_self_hosted),
+    row('Minutes in runs that woke no agent', wf.minutes_wasted, t.minutes_wasted), row('Recovery-induced agent runs', wf.recovery_runs, t.recovery_runs));
+  L.push('', `Skip rate: ${wf.skip_rate == null ? '–' : `${wf.skip_rate}%`} of started runs (${t.skipped} of ${t.started}). Hosted and self-hosted minutes are kept apart and not priced.`);
+  L.push(`Reviewer wakes on merge-only pushes: ${t.merge_only_wakes}${wf.merge_only_unread ? ` (${wf.merge_only_unread} PR(s) not counted)` : ''}.`);
+  if (wf.top_skipped.length) L.push(`Top causes of skipped runs (workflow / event): ${wf.top_skipped.map((c) => `${c.cause} ×${c.runs}`).join('; ')}.`);
+  if (wf.top_failed_jobs.length) L.push(`Top failed jobs: ${wf.top_failed_jobs.map((c) => `${c.cause} ×${c.runs}`).join('; ')}.`);
+  const u = wf.unattributed;
+  L.push(u ? `Unattributed: ${u.runs} run(s), ${u.minutes == null ? "minutes not read" : `${u.minutes} minute(s)`}, claimed by no PR or issue${u.causes.length ? ` (${u.causes.map((c) => `${c.cause} ×${c.runs}`).join('; ')})` : ''}. Never spread across PRs.`
+    : 'Unattributed: – (not read).');
+  if (wf.over_budget.length) { L.push('', 'Over budget (a warning, not a failure):'); for (const o of wf.over_budget) L.push(`- #${o.number}: ${o.reasons.join('; ')}`); }
+  L.push(`Budget: ${wf.budget}.`, '');
+  return L;
+}
+
 export function renderReport(agg) {
   const L = ['# Factory scorecard report', '', `${agg.items} item(s), ${agg.runs} run(s), ${agg.total.calls} model call(s), est. ${usd(agg.total.cost)}.`, ''];
   if (Object.keys(agg.outcomes ?? {}).length) L.push(`Outcomes: ${outcomeText(agg.outcomes)}.`, '');
   if (agg.total?.repairs) L.push(`Repair dispatches: ${agg.total.repairs} (runs woken by factory.reconcile), est. ${usd(agg.total.repair_cost)} of agent cost.`, '');
   if (agg.merged) L.push(`Merged PRs: ${agg.merged}. Cost per merged PR: ${usd(agg.cost_per_merged_pr)}. Human commits per merged PR: ${agg.human_commits_per_merged_pr}.`, '');
+  L.push(...workflowReportLines(agg.workflow));
   const ts = agg.threads;
   if (ts?.opened) L.push(`Review threads (factory): ${ts.opened} opened, ${ts.resolved} resolved, ${ts.reopened} reopened, ${ts.left_open} still open${roundsNote(ts)}.`, '');
   if (agg.escapes?.length) L.push(`Escape checks: ${agg.escapes.length}. ${agg.escapes.map((e) => `#${e.number} ${escapeText(e)}`).join('; ')}.`, '');

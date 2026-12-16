@@ -22,9 +22,12 @@ export function readLoad(path, read = (p) => readFileSync(p, 'utf8')) {
   return parseLoad(text);
 }
 
-/** Both outputs for a set of items: the markdown report (renderReport, then the lifecycle sections) and the JSON. */
-export function reportOutputs(items, { load = null } = {}) {
-  const agg = aggregate(items);
+/**
+ * Both outputs for a set of items: the markdown report (renderReport, then the lifecycle sections) and the JSON.
+ * `unattributed` is the Workflow cost's Unattributed figures (workflow-cost-gh.mjs), or null when they were not read.
+ */
+export function reportOutputs(items, { load = null, unattributed = null } = {}) {
+  const agg = aggregate(items, { unattributed });
   const m = lifecycle(items, { load });
   return {
     md: `${renderReport(agg)}\n${renderMetrics(m)}`,

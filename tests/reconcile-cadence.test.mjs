@@ -178,5 +178,8 @@ test('the watchdog is its own job beside route, holds actions: write only, and c
   assert.doesNotMatch(dog, /needs:/, 'routing does not wait on the watchdog');
   assert.match(dog, /node factory\/reconcile-watchdog\.mjs/);
   assert.doesNotMatch(dog, /node factory\/cli\.mjs/, 'it wakes no agent through cli.mjs');
-  assert.match(dog, /if: contains\(fromJSON\('\["workflow_run"/, 'the watchdog runs only on low-volume events, not every label and comment');
+  // The watchdog's gate is the low-rate set from #135 (CI completions, dispatches, schedule), not every wake: the
+  // #179 rule is that routing decides wakes, and the watchdog never needed issue or comment events.
+  assert.doesNotMatch(dog, /if: github\.event_name != 'issue_comment'/);
+  assert.match(dog, /contains\(fromJSON\('\["repository_dispatch","schedule","workflow_dispatch"\]'\), github\.event_name\)/);
 });

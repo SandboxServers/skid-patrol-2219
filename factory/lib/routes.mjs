@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, ROUTE_WAKE_LABELS, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment, refusalForEdges } from './contract.mjs';
@@ -10,6 +10,34 @@ import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCode
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
 import { waitingText } from './dependency.mjs';
 import { approvalEligibility, packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
+
+/**
+ * Whether factory.yml starts the route job (and the reconcile watchdog) for an event, decided at job level before a
+ * runner is allocated (#179). It reads only the event name, action, label name, comment text, workflow_run
+ * conclusion, ref and dispatch inputs: the same facts the workflow's `if:` reads. A `false` here means routeWake
+ * would wake nobody, with one named exception (a cancelled or skipped Factory CI run no longer takes factory:ready
+ * off; see docs/factory.md#what-a-change-costs). tests/route-gate.test.mjs keeps this and factory.yml in step.
+ */
+export function runnerGate(event, payload = {}) {
+  const action = payload.action;
+  if (event === 'issue_comment') return String(payload.comment?.body ?? '').startsWith('/amend');
+  if (event === 'issues') {
+    return action === 'opened' || action === 'closed' || (action === 'labeled' && ROUTE_WAKE_LABELS.issuesLabeled.includes(payload.label?.name));
+  }
+  if (event === 'pull_request') {
+    return ['opened', 'synchronize', 'reopened', 'ready_for_review', 'closed'].includes(action)
+      || (action === 'unlabeled' && ROUTE_WAKE_LABELS.pullRequestUnlabeled.includes(payload.label?.name));
+  }
+  if (event === 'repository_dispatch') return action !== 'session.summary';
+  if (event === 'workflow_run') {
+    const conclusion = payload.workflow_run?.conclusion;
+    return conclusion !== 'cancelled' && conclusion !== 'skipped';
+  }
+  if (event === 'push') return String(payload.ref ?? '').startsWith('refs/tags/v');
+  if (event === 'schedule') return true;
+  if (event === 'workflow_dispatch') return !payload.inputs?.republish_run;
+  return false;
+}
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {

@@ -65,6 +65,29 @@ export const PERF_PATHS = [/^Source\//, /^Config\//, /^Plugins\//, /^Content\/(?
 /** Name of the CI workflow whose success wakes perf-sentinel. */
 export const CI_WORKFLOW_NAME = 'Factory CI';
 
+/**
+ * The labels whose add or removal can wake an agent or set off a route effect. factory.yml's route and
+ * reconcile-watchdog jobs read these at job level (see routes.mjs runnerGate), so an event with any other label
+ * never allocates a runner. A label the router starts reading must be added here, and tests/route-gate.test.mjs
+ * fails until factory.yml says so too.
+ *   issues `labeled`: the three spec labels routeWake acts on.
+ *   pull_request `unlabeled`: awaiting:lore, whose removal clears a dependency (routeWake).
+ */
+export const ROUTE_WAKE_LABELS = Object.freeze({
+  issuesLabeled: Object.freeze([LABELS.needsSpec, LABELS.needsPlan, LABELS.specApproved]),
+  pullRequestUnlabeled: Object.freeze([LABELS.awaitingLore]),
+});
+
+/**
+ * The workflow budget per delivered PR (#179). A warning only: a PR over a ceiling gets a warning line on its
+ * scorecard and appears in `scorecard report`; nothing fails or blocks. `null` means not set (the owner sets
+ * the numbers after the baseline). Hosted minutes are counted separately from self-hosted ones, and not priced.
+ */
+export const WORKFLOW_BUDGET = Object.freeze({
+  workflows_per_merge: null,
+  runner_minutes_per_merge: Object.freeze({ hosted: null, self_hosted: null }),
+});
+
 /** Commit-status contexts the factory sets on PRs. Make them required in branch protection. */
 export const STATUS = {
   codeReview: 'factory/code-review',

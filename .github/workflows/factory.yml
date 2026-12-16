@@ -53,19 +53,24 @@ env:
 jobs:
   route:
     runs-on: ubuntu-latest
-    # Ordinary comments never start a runner: only a comment that begins with /amend reaches route, which
-    # decides everything itself (the if only saves a job). The comment text is read by the CLI, never by run:.
-    # A label event wakes someone only for needs-spec, needs-plan or spec:approved (routes.mjs), so any other
-    # label never starts a runner. routes.mjs still decides everything for the labels let through.
+    # Job-level gate (#179): an event that can wake nobody never allocates a runner. This is runnerGate in
+    # factory/lib/routes.mjs, written out; tests/route-gate.test.mjs fails if the two disagree. Labels, comments and
+    # workflow_run conclusions are checked here, before a runner exists. The router still decides the rest.
     if: >-
-      (github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/amend')) &&
-      (github.event_name != 'issues' || github.event.action != 'labeled' ||
-       contains(fromJSON('["needs-spec","needs-plan","spec:approved"]'), github.event.label.name))
+      (github.event_name == 'issues' && (github.event.action == 'opened' || github.event.action == 'closed' || (github.event.action == 'labeled' && (github.event.label.name == 'needs-spec' || github.event.label.name == 'needs-plan' || github.event.label.name == 'spec:approved')))) ||
+      (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/amend')) ||
+      (github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'reopened' || github.event.action == 'ready_for_review' || github.event.action == 'closed' || (github.event.action == 'unlabeled' && github.event.label.name == 'awaiting:lore'))) ||
+      (github.event_name == 'repository_dispatch' && github.event.action != 'session.summary') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.republish_run == '')
     permissions:
       contents: write        # fallback token only: deletes a closed PR's evidence images from the factory-evidence release (route runs trusted default-branch code, no agent)
       issues: write          # fallback token only: halt labels and comments
       statuses: write        # fallback token only: carried review statuses on a merge-only push (merge-only.mjs)
       pull-requests: read
+      actions: read          # the scorecard's Workflow cost section reads the Actions API for a closing PR (#179)
     outputs:
       wake: ${{ steps.route.outputs.wake }}
       count: ${{ steps.route.outputs.count }}
@@ -104,9 +109,13 @@ jobs:
   reconcile-watchdog:
     runs-on: ubuntu-latest
     continue-on-error: true
-    # Only events that come in at a low rate: it started a runner for every comment and label event (about 110 an
-    # hour) to look at a sweep that runs every 20 minutes. CI completions, dispatches and the nit schedule are enough.
-    if: contains(fromJSON('["workflow_run","repository_dispatch","schedule","workflow_dispatch"]'), github.event_name)
+    # The low-rate set from #135, unchanged: CI completions, dispatches and the weekly schedule. It does not run on
+    # issue, label or comment events (about 110 an hour), which it never needed to look at: the 25-minute stale rule is
+    # checked at the CI completions and dispatches, and on the schedule. A cancelled or skipped Factory CI run is
+    # filtered here too, so it allocates no runner (#179).
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped') ||
+      contains(fromJSON('["repository_dispatch","schedule","workflow_dispatch"]'), github.event_name)
     permissions:
       contents: read
       actions: write         # dispatches factory-reconcile.yml only (GITHUB_TOKEN; see docs/factory.md#reconcile)
