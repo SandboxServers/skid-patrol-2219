@@ -42,7 +42,7 @@ The three costs are the render thread, the GPU and the game thread, in that orde
 
 ### Why two scenarios are not measured
 
-1. **Clean win and destroyed loss need scripted input.** `perf.ps1` launches `-game` and records frames; it cannot fly the skid or destroy it. The capture hook that would replay inputs and end a run is built (#85) but switched off (`$HookBuilt` is false in `scripts/unreal/capture.ps1`) until #86 calibrates it. Without it a win needs a pilot (a person flying the route) and a destroyed loss needs enemy fire the E1M01 level does not yet have. Both stay not measured, with no figure estimated.
+1. **Clean win and destroyed loss need scripted input.** `perf.ps1` launches `-game` and records frames; it cannot fly the skid or destroy it. The capture hook that would replay inputs and end a run is built (#85) and, since #86, calibrated and switched on (`$HookBuilt` is true in `scripts/unreal/capture.ps1`), but this measurement predates it and has not used it. Without a scripted run a win needs a pilot (a person flying the route) and a destroyed loss needs enemy fire the E1M01 level does not yet have. Both stay not measured, with no figure estimated.
 2. **Idle loss is the only unattended scenario.** It runs because doing nothing is a loss on this route.
 
 ### What a miss would mean
