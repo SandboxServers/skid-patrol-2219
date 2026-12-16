@@ -221,7 +221,13 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
   if (!pin) return null;
   const from = `the pin taken at ${pinAt ?? 'an earlier time'}${pinCommentId ? ` (comment ${pinCommentId})` : ''}`;
   // A supersedes line takes effect only once the issue is re-approved, so say so rather than imply it already applies.
-  const effect = supersedes.length ? ' Its supersedes line takes effect only when the issue is re-approved.' : '';
+  // Name each target the line would supersede, so the author can see which amendment or item is at stake.
+  const targets = supersedes
+    .filter((s) => s && s.target != null)
+    .map((s) => `amendment ${Number(s.target)}${s.item != null ? ` item ${Number(s.item)}` : ''}`);
+  const effect = targets.length
+    ? ` It would supersede ${targets.join(', ')}. Its supersedes line takes effect only when the issue is re-approved.`
+    : '';
   const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}.${effect} Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
   return { op: 'comment', issue, body: `${body}\n\n${amendMarker('stale', commentId)}` };
 }

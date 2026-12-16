@@ -773,28 +773,82 @@ test('SkidPatrol.Factory.Amend.Supersede.Limits: 10 active is fine, 11 active re
   assert.match(all.overLimit, /the issue has 21 pinned amendments, superseded ones included; the limit is 20/);
 });
 
-test('SkidPatrol.Factory.Amend.Supersede.StaleNotice: a stale amendment with a supersedes line says the edge waits for re-approval', () => {
+test('SkidPatrol.Factory.Amend.Supersede.StaleNotice: a stale amendment with a supersedes line names its target and says the edge waits for re-approval', () => {
   const n = amendNotice({ issue: 9, commentId: 55, allowed: true, pin: { brief: { id: 5 } }, pinCommentId: 40, pinAt: '2026-01-02T00:00:00Z', reason: null, supersedes: [{ target: 1, item: null }] });
-  assert.match(n.body, /Its supersedes line takes effect only when the issue is re-approved\./);
+  assert.match(n.body, /It would supersede amendment 1\. Its supersedes line takes effect only when the issue is re-approved\./);
   assert.match(n.body, /Remove and re-add `spec:approved`/);
 });
 
-test('SkidPatrol.Factory.Amend.Supersede.Fixture85: the #85 supersession, as fetched, supersedes item 1 of the map-path amendment and nothing else', () => {
+test('SkidPatrol.Factory.Amend.Supersede.StaleNotice.Item: an item edge names the target id and the item number', () => {
+  const n = amendNotice({ issue: 9, commentId: 57, allowed: true, pin: { brief: { id: 5 } }, pinCommentId: 40, pinAt: '2026-01-02T00:00:00Z', reason: null, supersedes: [{ target: 7755732650, item: 1 }, { target: 7755732651, item: null }] });
+  assert.match(n.body, /It would supersede amendment 7755732650 item 1, amendment 7755732651\./);
+  assert.match(n.body, /<!-- skid-factory:amend-stale id=57 -->/, 'one stale notice per comment, under its own marker');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.StaleNotice.NoEdge: a stale amendment without a supersedes line names no target', () => {
+  const n = amendNotice({ issue: 9, commentId: 58, allowed: true, pin: { brief: { id: 5 } }, pinCommentId: 40, pinAt: '2026-01-02T00:00:00Z', reason: null, supersedes: [] });
+  assert.doesNotMatch(n.body, /would supersede/);
+  assert.doesNotMatch(n.body, /takes effect only when the issue is re-approved/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Fixture85: the #85 supersession, pinned and built into the real prompt, drops item 1 and nothing else', () => {
   const fixture = JSON.parse(read('tests/fixtures/amend-85/issue-context.json'));
   const bot = 'skid-patrol-factory[bot]';
+  const byId = (id) => fixture.comments.find((c) => c.id === id);
   const found = findAmendments({ number: fixture.number, comments: fixture.comments }, { canAmend: everyone, bot });
   assert.deepEqual(found.effective.superseded, [{ by: 7757116620, target: 7755732650, item: 1 }]);
   assert.deepEqual(found.effective.invalid, []);
   assert.deepEqual(found.effective.active.map((a) => a.id), [7755732650, 7757116620], 'the superseded item leaves the target active');
-  const target = fixture.comments.find((c) => c.id === 7755732650).body;
-  const rendered = renderAmendmentBody(target, { 1: 7757116620 });
-  assert.match(rendered, /\[Item 1 superseded by amendment 7757116620\]/);
-  assert.doesNotMatch(rendered, /Map path/, 'the superseded item text is not shown');
-  assert.match(rendered, /2\. /, 'items 2 to 4 stand');
-  assert.match(rendered, /4\. /);
-  const brief = fixture.comments.find((c) => c.id === 7752273652).body;
-  assert.match(brief, /\/Game\/Maps\/Course\/L_Harborline_Course/, 'the brief is not edited: its map path still conflicts and a human decides');
+
+  // The pin the factory posted at approval, built from the fixture's real ids and hashes: the brief, the plan and
+  // both amendments, with the supersession recorded in the Superseded section.
+  const brief = byId(7752273652);
+  const plan = byId(7752341418);
+  const spec = {
+    brief: { id: brief.id, sha256: sha256(brief.body), body: brief.body, author: brief.author },
+    plan: { id: plan.id, sha256: sha256(plan.body), body: plan.body, author: plan.author },
+  };
+  const pinText = pinComment(spec, 'Cadacious', { amendments: found.amendments, superseded: found.effective.superseded, noop: found.effective.noop });
+  const context = {
+    number: 85, title: 'Capture hook (c)', author: 'Cadacious', labels: [], body: 'Part (c) of #76.',
+    comments: [...fixture.comments, { id: 7758000000, author: bot, association: 'NONE', body: pinText, createdAt: '2026-12-01T00:00:00Z' }],
+  };
+  const contract = resolveContract(context, { bot });
+  assert.equal(contract.ok, true, contract.reason);
+  assert.equal(contract.pinned, true);
+  assert.deepEqual(contract.pinnedAmendments.map((a) => a.id), [7755732650, 7757116620], 'the pin keeps the superseded amendment too');
+  assert.deepEqual(contract.superseded, [{ by: 7757116620, target: 7755732650, item: 1 }]);
+
+  const prompt = buildPrompt('cpp-implementer', {
+    subject: { type: 'issue', number: 85 }, hop: 2, event: 'issues.labeled', nonce: 'f85', context, contract, projectOnly: false,
+  });
+
+  // The item-1 text does not reach the pinned prompt, not in the amendment section and not in the comment thread.
+  const target = byId(7755732650).body;
+  const item1 = itemText(target, 1);
+  assert.equal(prompt.includes(item1), false, 'the item-1 text does not reach the pinned prompt');
+  assert.match(prompt, /\[Item 1 superseded by amendment 7757116620\]/, 'the placeholder line stands in for item 1');
+
+  // Items 2 to 4 of 7755732650 and the superseding amendment 7757116620 are in the prompt, as written.
+  for (const n of [2, 3, 4]) assert.ok(prompt.includes(itemText(target, n)), `item ${n} of 7755732650 is in the prompt`);
+  assert.ok(prompt.includes(byId(7757116620).body.trimEnd()), 'amendment 7757116620 is in the prompt, whole');
+
+  // The approved brief and plan are still in the prompt, as they were pinned. This records that the brief and plan
+  // still name the wrong path: that conflict is out of scope here and a human decides it.
+  assert.ok(prompt.includes(`### Design brief (comment ${brief.id} by`), 'the pinned brief is in the prompt');
+  assert.ok(prompt.includes(`### Module plan and test plan (comment ${plan.id} by`), 'the pinned plan is in the prompt');
+  assert.ok(prompt.includes('/Game/Maps/Course/L_Harborline_Course'), 'the brief and plan conflict is still present, recorded not resolved');
+
+  // The brief is not edited: the fixture still names the wrong path, and no amendment changes it.
+  assert.match(brief.body, /\/Game\/Maps\/Course\/L_Harborline_Course/, 'the brief is not edited: its map path still conflicts and a human decides');
 });
+
+/** One numbered item's text from an amendment body, as the prompt would carry it (the item's lines, no trailing blank). */
+function itemText(body, n) {
+  const span = amendmentItems(body).get(n);
+  assert.ok(span, `the amendment has item ${n}`);
+  return String(body).split(/\r?\n/).slice(span.from, span.to).join('\n').trimEnd();
+}
 
 // ---------------------------------------------------------------- Supersede: coverage added by test-engineer
 import { pinsRecord } from '../factory/lib/recorded.mjs';
