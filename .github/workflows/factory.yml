@@ -97,6 +97,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      actions: read        # read-only: download a preserved checkpoint's artifact for resume (#91)
     concurrency:
       group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
@@ -126,6 +127,22 @@ jobs:
         run: git switch -C "$HEAD_REF"
         env:
           HEAD_REF: ${{ matrix.wake.subject.headRef }}
+      # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, never from this checkout, which
+      # is the pull request's own code. It only reads (pointers and artifacts) and writes out/checkpoint-resolution.json;
+      # the run below restores that checkpoint if it validates, and starts fresh otherwise. Best effort: never fails the job.
+      - name: Resolve a checkpoint to resume (trusted code)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          trusted="$RUNNER_TEMP/trusted"
+          rm -rf "$trusted"
+          mkdir -p "$trusted"
+          git archive --format=tar "refs/remotes/origin/$DEFAULT_BRANCH" factory | tar -x -C "$trusted"
+          node "$trusted/factory/cli.mjs" checkpoint-resolve --wake "$WAKE" --out out
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ github.token }}
       - name: Run agent (read-only token)
         id: agent
         run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json --max-turns 150
@@ -186,6 +203,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      actions: read        # read-only: download a preserved checkpoint's artifact for resume (#91)
     concurrency:
       group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
@@ -356,6 +374,26 @@ jobs:
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
+      # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, not this checkout (see the hosted
+      # job). Best effort: a failure means the run starts fresh, and the job goes on.
+      - name: Resolve a checkpoint to resume (trusted code)
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $trusted = Join-Path $env:RUNNER_TEMP 'trusted'
+          Remove-Item -LiteralPath $trusted -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $trusted | Out-Null
+          $tar = Join-Path $env:RUNNER_TEMP 'trusted-factory.tar'
+          git archive --format=tar -o $tar "refs/remotes/origin/$env:DEFAULT_BRANCH" factory
+          if ($LASTEXITCODE -ne 0) { throw 'git archive of the default branch failed' }
+          tar -x -f $tar -C $trusted
+          if ($LASTEXITCODE -ne 0) { throw 'extracting the default branch factory failed' }
+          node (Join-Path $trusted 'factory/cli.mjs') checkpoint-resolve --wake "$env:WAKE" --out out
+          if ($LASTEXITCODE -ne 0) { throw 'checkpoint-resolve failed' }
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ github.token }}
       - name: Mark start
         id: start
         run: |
