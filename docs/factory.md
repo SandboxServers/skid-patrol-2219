@@ -463,7 +463,7 @@ Rates in the report show their sample sizes (`n/d`). The runner-load section is 
 - **Escalation by trigger.** Decided reviews that took the full path because a trigger fired, by trigger. The rate is over decided reviews only.
 - **Audit of incremental review.** The rows described under The audit (#165): sampled rounds, audits completed, skipped, escalated and dropped, the miss rate (`– (0/N incremental round(s))` when no audit completed), misses in unchanged files, misses by lens and by path area, and the audit cost. Shadow runs are counted here and left out of the review-round figures (review cost by mode, the review verdicts and the per-PR review counts), so a shadow is never read as a review of the PR.
 - **Time to acceptance.** Hours from the first review to the last review that did not block, and from the first commit (a proxy for the first push) to merge. Each is shown with its sample size.
-- **Escaped defects.** Always shown as unknown until a post-merge source exists (#72); it is never shown as zero.
+- **Escaped defects.** Always shown as unknown; it is never shown as zero. Part 1 of #72 (see Escape check) adds the attribution helper, but nothing feeds the scorecard from it yet.
 
 Old ledgers, and entries written before these fields existed, read as `–`, never as zero. A `–` with a count in brackets, such as `– (0/3 merged PR(s))`, means the figure has no data yet and shows how many items it was computed over.
 
@@ -514,6 +514,26 @@ Two rules decide the tricky cases. A `permission_denied` is only a refusal that 
 **Workflows-permission caveat.** Until the factory App is granted `workflows` (tracked in #60), a push that changes `.github/workflows/` will be refused, and the run ends `permission_denied`. Its bundle is preserved. A human with the permission publishes it with `republish`; the factory does not retry on its own.
 
 GitHub gives no way to read an installation token's permissions, so republish cannot check the `workflows` grant itself. Instead it reads the repository variable `FACTORY_CAN_WRITE_WORKFLOWS` (passed to the republish job as a plain switch: only the value `true` counts). Set it to `true` only after granting the App `workflows`. A branch that changes no workflow file ignores the switch. A wrong `true` means a push that GitHub then refuses, so the trust decision rests with the maintainer who sets it.
+
+## Escape check
+
+Issue #72, part 1. For a defect filed after merge, name the merged PR most likely to have let it through. The rules are in `factory/lib/escape.mjs`. Nothing there calls a model or writes to GitHub; the only side effect is read-only `git` calls.
+
+- **Attribution is computed.** `extractPaths` reads the repo paths and `SkidPatrol*` module names from the defect text (a module becomes `Source/<Module>`) and keeps those that exist in the tree. `candidates` reads the first-parent history of those paths on `origin/main` (at most 400 commits), maps commits to PR numbers from the subject (`Title (#n)` or `Merge pull request #n`), and `attribute` ranks the PRs by how many of the defect's paths each touched. The look-back is 60 days or 40 PRs. The defect's own PR is skipped, as is a PR merged within 24 hours of its fix. Docs, story CSV and Markdown-only changes are not counted as causes of a `Source/` defect. At most 5 candidates are returned.
+- **Helper.** `node factory/cli.mjs escape candidates --paths <a,b> [--since <ref>] [--limit 5] [--issue_pr <n>] [--repo <dir>]` prints the candidates as JSON.
+- **Proposal rules.** `checkEscape` accepts a proposed PR only when the helper returned it, and a proposal of at most 1,200 characters that names at most one test. Anything else degrades to the no-candidate result (`pr: null`, miss `unknown`). `missTag` returns `coder`, `reviewer`, `both` or `unknown`, and returns `unknown` whenever a side cannot be read; it never defaults to `coder`.
+- **Human reply.** `renderEscapeComment` builds the `## Escape check (proposal)` comment, with a hidden `skid-factory:escape` marker. A person with write access answers `/escape accept`, `/escape edit <wording>` or `/escape discard`; `latestEscapeReply` ignores bots and anyone below write, and the newest valid reply wins. Nothing is filed on the person's behalf.
+- **Not wired yet.** Triage does not call these functions, and nothing posts the comment or fills the scorecard's `escapes` list. The `/escape` reply is parsed by the library only.
+
+## Line review
+
+Issue #73, part 1. A weekly review of how the factory itself performed. The pure rules are in `factory/lib/line-review.mjs`; the agent is `line-reviewer` (hosted, Sonnet, medium effort; `plugins/skid-factory/agents/line-reviewer.md`, schema `factory/schemas/line-reviewer.json`).
+
+- **Detector.** `detect` reads a week of run telemetry and finds candidate classes: a repeated finding (the same nit class in 3 or more PRs; 2 is only "watching"), slow to ship (3 or more PRs each with 3 or more fix rounds sharing a cause), a costly stage (at least 25% of a stage's spend wasted across at least 5 runs), and a stalled chain (2 or more chains halted at the same step). With fewer than 5 PRs with a ledger or fewer than 20 runs it reports too little data and proposes nothing. The thresholds are in `THRESHOLDS`.
+- **What the agent may do.** It proposes at most 3 small changes, each for a detected class (`<kind>/<key>`) and each citing run keys it was given. Only `prompt` and `lens` proposals change files, and only `plugins/skid-factory/agents/<name>.md` and `factory/tasks/<name>.md`. `route` and `model` ideas go in the report only. It never touches policy, hop or fix-round limits, the label allowlist, gates, workflows, story data or binaries. `planChanges` drops a proposal that is not a detected class, is cooling down, is a duplicate, has no valid citation or names a refused file. More than 200 changed lines is too large.
+- **Cooldown.** A line-review PR carries a hidden `skid-factory:line-review` marker naming its classes. An open one blocks those classes; a merged one blocks them for 14 days; one closed unmerged blocks nothing.
+- **Report.** `buildReport` writes the weekly report body deterministically, so an upsert is idempotent. The report issue carries the `factory:line-review` label, which is not on the agent label allowlist, and routing never wakes triage on it.
+- **Not wired yet.** The route table has no weekly wake for `line-reviewer`, and `cmdRun` has no step that builds the evidence or opens the report issue. Part 1 delivers the roster entry, the prompt (which frames the evidence as data), the schema, the label and the pure rules.
 
 ## Republishing a preserved run
 
@@ -801,6 +821,9 @@ node factory/cli.mjs republish --run <run-id> --agent cpp-implementer --out out 
 
 # After a refused stale claim: apply only what did not land (human only)
 node factory/cli.mjs republish --run <run-id> --agent cpp-implementer --out out --resume
+
+# Which merged PRs most likely let a defect through? (read-only git)
+node factory/cli.mjs escape candidates --paths Source/SkidPatrolSkid --limit 5
 
 # Decide and record a run's outcome from its out/ folder
 node factory/cli.mjs finalize --wake '{"agent":"cpp-implementer","hop":1,"subject":{"type":"issue","number":12}}' --out out
