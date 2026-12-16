@@ -37,8 +37,8 @@ export async function evidenceCommentOf(gh, number) {
  * @returns {Promise<{ requested: boolean, reason: string }>}
  */
 export async function requestVerifyIfGreen(gh, number, { hop, round = 0, execute, runUrl, enabled = VERIFY_ENABLED }) {
-  // Gated off until the game-side capture hook exists (config.mjs): nothing is read, set or sent.
-  if (!enabled) return { requested: false, reason: 'verify is off until the game-side capture hook exists' };
+  // Off (VERIFY_ENABLED false): nothing is read, set or sent.
+  if (!enabled) return { requested: false, reason: 'verify is off (VERIFY_ENABLED is false)' };
   const pr = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
   if (pr.state !== 'open') return { requested: false, reason: 'pull request is not open' };
   if (pr.draft) return { requested: false, reason: 'draft pull request' };

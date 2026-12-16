@@ -487,16 +487,16 @@ test('the route refuses verify without a pull request', () => {
   assert.match(route('repository_dispatch', { action: 'verify.requested', client_payload: {} }, { env: {}, verifyEnabled: true }).ignore, /without a pull request/);
 });
 
-// ---------- verify is off in this build (VERIFY_ENABLED = false) ----------
-test('verify is off in this build: the route, the request and the ready check all leave it alone', async () => {
-  assert.equal(VERIFY_ENABLED, false, 'the game-side capture hook is not built, so verify stays gated off');
-  const off = route('repository_dispatch', dispatch(), { pr: live(), files: ['Source/Skid.cpp'], pinned: true, env: {} });
+// ---------- verify off (verifyEnabled: false) leaves the route and the request alone ----------
+test('verify off: the route and the request leave it alone', async () => {
+  assert.equal(VERIFY_ENABLED, true, 'verify is on in this build (#86)');
+  const off = route('repository_dispatch', dispatch(), { pr: live(), files: ['Source/Skid.cpp'], pinned: true, env: {}, verifyEnabled: false });
   assert.match(off.ignore, /off/);
   assert.equal(off.wake.length, 0);
   // With the gate closed, not one GitHub read or write happens.
   const unread = { req: async () => { throw new Error('must not read GitHub'); }, paged: async () => { throw new Error('must not read GitHub'); } };
   const execute = async () => { throw new Error('must not send'); };
-  const r = await requestVerifyIfGreen(unread, 9, { hop: 2, execute });
+  const r = await requestVerifyIfGreen(unread, 9, { hop: 2, execute, enabled: false });
   assert.equal(r.requested, false);
   assert.match(r.reason, /off/);
 });
@@ -508,7 +508,7 @@ const readyBase = () => ({
 const okStatus = (context, description = 'ok') => ({ context, state: 'success', description });
 
 test('ready with verify off: the verify status is not required, and the ping has no verify line', () => {
-  const plan = readyPlan({ ...readyBase(), statuses: [okStatus(STATUS.codeReview), okStatus(STATUS.perf)] });
+  const plan = readyPlan({ ...readyBase(), verifyOn: false, statuses: [okStatus(STATUS.codeReview), okStatus(STATUS.perf)] });
   assert.equal(plan.ready, true);
   const ping = plan.effects.find((e) => e.op === 'comment');
   assert.doesNotMatch(ping.body, /factory\/verify|\*\*Evidence/);
