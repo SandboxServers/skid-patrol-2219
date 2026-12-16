@@ -161,7 +161,7 @@ test('check 4: a closed PR inside the grace period is left alone', () => {
 test('check 5: a failed apply with an unexpired artifact is reported with the exact re-run command; no write', () => {
   const { findings, repairs } = reconcile(load('check5-apply-failed.json'), NOW);
   assert.equal(findings.length, 1);
-  assert.equal(findings[0].key, 'apply-failed:55');
+  assert.equal(findings[0].key, 'apply-failed:55:1');
   assert.equal(findings[0].action, 'reported');
   assert.match(findings[0].message, /gh run rerun 55 --failed/);
   assert.deepEqual(repairs, []);

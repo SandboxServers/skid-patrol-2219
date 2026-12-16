@@ -10,8 +10,10 @@
 //   prs:     [{ number, state, draft, fork, bot, member, labels[], linked, agent, autofix, factoryBranch,
 //              headRef, headSha, headAt, closedAt, texts[], comments[], reviews:[{ state, commitId, submittedAt }],
 //              files[], statuses:[{ context, state }] }]
-//   runs:    [{ id, name, status, conclusion, headSha, createdAt, updatedAt, url }]
-//   applyFailures: [{ runId, url, agent, artifactExpiresAt }]
+//   runs:    [{ id, runAttempt, name, status, conclusion, headSha, createdAt, updatedAt, url }]
+//            every attempt of every run created in runWindow (plus runs a started comment links to)
+//   runWindow: { since, until, mode:'window'|'full', note, watermark }|null  what the reader was asked to read
+//   applyFailures: [{ runId, attempt, url, agent, artifactExpiresAt }]
 //   milestone: { id, items:[{ file, ordinal, opened, merged, needs:[ordinals] }] }|null
 
 import { createHash } from 'node:crypto';
@@ -25,6 +27,17 @@ export const GRACE_MS = 30 * 60 * 1000;
 export const ATTEMPTS_PER_ITEM = 2;
 /** Apply job artifacts are kept for 14 days; a failed apply is only worth reporting while it can be re-run. */
 export const ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+/**
+ * Runs are listed by creation time, so the scan reads from this long before the stored watermark: a run created
+ * just before the last scan may have finished only after it.
+ */
+export const OVERLAP_MS = 60 * 60 * 1000;
+/** How far back the scan reads when it has no usable watermark (and the oldest a watermark may be). */
+export const LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
+/** The stored watermark moves at most this often, so a quiet repo does not edit the tracking comment. */
+export const WATERMARK_EVERY_MS = 24 * 60 * 60 * 1000;
+/** Repair dispatches are counted over this window. */
+export const DISPATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
 /** Why a repair is report-only when there is no tracking comment: the attempt guard lives only in that comment. */
@@ -34,8 +47,11 @@ const SCAN_WORKFLOW = 'Factory reconcile';
 const STARTED_RE = /^⏳ \*\*([\w-]+)\*\* started(?: · \[watch the run\]\(([^)\s]+)\))?/m;
 const ITEM_RE = /<!-- skid-factory:reconcile item=(\S+) n=(\d+)(?: at=(\S+))? -->/g;
 const SIG_RE = /<!-- skid-factory:reconcile-sig=([0-9a-f]+) -->/;
+const WATERMARK_RE = /<!-- skid-factory:reconcile-watermark=(\S+) -->/;
+const DISPATCH_RE = /<!-- skid-factory:reconcile-dispatch at=(\S+) key=(\S+) -->/g;
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
+const DAYS = (ms) => Math.round(ms / (24 * 60 * 60 * 1000));
 const older = (iso, now) => Number.isFinite(time(iso)) && now - time(iso) >= GRACE_MS;
 const touches = (files, res) => (files ?? []).some((f) => res.some((re) => re.test(f)));
 const halted = (x) => (x.labels ?? []).includes(LABELS.halted);
@@ -56,6 +72,57 @@ export function parseAttempts(body) {
   const out = new Map();
   for (const m of String(body ?? '').matchAll(ITEM_RE)) out.set(m[1], { n: Number(m[2]), at: m[3] ?? null });
   return out;
+}
+
+/** The stored watermark (ISO text as written, possibly malformed), or null when there is none. */
+export function parseWatermark(body) {
+  return WATERMARK_RE.exec(String(body ?? ''))?.[1] ?? null;
+}
+
+/** Repair dispatches recorded in the tracking comment: [{ at, key }]. */
+export function parseDispatches(body) {
+  return [...String(body ?? '').matchAll(DISPATCH_RE)].map((m) => ({ at: m[1], key: m[2] }));
+}
+
+/**
+ * The creation-time window the scan reads: from the watermark (less the overlap) to now. Falls back to the full
+ * lookback, and says why, when there is no tracking comment, no watermark, a malformed or future one, or one older
+ * than the lookback. `mode` is 'window' or 'full'; `since` is epoch milliseconds.
+ */
+export function windowFor({ watermark, now, tracked }) {
+  const floor = now - LOOKBACK_MS;
+  const full = (why) => ({ since: floor, mode: 'full', note: `${why}: the last ${DAYS(LOOKBACK_MS)} days are read` });
+  if (!tracked) return full('FACTORY_RECONCILE_ISSUE is not set, so there is no watermark');
+  if (watermark === null || watermark === undefined) return full('there is no watermark yet');
+  const wm = Date.parse(watermark);
+  if (!Number.isFinite(wm)) return full(`the watermark ${JSON.stringify(watermark)} is malformed`);
+  if (wm > now) return full('the watermark is in the future');
+  if (wm < floor) return full('the watermark is older than the lookback');
+  return { since: Math.max(floor, wm - OVERLAP_MS), mode: 'window', note: `runs created since the watermark ${new Date(wm).toISOString()}, with a ${OVERLAP_MS / 60000}-minute overlap` };
+}
+
+/**
+ * The watermark a clean read may advance to: the scan's start, held back to the oldest run still queued or in
+ * progress (it may finish after the scan, and must be read again next time).
+ */
+export function nextWatermark({ scanStart, runs = [] }) {
+  const open = runs.filter((r) => ACTIVE.has(r.status)).map((r) => time(r.createdAt)).filter(Number.isFinite);
+  return new Date(Math.min(scanStart, ...open)).toISOString();
+}
+
+/**
+ * Whether the stored watermark is to be moved to `next`. It moves at most every WATERMARK_EVERY_MS; a missing,
+ * malformed or future one is replaced at once. A move back is never made.
+ */
+export function watermarkDue({ stored, next, now }) {
+  const s = Date.parse(stored);
+  if (!Number.isFinite(s) || s > now) return true;
+  return Date.parse(next) - s >= WATERMARK_EVERY_MS;
+}
+
+/** The run attempt the latest of `runs` with this id reports (a re-run is a later attempt of the same run). */
+export function latestAttempt(runs, id) {
+  return runs.filter((r) => r.id === id).sort((a, b) => (b.runAttempt ?? 1) - (a.runAttempt ?? 1))[0];
 }
 
 /** Signature of a summary: sorted finding keys with their outcomes. The tracking comment is edited only when it changes. */
@@ -168,7 +235,7 @@ export function reconcile(s, now) {
   for (const x of [...issues, ...prs].filter((y) => y.state === 'open' && !halted(y) && !ignored(y))) {
     for (const c of started(x)) {
       const m = STARTED_RE.exec(c.body);
-      const run = runs.find((r) => r.id === runIdOf(m[2]));
+      const run = latestAttempt(runs, runIdOf(m[2]));
       if (!run || run.status !== 'completed' || !older(run.updatedAt, nowMs)) continue;
       fix(ctx, {
         key: `orphan-started:${x.number}:${c.id}`, check: 2,
@@ -229,11 +296,12 @@ export function reconcile(s, now) {
     });
   }
 
-  // 5. Failed apply job whose artifact is still within retention: report with the re-run command.
+  // 5. Failed apply job whose artifact is still within retention: report with the re-run command. One finding per
+  // attempt: a re-run that fails again is a new failure, and the attempt is what the re-run command names.
   for (const f of s.applyFailures ?? []) {
     if (!f.artifactExpiresAt || time(f.artifactExpiresAt) <= nowMs) continue;
     fix(ctx, {
-      key: `apply-failed:${f.runId}`, check: 5,
+      key: `apply-failed:${f.runId}:${f.attempt ?? 1}`, check: 5,
       message: `apply failed for ${f.agent ?? 'an agent'} (${f.url}); re-run with \`gh run rerun ${f.runId} --failed\` before ${f.artifactExpiresAt}`,
     });
   }
@@ -284,29 +352,44 @@ const cell = (text) => String(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
  * The tracking comment: a readable table and hidden markers (signature, and one attempt marker per item)
  * so the next run keeps the guard. `prev` is the existing comment body, if any.
  */
-export function renderTracking({ findings, repairs, prev, now }) {
+export function renderTracking({ findings, repairs, prev, now, watermark = null }) {
   const sig = signature(findings, repairs);
+  const at = new Date(now).toISOString();
   const attempts = parseAttempts(prev);
-  for (const r of repairs) attempts.set(r.key, { n: r.attempt, at: new Date(now).toISOString() });
+  for (const r of repairs) attempts.set(r.key, { n: r.attempt, at });
+  // A dispatch is a repair that wakes an agent; the ones older than the window fall away.
+  const sweep = repairs.filter((r) => r.effect?.op === 'dispatch');
+  const dispatches = [
+    ...parseDispatches(prev).filter((d) => now - time(d.at) < DISPATCH_WINDOW_MS),
+    ...sweep.map((r) => ({ at, key: r.key })),
+  ];
   const rows = findings.map((f) => `| ${f.check} | \`${f.key}\` | ${f.action}${f.why ? ` (${cell(f.why)})` : ''} | ${cell(f.message)} |`);
   const lines = [
     '### Factory reconcile',
     '',
-    `Checked ${new Date(now).toISOString()}: ${findings.length} finding${findings.length === 1 ? '' : 's'}, ${repairs.length} repair${repairs.length === 1 ? '' : 's'}.`,
+    `Checked ${at}: ${findings.length} finding${findings.length === 1 ? '' : 's'}, ${repairs.length} repair${repairs.length === 1 ? '' : 's'}; ${dispatches.length} repair dispatch${dispatches.length === 1 ? '' : 'es'} in the last 24 h.`,
     '',
     findings.length ? '| Check | Finding | Action | Detail |\n|---|---|---|---|' : 'Nothing is stuck.',
     ...rows,
     '',
+    ...(watermark ? [`<!-- skid-factory:reconcile-watermark=${watermark} -->`] : []),
     `<!-- skid-factory:reconcile-sig=${sig} -->`,
     ...[...attempts.entries()].map(([k, a]) => `<!-- skid-factory:reconcile item=${k} n=${a.n}${a.at ? ` at=${a.at}` : ''} -->`),
+    ...dispatches.map((d) => `<!-- skid-factory:reconcile-dispatch at=${d.at} key=${d.key} -->`),
   ];
-  return { sig, body: lines.join('\n') };
+  return { sig, body: lines.join('\n'), dispatches: { sweep: sweep.length, day: dispatches.length } };
 }
 
-/** The line the job summary ends with: what the write job will do, and why repairs may be report-only. */
-export function scanNote({ trackingIssue, changed }) {
-  if (!trackingIssue) return 'FACTORY_RECONCILE_ISSUE is not set: every repair is report-only, so this run writes nothing to GitHub. Set the variable to the tracking issue to enable repairs.';
-  return changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.';
+/**
+ * The line the job summary ends with: what the scan read, what the write job will do, and why repairs may be
+ * report-only. `window` is the snapshot's runWindow; `dispatches` the counts renderTracking returned.
+ */
+export function scanNote({ trackingIssue, changed, window, dispatches }) {
+  const read = window ? `Runs read: ${window.note}.` : '';
+  const counted = dispatches ? `Repair dispatches: ${dispatches.sweep} this sweep, ${dispatches.day} in the last 24 h.` : '';
+  if (!trackingIssue) return `${read} FACTORY_RECONCILE_ISSUE is not set: every repair is report-only, so this run writes nothing to GitHub. Set the variable to the tracking issue to enable repairs.`;
+  const write = changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.';
+  return [read, counted, write].filter(Boolean).join(' ');
 }
 
 /** The signature of a previously rendered tracking body (null when it has none). */

@@ -9,12 +9,21 @@ import { factoryBotLogin, autofixOn, LABELS } from './config.mjs';
 import { parseMarkers } from './hop.mjs';
 import { findSpec } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
+import { windowFor, parseWatermark } from './reconcile.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Apply artifacts are kept 14 days; failed apply runs older than this are not worth a report. */
 const APPLY_LOOKBACK_MS = 14 * DAY;
 const MEMBER = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const FACTORY_WORKFLOW_PATH = '.github/workflows/factory.yml';
+/**
+ * The runs endpoint returns at most 1,000 results for one filtered query, and pages of 100. A window holding more
+ * is cut into slices no wider than SLICE_MS, and a slice still over the limit is halved until it fits.
+ */
+const RESULT_LIMIT = 1000;
+const PAGE = 100;
+const SLICE_MS = 6 * 60 * 60 * 1000;
+const MIN_SLICE_MS = 60 * 1000;
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
 const labelsOf = (x) => (x.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name));
@@ -22,9 +31,11 @@ const isBot = (u) => Boolean(u) && (u.type === 'Bot' || /\[bot\]$/.test(u.login 
 const memberOf = (login, association, env) => login === factoryBotLogin(env) || MEMBER.has(association);
 const toComment = (c) => ({ id: c.id, body: c.body ?? '', createdAt: c.created_at, author: c.user?.login, authorType: c.user?.type, association: c.author_association });
 const toRun = (r) => ({
-  id: r.id, name: r.name, path: r.path, status: r.status, conclusion: r.conclusion ?? null,
+  id: r.id, runAttempt: r.run_attempt ?? 1, name: r.name, path: r.path, status: r.status, conclusion: r.conclusion ?? null,
   headSha: r.head_sha, createdAt: r.created_at, updatedAt: r.updated_at, url: r.html_url,
 });
+/** Whole seconds, as the runs filter takes them: `from` rounded down, `to` rounded up, so no run is cut off. */
+const secs = (ms, up = false) => new Date(up ? Math.ceil(ms / 1000) * 1000 : Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 /** Issues: open, not pull requests. Each carries every comment (for the started and orphan checks) and its approval. */
 async function readIssues(gh, env, trackingIssue) {
@@ -88,12 +99,53 @@ async function readPrs(gh, env) {
   return out;
 }
 
+/** One page of runs created in [from, to] (epoch ms). */
+const runsPath = (from, to, page) => `/repos/{repo}/actions/runs?per_page=${PAGE}&page=${page}&created=${encodeURIComponent(`${secs(from)}..${secs(to, true)}`)}`;
+
 /**
- * Workflow runs: the 100 most recent, plus any run a started comment links to that is older (check 2 needs its
- * conclusion). A run that no longer exists is left out; the check then skips that comment.
+ * Every run created in [from, to], newest slice first. The API lists runs by creation and caps a filtered query at
+ * RESULT_LIMIT results, so a slice over the cap is halved. Throws, rather than return a partial list, when a slice
+ * cannot be split further or its pages do not add up to the count the API reported: a partial read must not
+ * move the watermark.
  */
-async function readRuns(gh, items) {
-  const runs = ((await gh.req('GET', '/repos/{repo}/actions/runs?per_page=100')).workflow_runs ?? []).map(toRun);
+export async function readRunsWindow(gh, { since, until }) {
+  const found = new Map();
+  for (let to = until; to > since; to -= SLICE_MS) {
+    await collectSlice(gh, Math.max(since, to - SLICE_MS), to, found);
+  }
+  return [...found.values()];
+}
+
+async function collectSlice(gh, from, to, found) {
+  const first = await gh.req('GET', runsPath(from, to, 1));
+  const total = Number(first.total_count ?? 0);
+  // At the cap the API may have truncated the count, so a slice that reports RESULT_LIMIT is split too.
+  if (total >= RESULT_LIMIT) {
+    if (to - from <= MIN_SLICE_MS) throw new Error(`reconcile: ${total} runs were created between ${secs(from)} and ${secs(to)}, more than the ${RESULT_LIMIT} the API returns, and the slice cannot be split further`);
+    const mid = from + Math.floor((to - from) / 2);
+    await collectSlice(gh, mid, to, found);
+    await collectSlice(gh, from, mid, found);
+    return;
+  }
+  // Pages stop at a short page or once the reported total is listed; a short page before the total is a failure.
+  let got = 0;
+  let batch = first.workflow_runs ?? [];
+  for (let page = 1; ; page += 1) {
+    for (const r of batch) { const run = toRun(r); found.set(`${run.id}:${run.runAttempt}`, run); }
+    got += batch.length;
+    if (batch.length < PAGE || got >= total) break;
+    batch = (await gh.req('GET', runsPath(from, to, page + 1))).workflow_runs ?? [];
+  }
+  if (got < total) throw new Error(`reconcile: the API reported ${total} runs between ${secs(from)} and ${secs(to)} but listed ${got}`);
+}
+
+/**
+ * Workflow runs: every attempt of every run created in the window, plus any run a started comment links to that
+ * falls outside it (check 2 needs its conclusion). A run that no longer exists is left out; the check then skips
+ * that comment. One run per (id, attempt).
+ */
+async function readRuns(gh, items, window) {
+  const found = new Map((await readRunsWindow(gh, window)).map((r) => [`${r.id}:${r.runAttempt}`, r]));
   const wanted = new Set();
   for (const x of items) {
     for (const c of x.comments ?? []) {
@@ -102,12 +154,12 @@ async function readRuns(gh, items) {
     }
   }
   for (const id of wanted) {
-    if (runs.some((r) => r.id === id)) continue;
-    try { runs.push(toRun(await gh.req('GET', `/repos/{repo}/actions/runs/${id}`))); } catch (e) {
+    if ([...found.values()].some((r) => r.id === id)) continue;
+    try { const run = toRun(await gh.req('GET', `/repos/{repo}/actions/runs/${id}`)); found.set(`${run.id}:${run.runAttempt}`, run); } catch (e) {
       if (!/404/.test(e.message)) throw e;
     }
   }
-  return runs;
+  return [...found.values()];
 }
 
 /**
@@ -118,13 +170,14 @@ async function readApplyFailures(gh, runs, now) {
   const out = [];
   for (const r of runs) {
     if (r.path !== FACTORY_WORKFLOW_PATH || r.conclusion !== 'failure' || !(time(r.createdAt) >= now - APPLY_LOOKBACK_MS)) continue;
-    const jobs = (await gh.req('GET', `/repos/{repo}/actions/runs/${r.id}/jobs?per_page=100`)).jobs ?? [];
+    // The attempt's own jobs: a re-run that fails again is a new failure, not the old one.
+    const jobs = (await gh.req('GET', `/repos/{repo}/actions/runs/${r.id}/attempts/${r.runAttempt ?? 1}/jobs?per_page=100`)).jobs ?? [];
     if (!jobs.some((j) => j.name?.startsWith('apply') && j.conclusion === 'failure')) continue;
     const artifacts = (await gh.req('GET', `/repos/{repo}/actions/runs/${r.id}/artifacts?per_page=100`)).artifacts ?? [];
     for (const a of artifacts) {
       const m = /^factory-([\w-]+)$/.exec(a.name ?? '');
       if (!m || a.expired) continue;
-      out.push({ runId: r.id, url: r.url, agent: m[1], artifactExpiresAt: a.expires_at ?? null });
+      out.push({ runId: r.id, attempt: r.runAttempt ?? 1, url: r.url, agent: m[1], artifactExpiresAt: a.expires_at ?? null });
     }
   }
   return out;
@@ -169,10 +222,15 @@ export async function readSnapshot(gh, { env = process.env, root = process.cwd()
     const last = mine.at(-1);
     trackingComment = last ? { id: last.id, body: last.body ?? '' } : null;
   }
+  // The runs read start at the stored watermark (less an overlap), so the scan's cost follows the activity since
+  // the last one, not the repo's history. Any read failure throws: the watermark is then not moved.
+  const stored = parseWatermark(trackingComment?.body);
+  const window = windowFor({ watermark: stored, now, tracked: Boolean(tracking) });
   const issues = await readIssues(gh, env, tracking);
   const prs = await readPrs(gh, env);
-  const runs = await readRuns(gh, [...issues, ...prs]);
+  const runs = await readRuns(gh, [...issues, ...prs], { since: window.since, until: now });
   const applyFailures = await readApplyFailures(gh, runs, now);
   const milestone = await readMilestone(gh, root);
-  return { trackingIssue: tracking, tracking: trackingComment, issues, prs, runs, applyFailures, milestone };
+  const runWindow = { since: new Date(window.since).toISOString(), until: new Date(now).toISOString(), mode: window.mode, note: window.note, watermark: stored };
+  return { trackingIssue: tracking, tracking: trackingComment, issues, prs, runs, runWindow, applyFailures, milestone };
 }
