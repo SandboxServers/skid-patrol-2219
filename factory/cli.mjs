@@ -1351,7 +1351,8 @@ const briefReason = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 200);
 /**
  * `checkpoint-resolve --wake JSON [--artifacts DIR] [--out out]` (#91, trusted side): find the newest checkpoint
  * that validates for this subject and write out/checkpoint-resolution.json. GET requests only: it posts no comment,
- * sets no label and dispatches nothing. Any failure is a fresh start, and the file says why.
+ * sets no label and dispatches nothing. Its git work writes no branch; the bundle is fetched under a scratch ref that
+ * is removed before it returns. Any failure is a fresh start, and the file says why.
  */
 async function cmdCheckpointResolve(a) {
   const w = parseWake(a);

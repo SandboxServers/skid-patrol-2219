@@ -357,3 +357,55 @@ test('commitProblems and parseRawEntries read paths, renames, deletes and modes'
   assert.deepEqual(commitProblems(entries, 'cpp-implementer'), []);
   assert.equal(commitProblems(parseRawEntries(':000000 100644 aaa bbb A\0.github/workflows/x.yml\0'))[0].startsWith('workflow files'), true);
 });
+
+// The apply job's checkout holds only the default branch, not the branch a checkpoint carries (#91 part 2b-i review).
+// Validation must fetch the bundle into the repository it runs in before any check reads the tip.
+const scratchRefs = (repo) => spawnSync('git', ['for-each-ref', '--format=%(refname)', 'refs/factory-checkpoint/'], { cwd: repo, encoding: 'utf8' })
+  .stdout.trim().split('\n').filter(Boolean);
+
+/** A clone of the fixture's default branch only, as a checkout has it: the branch's commits are absent until fetched. */
+function baseOnlyValidator(f) {
+  const validator = mkdtempSync(join(tmpdir(), 'ckpt-validator-'));
+  git(tmpdir(), ['clone', '-q', '--no-local', '--single-branch', '--branch', 'main', f.repo, validator]);
+  return validator;
+}
+
+test('a validator that holds only the base fetches the bundle, validates the patch, and drops the scratch ref', () => {
+  const patch = 'diff --git a/c.txt b/c.txt\nnew file mode 100644\n--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+hello\n';
+  const f = fixture({ patch });
+  const v = baseOnlyValidator(f);
+  assert.notEqual(spawnSync('git', ['cat-file', '-e', f.tip], { cwd: v }).status, 0, 'the tip is absent before validation');
+  const r = validateCheckpoint({ pointer: f.pointer, dir: f.dir, subject: ISSUE, defaultTip: f.base, current: live(), deps: gitDeps(v, { defaultRef: 'origin/main' }) });
+  assert.equal(r.ok, true, r.reason);
+  assert.deepEqual(scratchRefs(v), []);
+});
+
+test('a validator that holds only the base still refuses a secret in a bundle commit, and leaves no scratch ref', () => {
+  const f = fixture({ tipB: `ghp_${'b'.repeat(36)}\n` });
+  const v = baseOnlyValidator(f);
+  const r = validateCheckpoint({ pointer: f.pointer, dir: f.dir, subject: ISSUE, defaultTip: f.base, current: live(), deps: gitDeps(v, { defaultRef: 'origin/main' }) });
+  assert.equal(r.step, 'secrets');
+  assert.deepEqual(scratchRefs(v), []);
+});
+
+test('a fetched tip that is not the manifest tip is refused, and the scratch ref is still dropped', () => {
+  const f = fixture();
+  let made = null;
+  const deps = {
+    ...f.deps,
+    fetchBundle: (path, branch) => { const r = f.deps.fetchBundle(path, branch); made = r.ref; return { ...r, sha: f.base }; },
+  };
+  const r = check(f, live(), { deps });
+  assert.equal(r.step, 'bundle');
+  assert.match(r.reason, /does not equal the checkpoint tip/);
+  assert.ok(made, 'the bundle was fetched into a scratch ref');
+  assert.deepEqual(scratchRefs(f.repo), []);
+});
+
+test('a bundle that cannot be fetched gives a named error and leaves no scratch ref', () => {
+  const f = fixture();
+  const out = f.deps.fetchBundle(join(f.dir, 'missing.bundle'), 'factory/issue-91');
+  assert.equal(out.ref, null);
+  assert.ok(out.error);
+  assert.deepEqual(scratchRefs(f.repo), []);
+});

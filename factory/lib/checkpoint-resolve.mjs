@@ -1,10 +1,12 @@
 // Checkpoint resolution (#91, part 2b): the trusted side. It finds the checkpoint pointers the factory bot posted on a
 // subject, keeps the newest few, and validates the newest usable checkpoint against brief §4, in order:
 // integrity, bundle, base, contract pin, subject, patch. Each failed step names its reason and nothing is written
-// to the repository. A checkpoint is evidence only: a valid one restores a starting point, it never publishes.
+// to the repository's branches or working tree. A checkpoint is evidence only: a valid one restores a starting point,
+// it never publishes. The bundle's commits are fetched into this repository under a scratch ref, which is removed
+// before validation returns, so the checks that read the tip's objects can run here.
 // Git and file access sit behind `deps`, so the decision logic is testable; `gitDeps(repo)` is the real one.
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, openSync, readSync, closeSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -99,9 +101,16 @@ export function patchProblems(text, agent = '') {
  * Validate one checkpoint: the manifest on disk, the bundle, the base, the contract pin, the subject and the patch.
  * `ctx`: { pointer, dir, subject: {type, number}, agent?, defaultRef, defaultTip, current, deps }, where `current`
  * is { specApproved, subjectOpen, prHead, contract: { briefSha, planSha, amend, addedByTriagePlus } }.
- * Returns `{ ok: true, manifest, action, changed, drift }` or `{ ok: false, step, reason }`. Writes nothing.
+ * Returns `{ ok: true, manifest, action, changed, drift }` or `{ ok: false, step, reason }`. Nothing it does outlives
+ * the call: the scratch ref the bundle is fetched into is always removed.
  */
-export function validateCheckpoint({ pointer, dir, subject = {}, defaultTip, current = {}, deps }) {
+export function validateCheckpoint(args) {
+  const scratch = { ref: null };
+  try { return checkCheckpoint({ ...args, scratch }); }
+  finally { if (scratch.ref) args.deps.dropRef(scratch.ref); }
+}
+
+function checkCheckpoint({ pointer, dir, subject = {}, defaultTip, current = {}, deps, scratch }) {
   const fail = (step, reason) => ({ ok: false, step, reason });
   // 1. integrity: the manifest is sealed, matches the pointer, and the bundle and patch match their hashes.
   let manifest;
@@ -150,7 +159,13 @@ export function validateCheckpoint({ pointer, dir, subject = {}, defaultTip, cur
   if (decision.action === 'refuse') return fail('contract', decision.reason);
   // 5. subject: the issue or PR is still open.
   if (current.subjectOpen !== true) return fail('subject', `${isPr ? 'pull request' : 'issue'} is no longer open`);
-  // 6. patch: refused paths, modes and symlinks; applies cleanly to the tip; no secrets in the patch.
+  // 6. the bundle's commits, in this repository: fetch the verified bundle into a scratch ref, and confirm its tip is
+  // the manifest's before any check reads a commit. The ref is dropped when validation returns, whatever the outcome.
+  const fetched = deps.fetchBundle(bundlePath, manifest.branch);
+  scratch.ref = fetched.ref ?? null;
+  if (fetched.error) return fail('bundle', `could not fetch the bundle into the repository: ${fetched.error}`);
+  if (fetched.sha !== manifest.tip_sha) return fail('bundle', 'the fetched bundle tip does not equal the checkpoint tip');
+  // 7. patch: refused paths, modes and symlinks; applies cleanly to the tip; no secrets in the patch.
   if (patch) {
     const text = patch.toString('utf8');
     const problems = patchProblems(text, manifest.agent);
@@ -160,7 +175,7 @@ export function validateCheckpoint({ pointer, dir, subject = {}, defaultTip, cur
     const secrets = scanSecrets(text);
     if (secrets.length) return fail('patch', `secret scan found ${secrets.join(', ')} in the patch`);
   }
-  // 7. bundle commits: every commit in base..tip, not only the net diff. Each path a commit adds, changes, renames or
+  // 8. bundle commits: every commit in base..tip, not only the net diff. Each path a commit adds, changes, renames or
   // deletes goes through the same refusals as the patch, and each commit's messages and added or removed lines are
   // scanned for secrets. The agent wrote these commits, so a path it added and later removed is still refused.
   const commits = deps.commitChanges(manifest.base_sha, manifest.tip_sha);
@@ -241,6 +256,26 @@ export function gitDeps(repo, { defaultRef = 'origin/main' } = {}) {
     bundleHeader: (path) => readBundleHeader(path),
     isAncestor(a, b) {
       return run(['merge-base', '--is-ancestor', a, b]).status === 0;
+    },
+    /**
+     * Fetch the verified bundle's branch into a fresh scratch ref here, so its tip and the commits it carries exist in
+     * this repository. Returns { ref, sha } on success, or { ref: null, error } when the fetch fails (a missing
+     * prerequisite, for one). A ref is returned only when it was created, and the caller drops it with dropRef.
+     */
+    fetchBundle(path, branch) {
+      const ref = `refs/factory-checkpoint/${randomBytes(8).toString('hex')}`;
+      const f = run(['fetch', '--no-tags', '--no-write-fetch-head', '-q', path, `+refs/heads/${branch}:${ref}`]);
+      if (f.status !== 0) {
+        run(['update-ref', '-d', ref]);
+        return { ref: null, error: (f.stderr || 'fetch failed').trim().split('\n').slice(0, 2).join(' ').slice(0, 300) };
+      }
+      const sha = run(['rev-parse', '--verify', '-q', ref]);
+      if (sha.status !== 0) { run(['update-ref', '-d', ref]); return { ref: null, error: 'the fetched ref does not resolve' }; }
+      return { ref, sha: sha.stdout.trim() };
+    },
+    /** Remove a scratch ref made by fetchBundle. Best effort: a ref that is already gone is not an error. */
+    dropRef(ref) {
+      run(['update-ref', '-d', ref]);
     },
     applyCheck(patchPath, tip) {
       // A temporary index at the tip, so the check never touches the working tree or the real index.
