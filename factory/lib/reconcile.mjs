@@ -27,6 +27,8 @@ export const ATTEMPTS_PER_ITEM = 2;
 export const ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
+/** Why a repair is report-only when there is no tracking comment: the attempt guard lives only in that comment. */
+export const NO_TRACKING_WHY = 'FACTORY_RECONCILE_ISSUE is not set, so the attempt guard has nowhere to live and no repair is made';
 /** The scan itself runs in this workflow; its own run must never hold back a repair. */
 const SCAN_WORKFLOW = 'Factory reconcile';
 const STARTED_RE = /^⏳ \*\*([\w-]+)\*\* started(?: · \[watch the run\]\(([^)\s]+)\))?/m;
@@ -75,6 +77,8 @@ function fix(ctx, { key, check, message, texts = [], build }) {
   const finding = { key, check, message, action: 'reported' };
   ctx.findings.push(finding);
   if (!build) return finding;
+  // Without the tracking comment nothing records attempts, so a repair would repeat on every sweep. Keep the finding only.
+  if (!ctx.persistent) { finding.action = 'report-only'; finding.why = NO_TRACKING_WHY; return finding; }
   const allow = allowance(key, ctx.attempts, ctx.now);
   if (!allow.ok) { finding.action = 'skipped'; finding.why = allow.why; return finding; }
   const effect = build(allow.attempt);
@@ -118,6 +122,8 @@ export function reconcile(s, now) {
   const nowMs = typeof now === 'number' ? now : Date.parse(now);
   const ctx = {
     now: nowMs,
+    // Repairs need the tracking comment for their per-item guard; without it every repair is report-only.
+    persistent: Boolean(s.trackingIssue),
     findings: [],
     repairs: [],
     attempts: parseAttempts(s.tracking?.body),
@@ -287,6 +293,12 @@ export function renderTracking({ findings, repairs, prev, now }) {
     ...[...attempts.entries()].map(([k, a]) => `<!-- skid-factory:reconcile item=${k} n=${a.n}${a.at ? ` at=${a.at}` : ''} -->`),
   ];
   return { sig, body: lines.join('\n') };
+}
+
+/** The line the job summary ends with: what the write job will do, and why repairs may be report-only. */
+export function scanNote({ trackingIssue, changed }) {
+  if (!trackingIssue) return 'FACTORY_RECONCILE_ISSUE is not set: every repair is report-only, so this run writes nothing to GitHub. Set the variable to the tracking issue to enable repairs.';
+  return changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.';
 }
 
 /** The signature of a previously rendered tracking body (null when it has none). */

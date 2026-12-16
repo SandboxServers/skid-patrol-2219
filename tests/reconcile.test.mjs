@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { reconcile, renderTracking, trackingSignature } from '../factory/lib/reconcile.mjs';
+import { reconcile, renderTracking, scanNote, trackingSignature } from '../factory/lib/reconcile.mjs';
 import { marker } from '../factory/lib/hop.mjs';
 import { route } from '../factory/lib/routes.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS } from '../factory/lib/config.mjs';
@@ -287,6 +287,33 @@ test('per-item guard: a first attempt older than grace allows a second attempt',
   const { repairs } = reconcile(s, NOW);
   assert.equal(repairs.length, 1);
   assert.equal(repairs[0].attempt, 2);
+});
+
+test('no tracking issue (FACTORY_RECONCILE_ISSUE unset): every repair is report-only, nothing is dispatched, and the findings stay', () => {
+  // Without the tracking comment the attempt guard cannot persist, so no repair may be planned on any fixture.
+  for (const name of ['check1-approved-no-run.json', 'check1-approved-after-spec-thread.json', 'check2-orphan-started.json',
+    'check3-pr-missing-review.json', 'check4-closed-pr-in-pr.json', 'check7-review-stalled.json']) {
+    const s = load(name);
+    const withRepair = reconcile(s, NOW);
+    assert.ok(withRepair.repairs.length > 0, `${name} plans a repair when the tracking issue is set`);
+    s.trackingIssue = null;
+    const unset = reconcile(s, NOW);
+    assert.deepEqual(unset.repairs, [], name);
+    assert.equal(unset.findings.length, withRepair.findings.length, name);
+    assert.deepEqual(unset.findings.map((f) => f.key), withRepair.findings.map((f) => f.key), name);
+    assert.ok(unset.findings.every((f) => f.action !== 'repair'), name);
+  }
+  const s = load('check1-approved-no-run.json');
+  s.trackingIssue = null;
+  const { findings } = reconcile(s, NOW);
+  assert.equal(findings[0].action, 'report-only');
+  assert.match(findings[0].why, /FACTORY_RECONCILE_ISSUE is not set/);
+});
+
+test('no tracking issue: the job summary says that every repair is report-only and nothing is written', () => {
+  assert.match(scanNote({ trackingIssue: null, changed: true }), /every repair is report-only, so this run writes nothing/);
+  assert.match(scanNote({ trackingIssue: 50, changed: true }), /updated by the write job/);
+  assert.match(scanNote({ trackingIssue: 50, changed: false }), /will not edit it/);
 });
 
 test('halted items are skipped: no findings on an approved issue, a PR or a closed issue marked factory:halted', () => {

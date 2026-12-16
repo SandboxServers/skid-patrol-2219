@@ -35,7 +35,7 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
-import { reconcile, renderTracking, trackingSignature } from './lib/reconcile.mjs';
+import { reconcile, renderTracking, scanNote, trackingSignature } from './lib/reconcile.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
@@ -1237,8 +1237,7 @@ async function reconcileScan(dir) {
   writeFileSync(join(dir, 'findings.json'), JSON.stringify(plan.findings, null, 2));
   writeFileSync(join(dir, 'repairs.json'), JSON.stringify(plan.repairs, null, 2));
   writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: snapshot.trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig }, null, 2));
-  const note = snapshot.trackingIssue ? (changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.') : 'FACTORY_RECONCILE_ISSUE is not set, so no summary comment is kept.';
-  summary(`${body}\n\n${note}`);
+  summary(`${body}\n\n${scanNote({ trackingIssue: snapshot.trackingIssue, changed })}`);
   console.log(`reconcile: ${plan.findings.length} finding(s), ${plan.repairs.length} repair(s), summary ${changed ? 'changed' : 'unchanged'}`);
 }
 
