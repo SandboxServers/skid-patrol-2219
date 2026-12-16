@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { reconcile, renderTracking, scanNote, trackingSignature, MERGED_LOOKUP_CAP } from '../factory/lib/reconcile.mjs';
+import { reconcile, renderTracking, scanNote, trackingSignature, MERGED_LOOKUP_CAP, BLOCKER_LOOKUP_CAP } from '../factory/lib/reconcile.mjs';
+import { packageMarker, workPackagesMarker } from '../factory/lib/packages.mjs';
 import { readSnapshot } from '../factory/lib/reconcile-gh.mjs';
 import { marker } from '../factory/lib/hop.mjs';
 import { route } from '../factory/lib/routes.mjs';
@@ -644,4 +645,201 @@ test('reader: an approved issue already delivered by the closed list is not look
   const s = await readSnapshot(gh, { env: readerEnv, root: NO_ROOT, now: NOW });
   assert.equal(gh.calls.some((c) => c.includes('/issues/12/timeline')), false);
   assert.equal(reconcile(s, NOW).findings[0].key, 'delivered:12');
+});
+
+// Decomposed parents and work packages (#176). A decomposed parent is tracked through its children: no finding, no
+// wake. A work package with an open native blocker is held with a report-only blocked:<n> finding, and is repaired
+// only once its blockers are all closed. Reads that fail or are not made fail closed.
+
+const dispatchesOf = (repairs) => repairs.filter((r) => r.effect.op === 'dispatch');
+const CHILD_PKG = { parent: 10, id: 'WP2', plan: 'a'.repeat(64) };
+/** An approved check-1 snapshot whose issue 12 is a work package of parent 10, with the blockers the test gives. */
+function childSnapshot(blockers) {
+  const s = load('check1-approved-no-run.json');
+  s.issues[0].package = CHILD_PKG;
+  if (blockers !== undefined) s.issues[0].blockers = blockers;
+  return s;
+}
+
+test('decomposed parent (#176): an approved parent labelled factory:decomposed gets no repair, no dispatch and no approved finding', () => {
+  const s = load('check1-approved-no-run.json');
+  s.issues[0].labels.push('factory:decomposed');
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.deepEqual(findings, []);
+  assert.deepEqual(repairs, []);
+  assert.equal(dispatchesOf(repairs).length, 0);
+});
+
+test('decomposed parent (#176): a bot-written decomposed plan (read as decomposed) is skipped the same way as the label', () => {
+  const s = load('check1-approved-no-run.json');
+  s.issues[0].decomposed = true;
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.deepEqual(findings, []);
+  assert.deepEqual(repairs, []);
+});
+
+test('replay of #152 (#176): a decomposed approved parent with no run and no PR yields zero factory.reconcile dispatches', () => {
+  const s = load('check1-approved-no-run.json');
+  s.issues[0].number = 152;
+  s.issues[0].labels.push('factory:decomposed');
+  s.issues[0].texts = ['Approved by a human. The plan decomposed this issue into sub-issues.'];
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.equal(dispatchesOf(repairs).length, 0);
+  assert.equal(findings.some((f) => f.key === 'approved:152'), false);
+  assert.equal(findings.some((f) => f.check === 1 && f.action === 'repair'), false);
+});
+
+test('blocked child (#176): an approved work package with an open blocker gets no repair and no dispatch, and a report-only finding names the open blockers', () => {
+  const { findings, repairs } = reconcile(childSnapshot({ open: [20, 21] }), NOW);
+  assert.deepEqual(repairs, []);
+  assert.equal(dispatchesOf(repairs).length, 0);
+  assert.deepEqual(findings.map((f) => [f.key, f.action]), [['blocked:12', 'report']]);
+  assert.match(findings[0].message, /#12 is approved but blocked by #20, #21 \(open\); no wake/);
+});
+
+test('blocked child (#176): with all blockers closed the child is a normal stalled approval, repaired as before', () => {
+  const { findings, repairs } = reconcile(childSnapshot({ open: [] }), NOW);
+  assert.deepEqual(findings.map((f) => [f.key, f.action]), [['approved:12', 'repair']]);
+  assert.deepEqual(repairs, [{
+    key: 'approved:12', check: 1, attempt: 1,
+    effect: { op: 'dispatch', type: 'factory.reconcile', payload: { subject: { type: 'issue', number: 12 }, wake: 'cpp-implementer', hop: 1, round: 0 } },
+  }]);
+});
+
+test('blocked child (#176): a child whose blocker read failed is not woken, and the finding names the error (fails closed)', () => {
+  const { findings, repairs } = reconcile(childSnapshot({ error: 'GET /repos/o/r/issues/12/dependencies/blocked_by -> 500' }), NOW);
+  assert.deepEqual(repairs, []);
+  assert.deepEqual(findings.map((f) => [f.key, f.action]), [['blocked:12', 'report']]);
+  assert.match(findings[0].message, /blockers could not be read \(GET .* -> 500\); no wake/);
+});
+
+test('blocked child (#176): a child whose blockers were not read this sweep is held, not woken, and the finding says so', () => {
+  const { findings, repairs } = reconcile(childSnapshot(undefined), NOW);
+  assert.deepEqual(repairs, []);
+  assert.deepEqual(findings.map((f) => [f.key, f.action]), [['blocked:12', 'report']]);
+  assert.match(findings[0].message, /blockers not read this sweep; no wake/);
+});
+
+test('blocked child (#176): the blocked finding uses no attempt, so the next sweep reads again and repairs once the blocker closes', () => {
+  const s = childSnapshot({ open: [20] });
+  const r1 = reconcile(s, NOW);
+  const t1 = renderTracking({ ...r1, prev: undefined, now: NOW });
+  assert.doesNotMatch(t1.body, /reconcile item=/);
+  s.tracking = { id: 1, body: t1.body };
+  s.issues[0].blockers = { open: [] };
+  const later = NOW + 5 * 60 * 1000;
+  const r2 = reconcile(s, later);
+  assert.equal(r2.findings[0].key, 'approved:12');
+  assert.equal(r2.findings[0].action, 'repair');
+  assert.equal(r2.repairs[0].attempt, 1);
+});
+
+test('blocked child (#176): an untrusted, human-written package marker never reaches the blocked rule (no blockers are read for it)', () => {
+  // A human's copy of the marker is not a package: packageMarkerOf is null, so the issue follows the ordinary rules.
+  const s = load('check1-approved-no-run.json');
+  s.issues[0].body = packageMarker(CHILD_PKG);
+  s.issues[0].package = null;
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.equal(findings[0].key, 'approved:12');
+  assert.equal(repairs.length, 1);
+});
+
+// Reader for work packages and decomposed parents (#176).
+
+/** An approved work package: created by the factory's bot (its marker), with a brief and a plan from the factory. */
+function approvedPackage(n) {
+  const { issueRecord, paged } = approvedIssue(n);
+  issueRecord.body = `Goal.\n\n${packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) })}`;
+  issueRecord.user = BOT;
+  return { issueRecord, paged };
+}
+
+test('reader (#176): an approved child with an open blocker, a closed one and a failed read gets blockers or an error, and the planner holds or repairs each', async () => {
+  const a = approvedPackage(12);
+  const b = approvedPackage(13);
+  const c = approvedPackage(14);
+  const gh = readerGh({
+    paged: {
+      ...a.paged, ...b.paged, ...c.paged,
+      '/repos/{repo}/issues?state=open': [a.issueRecord, b.issueRecord, c.issueRecord],
+    },
+    req: {
+      [CLOSED_PRS]: [],
+      '/repos/{repo}/issues/12/dependencies/blocked_by': [{ number: 40, state: 'open' }],
+      '/repos/{repo}/issues/13/dependencies/blocked_by': [{ number: 41, state: 'closed' }],
+    },
+    fail: ['/repos/{repo}/issues/14/dependencies/blocked_by'],
+  });
+  const s = await readSnapshot(gh, { env: readerEnv, root: NO_ROOT, now: NOW });
+  const by = Object.fromEntries(s.issues.map((i) => [i.number, i]));
+  assert.deepEqual(by[12].blockers, { open: [40] });
+  assert.deepEqual(by[13].blockers, { open: [] });
+  assert.match(by[14].blockers.error, /500/);
+  assert.equal(by[12].package.id, 'WP2');
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.deepEqual(findings.map((f) => [f.key, f.action]), [['approved:13', 'repair'], ['blocked:12', 'report'], ['blocked:14', 'report']]);
+  assert.deepEqual(dispatchesOf(repairs).map((r) => r.key), ['approved:13']);
+});
+
+test('reader (#176): at most BLOCKER_LOOKUP_CAP approved work packages have their blockers read per sweep, lowest number first; the rest are held', async () => {
+  const count = BLOCKER_LOOKUP_CAP + 1;
+  const paged = { '/repos/{repo}/issues?state=open': [] };
+  const req = { [CLOSED_PRS]: [] };
+  for (let n = 1; n <= count; n += 1) {
+    const p = approvedPackage(n);
+    paged['/repos/{repo}/issues?state=open'].push(p.issueRecord);
+    Object.assign(paged, p.paged);
+    req[`/repos/{repo}/issues/${n}/dependencies/blocked_by`] = [];
+  }
+  const gh = readerGh({ paged, req });
+  const s = await readSnapshot(gh, { env: readerEnv, root: NO_ROOT, now: NOW });
+  const read = gh.calls.filter((c) => c.endsWith('/dependencies/blocked_by')).map((c) => Number(/issues\/(\d+)\//.exec(c)[1]));
+  assert.deepEqual(read, [1, 2, 3, 4, 5]);
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.deepEqual(dispatchesOf(repairs).map((r) => r.key), ['approved:1', 'approved:2', 'approved:3', 'approved:4', 'approved:5']);
+  const held = findings.find((f) => f.key === `blocked:${count}`);
+  assert.equal(held.action, 'report');
+  assert.match(held.message, /blockers not read this sweep; no wake/);
+});
+
+test('reader (#176): a package marker a human copied into their own issue is not a child: no blocker read, ordinary repair', async () => {
+  const { issueRecord, paged } = approvedIssue(12);
+  issueRecord.body = `My own issue.\n\n${packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) })}`;
+  const gh = readerGh({
+    paged: { ...paged, '/repos/{repo}/issues?state=open': [issueRecord] },
+    req: { [CLOSED_PRS]: [] },
+  });
+  const s = await readSnapshot(gh, { env: readerEnv, root: NO_ROOT, now: NOW });
+  assert.equal(s.issues[0].package, null);
+  assert.equal(s.issues[0].blockers, undefined);
+  assert.equal(gh.calls.some((c) => c.includes('dependencies/blocked_by')), false);
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.deepEqual(findings.map((f) => [f.key, f.action]), [['approved:12', 'repair']]);
+  assert.equal(dispatchesOf(repairs).length, 1);
+});
+
+test('reader (#176): a decomposed plan marks the parent decomposed only when the factory\'s bot wrote its block', async () => {
+  const block = workPackagesMarker({
+    execution: { complexity: 'large', estimated_turns: 100, decomposition_required: true, rationale: 'Too big.' },
+    work_packages: [
+      { id: 'WP1', title: 'Core', depends_on: [], acceptance: ['Compiles.'], estimated_turns: 20, scope: 'Core.' },
+      { id: 'WP2', title: 'Hook', depends_on: ['WP1'], acceptance: ['Uses core.'], estimated_turns: 20, scope: 'Hook.' },
+    ],
+  });
+  const read = async (author) => {
+    const { issueRecord, paged } = approvedIssue(12);
+    const plan = paged[`/repos/{repo}/issues/12/comments`][1];
+    plan.body = `## Module plan\n\n${block}`;
+    plan.user = author;
+    // A member's plan is a project voice (findSpec); the bot's is too by login. Either way the block is trusted only from the bot.
+    plan.author_association = author === BOT ? 'NONE' : 'OWNER';
+    const gh = readerGh({ paged: { ...paged, '/repos/{repo}/issues?state=open': [issueRecord] }, req: { [CLOSED_PRS]: [] } });
+    return readSnapshot(gh, { env: readerEnv, root: NO_ROOT, now: NOW });
+  };
+  const trusted = await read(BOT);
+  assert.equal(trusted.issues[0].decomposed, true);
+  assert.deepEqual(reconcile(trusted, NOW).repairs, []);
+  const forged = await read(HUMAN_USER);
+  assert.equal(forged.issues[0].decomposed, false);
+  assert.equal(dispatchesOf(reconcile(forged, NOW).repairs).length, 1);
 });

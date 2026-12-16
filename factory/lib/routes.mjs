@@ -9,7 +9,7 @@ import { mergeOnlyVerdict } from './merge-only.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
 import { waitingText } from './dependency.mjs';
-import { packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
+import { approvalEligibility, packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -162,6 +162,23 @@ export const RUNNER_LABELS = {
 };
 export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : PERF_AGENTS.has(agent) ? 'perf' : 'build'];
 
+/**
+ * Windows-lane agents whose job builds or runs the integrated game, so it runs `sync-content.ps1 -Require` (the
+ * workflow's "Lore content" step, factory.yml). With no Lore workspace set, these fail at that step, before the agent
+ * runs, instead of testing a stale `Content/` (#178). The workflow's expression is a literal copy of this list;
+ * tests/lore-sync.test.mjs fails when the two differ.
+ */
+export const LORE_STRICT_AGENTS = Object.freeze([
+  'content-builder', 'verify', 'perf-sentinel', 'test-engineer', 'cpp-implementer', 'build-doctor', 'review-fixer',
+]);
+/**
+ * Windows-lane agents that are not strict, each with the reason. Every other Windows-lane agent in ROSTER must be
+ * strict; a new Windows-lane agent fails the test until it is added to one of the two sets.
+ */
+export const LORE_NOT_STRICT_AGENTS = Object.freeze({
+  'release-captain': 'drafts release notes only; the release build passes -Require in release.yml, so no game run is at stake here',
+});
+
 const wake = (agent, subject, extra = {}) => {
   const w = { agent, ...ROSTER[agent], subject, ...extra };
   return w.lane === 'windows' ? { ...w, runs_on: runsOn(agent) } : w;
@@ -238,8 +255,10 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
  * A dispatch that wakes an implementer on an issue is checked against the live issue: it must still be an open,
  * approved, unhalted issue that a human approved and that has no open pull request yet. A stale or forged
  * repair (closed issue, bot-added approval, work already in a PR) must not wake an agent.
+ * A decomposed parent, or a work package whose blockers are open or unreadable, is refused by the same rule the approval
+ * route uses (approvalEligibility, #176).
  * @param {number} number the issue the repair names
- * @param {null | undefined | { pull?: boolean, open: boolean, halted: boolean, approved: boolean, approvedBy: 'human' | string | null, openPr: boolean }} info
+ * @param {null | undefined | { pull?: boolean, open: boolean, halted: boolean, approved: boolean, approvedBy: 'human' | string | null, openPr: boolean, labels?: string[], package?: object|null, planDecomposed?: boolean, blockers?: { open: number[] } | { error: string } }} info
  * @returns {string|null} why the dispatch is refused, or null
  */
 export function liveIssueRefusal(number, info) {
@@ -250,6 +269,8 @@ export function liveIssueRefusal(number, info) {
   if (!info.approved) return `issue #${number} is not approved (${LABELS.specApproved} is not set)`;
   if (info.approvedBy !== 'human') return `${LABELS.specApproved} on issue #${number} was not set by a human (${info.approvedBy ?? 'unknown'})`;
   if (info.openPr) return `issue #${number} already has an open pull request`;
+  const gate = approvalEligibility({ labels: info.labels ?? [], packageMarker: info.package ?? null, blockers: info.blockers, planDecomposed: info.planDecomposed === true });
+  if (!gate.ok) return `issue #${number} ${gate.reason}; reconcile does not wake it`;
   return null;
 }
 
@@ -379,14 +400,17 @@ function routeWake(event, payload, ctx = {}) {
       // A supersedes line that names nothing, a later comment, or an item the target lacks cannot be applied: refuse, never guess.
       if (ctx.amend?.effective?.invalid?.length) return refuse(refusalForEdges(ctx.amend.effective.invalid));
       // A work package waits for every blocker it was given (#92). The notice names the open ones, so a human sees the order.
+      // The shared eligibility rule (packages.mjs) decides for a work package. Labels and the plan are not passed here:
+      // approving a decomposed parent is what starts its decompose step below, and a re-approval must still decompose.
       const pkg = packageMarkerOf(issue.body, issue.user?.login, bot);
-      if (pkg) {
-        if (ctx.blockers?.error) return { wake: [], ignore: `could not read the blockers of #${issue.number}`, notice: `Not started: could not read the blockers of this work package (${ctx.blockers.error}). Re-add \`${LABELS.specApproved}\` to retry.` };
-        if (ctx.blockers === undefined) return { wake: [], ignore: 'blockers not read', notice: `Not started: could not read the blockers of this work package. Re-add \`${LABELS.specApproved}\` to retry.` };
-        if (ctx.blockers.open?.length) {
-          const list = ctx.blockers.open.map((b) => `#${b}`).join(', ');
-          return { wake: [], ignore: `blocked by ${list} (open)`, notice: `Not started: blocked by ${list} (open). Re-add \`${LABELS.specApproved}\` when ${ctx.blockers.open.length > 1 ? 'they merge' : 'it merges'}.` };
-        }
+      const gate = approvalEligibility({ packageMarker: pkg, blockers: ctx.blockers });
+      if (gate.kind === 'blockers-unreadable') {
+        if (gate.error !== undefined) return { wake: [], ignore: `could not read the blockers of #${issue.number}`, notice: `Not started: could not read the blockers of this work package (${gate.error}). Re-add \`${LABELS.specApproved}\` to retry.` };
+        return { wake: [], ignore: 'blockers not read', notice: `Not started: could not read the blockers of this work package. Re-add \`${LABELS.specApproved}\` to retry.` };
+      }
+      if (gate.kind === 'blocked') {
+        const list = gate.open.map((b) => `#${b}`).join(', ');
+        return { wake: [], ignore: `blocked by ${list} (open)`, notice: `Not started: blocked by ${list} (open). Re-add \`${LABELS.specApproved}\` when ${gate.open.length > 1 ? 'they merge' : 'it merges'}.` };
       }
       // A parent whose plan is decomposed (#92) gets sub-issues, not an implementer. The pinned plan's hidden block decides; it is re-validated here.
       // The block must come from the factory's bot: a plan comment a human wrote (or a forged block) is refused, not read.
@@ -570,6 +594,15 @@ function routeWake(event, payload, ctx = {}) {
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
       return { wake: [wake('code-reviewer', subject, { data: { ...p, full_review: true } })] };
+    }
+    // The shadow full review of a sampled incremental round (#165). It is read-only toward the PR: the run posts nothing
+    // (quiet: no start comment), and apply writes only its own measurement. A moved or closed head drops it, unnoted
+    // on the PR, and the drop is counted by the audit, not as a miss.
+    if (payload.action === 'review.audit') {
+      if (!p.pr) return { wake: [], ignore: 'review.audit without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: `audit dropped: ${why}` };
+      return { wake: [wake('code-reviewer', subject, { data: { ...p, audit: true }, quiet: true })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };

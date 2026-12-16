@@ -329,6 +329,27 @@ test('reviewRoundPlan, switch on and incremental: the package carries the previo
   assert.doesNotMatch(t, /T6|Too close/, 'an originality thread is not the code-reviewer\'s to judge');
 });
 
+// The audit sample (#165): an incremental round is audited when the sample says so; a full round never is.
+const NO_THREADS = { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } };
+
+test('reviewRoundPlan: an incremental round is audited when the sample says so, and not when it does not', async () => {
+  const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
+  const gh = () => ghWithRecord({ files: DOC_CHANGE, comments: [{ id: 1, author: BOT, body: prev.marker }], ...CHECKS_OK, 'gql:122': NO_THREADS });
+  const on = await planOn(gh(), { auditSample: true });
+  assert.equal(on.review.review_mode, 'incremental');
+  assert.equal(on.review.review_audit, true);
+  const off = await planOn(gh(), { auditSample: false });
+  assert.equal(off.review.review_mode, 'incremental');
+  assert.equal(off.review.review_audit, false);
+});
+
+test('reviewRoundPlan: a full round is never audited, whatever the sample says', async () => {
+  const gh = ghWithRecord({ files: DOC_CHANGE, comments: [], ...CHECKS_OK, 'gql:122': NO_THREADS });
+  const p = await planOn(gh, { auditSample: true });
+  assert.equal(p.review.review_mode, 'full');
+  assert.equal(p.review.review_audit, null);
+});
+
 test('reviewRoundPlan: the round is full, with no package, when the record says so (a boundary path)', async () => {
   const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
   const files = [...BASE, file('.github/workflows/factory-agent.yml', '+on: push')];

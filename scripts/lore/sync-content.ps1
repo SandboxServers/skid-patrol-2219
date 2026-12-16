@@ -11,7 +11,9 @@
     3. Verify: the SHA-256 of every manifest asset in the checkout is compared with the manifest. Every bad asset is listed.
   Without SKID_LORE_WORKSPACE it prints a notice and exits 0, unless -Require is set, which makes it exit 1. A manifest
   that is missing or has no lore_revision is handled the same way: nothing is copied without a revision to check it against.
-  -Require is set for the runtime CI job, the release build and the Windows-lane agents that build or run the game.
+  -Require is set for the runtime CI job, the release build and the Windows-lane agents that build or run the game:
+  cpp-implementer, build-doctor, review-fixer, content-builder, verify, perf-sentinel and test-engineer (the list is
+  LORE_STRICT_AGENTS in factory/lib/routes.mjs; release-captain and the hosted-lane agents are not strict).
   The git checkout is never synced. If it is the workspace, the script only verifies it.
 .PARAMETER Require             Exit 1 where otherwise it would skip: no SKID_LORE_WORKSPACE, no manifest, no Content folder.
 .PARAMETER Workspace           The Lore workspace. Defaults to SKID_LORE_WORKSPACE.

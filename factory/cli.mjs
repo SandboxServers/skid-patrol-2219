@@ -30,20 +30,20 @@ import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDep
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
-import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect } from './lib/effects.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
-import { findingCounts, judgeFindings } from './lib/policy.mjs';
+import { findingCounts, findingClass, judgeFindings, CLASS_VERSION } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
 import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
-import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, note, readThreads, resolveAmendPermissions } from './lib/github.mjs';
+import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, note, readThreads, resolveAmendPermissions, openDocsPrs } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
-import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract, supersedesOf } from './lib/contract.mjs';
+import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, pinMarker, parsePin, samePin, resolveContract, supersedesOf } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS, INCREMENTAL_REVIEW_ENABLED } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
@@ -55,14 +55,15 @@ import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended 
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { decompose, blockersOf } from './lib/decompose.mjs';
-import { packageMarkerOf } from './lib/packages.mjs';
+import { packageMarkerOf, planIsDecomposed } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
-import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
+import { captureCheckpoint, committedRunMetadata } from './lib/checkpoint-capture.mjs';
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
 import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
 import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
 import { tmpdir } from 'node:os';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
+import { auditDispatch, auditRoundFields, auditSampleOf, compareAudit, parseAuditRate, reviewerEscalation, roundFindings } from './lib/review-round.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
@@ -105,7 +106,7 @@ export function dispatchPrNumber(event, payload) {
     return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
   }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'review.audit', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -162,17 +163,29 @@ async function milestoneAt(gh, ref) {
   return typeof id === 'string' && id ? id : null;
 }
 
-/** The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read. */
-async function openDocsPrNumber(gh) {
-  const owner = (process.env.GITHUB_REPOSITORY ?? '').split('/')[0];
-  if (!owner) return undefined;
+/**
+ * The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read.
+ * Every docs lookup goes through openDocsPrs, so the batch and its checks read the same thing.
+ */
+export async function openDocsPrNumber(gh) {
   try {
-    const open = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${owner}:${DOCS_BRANCH}`);
-    return open[0]?.number ?? null;
+    const [open] = await openDocsPrs(gh);
+    return open?.number ?? null;
   } catch (e) {
-    console.error(`docs pull request not read: ${e.message}`);
+    console.error(`docs pull request not read: ${sanitize(e.message)}`);
     return undefined;
   }
+}
+
+/**
+ * Why the docs batch must not push, or null. A push replaces factory/docs, which is the branch of the open docs
+ * pull request, so it is refused while one is open, and whenever the open pull request cannot be read.
+ */
+export async function docsPushRefusal(gh) {
+  const n = await openDocsPrNumber(gh);
+  if (n === undefined) return `the open ${DOCS_BRANCH} pull request could not be read; not pushing`;
+  if (n !== null) return `pull request #${n} from ${DOCS_BRANCH} is open, so its branch is not replaced; no new docs pull request`;
+  return null;
 }
 
 /** A dry run's `--open-docs-pr`: a number, `none` for no open docs pull request, or undefined (the plan then refuses). */
@@ -276,11 +289,11 @@ async function sameFailureComment(gh, issue, sf) {
   await execute(gh, [existing ? { op: 'updateComment', id: existing.id, body } : { op: 'comment', issue, body }]);
 }
 
-async function cmdRoute(a) {
+export async function cmdRoute(a, { gh: given } = {}) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
   const offline = a.offline === true;
-  const gh = offline ? null : client();
+  const gh = offline ? null : (given ?? client());
 
   // An issue comment is never a model call. It is checked for an amendment and answered here, if at all.
   if (event === 'issue_comment') {
@@ -297,7 +310,7 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
-    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'review.audit', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
   const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
@@ -455,17 +468,23 @@ async function cmdRoute(a) {
     for (const s of amend.effective.superseded) summary(`Comment ${s.target}${s.item ? ` item ${s.item}` : ''} superseded by amendment ${s.by}.`);
     for (const n of amend.effective.noop) summary(`Amendment ${n.by} listed, no effect: ${n.reason}.`);
     const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted, superseded: amend.effective.superseded, noop: amend.effective.noop });
+    const pinMark = pinMarker({ brief: spec.brief, plan: spec.plan, amendments: contract.amendments });
     const notes = amend.ignored
       .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, association: i.association, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
       .filter(Boolean);
-    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinBody }, ...notes]);
+    // A re-approval whose hashes the newest pin already records posts no second pin (#149). The notices and the wake do not depend on it.
+    const skip = samePin(latestPinRecord(approvalCtx, { bot })?.pin ?? null, parsePin(pinMark));
+    if (gh) {
+      await postPinOnce(gh, { issue: threadNumber, body: pinBody, marker: pinMark, skip, after: latestPinRecord(approvalCtx, { bot })?.id ?? 0, bot });
+      if (notes.length) await execute(gh, notes);
+    }
     wake = wake.map((w) => ({ ...w, contract }));
   }
   // Say so on the thread now; apply edits this same comment with the outcome. Not for steps that call no model.
   if (gh) {
     const url = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
     for (const w of wake) {
-      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true) continue;
+      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true || w.quiet === true) continue;
       try { w.start = (await gh.req('POST', `/repos/{repo}/issues/${w.subject.number}/comments`, { body: startBody({ ...w, model: w.model ?? ROSTER[w.agent]?.model, effort: w.effort ?? ROSTER[w.agent]?.effort, lane: w.lane ?? ROSTER[w.agent]?.lane }, url) })).id; } catch (e) { console.error(`start comment not posted: ${e.message}`); }
     }
   }
@@ -533,6 +552,38 @@ const restAssociation = (ctx, id) => (ctx?.comments ?? []).find((c) => c.id === 
 const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c.author === bot && String(c.body ?? '').includes(amendMarker(kind, id)));
 
 /**
+ * Posts the contract pin, at most once per pinned hash set (#149). `skip` is the pre-check: the newest bot pin already
+ * records these hashes. Two approvals can both pass the pre-check before either post lands, so after posting this
+ * re-reads the thread: among the bot's pins carrying this marker and newer than `after` (the newest pin seen before posting) the lowest comment id stays, and a loser deletes
+ * only its own. A failed delete is logged and leaves the duplicate in place; it does not fail the job.
+ */
+export async function postPinOnce(gh, { issue, body, marker, skip = false, after = 0, bot = factoryBotLogin() }) {
+  if (skip) { summary(`Contract already pinned on #${issue} for these hashes; no second pin posted.`); return null; }
+  const post = { op: 'comment', issue, body };
+  await execute(gh, [post]);
+  const mine = post.result?.id;
+  if (mine === undefined) return null;
+  let fresh;
+  try { fresh = await gh.paged(`/repos/{repo}/issues/${issue}/comments`); }
+  catch (err) { note(`pin on #${issue}: re-read failed, the pin is kept: ${err.message}`); return mine; }
+  const ids = fresh
+    // Only pins newer than the newest one seen before posting count: an older pin for the same hashes (A, then B, then A
+    // again) is history, not a concurrent duplicate, and must not make the new pin delete itself.
+    .filter((c) => c.user?.login === bot && Number(c.id) > Number(after) && String(c.body ?? '').includes(marker))
+    .map((c) => Number(c.id))
+    .sort((a, b) => a - b);
+  if (!ids.length || ids[0] === Number(mine)) return mine;
+  try {
+    await gh.req('DELETE', `/repos/{repo}/issues/comments/${mine}`);
+    summary(`Duplicate contract pin ${mine} on #${issue} deleted; ${ids[0]} stays.`);
+    return ids[0];
+  } catch (err) {
+    note(`duplicate contract pin ${mine} on #${issue} not deleted: ${err.message}`);
+    return mine;
+  }
+}
+
+/**
  * A new `/amend` on an issue. Posts at most one notice: that it is not pinned (the factory keeps working from
  * the pin), or why it was ignored. It wakes no agent and adds no label.
  */
@@ -579,12 +630,26 @@ async function issueInfo(gh, number) {
     const events = await gh.paged(`/repos/{repo}/issues/${number}/events`);
     const approval = events.filter((e) => e.event === 'labeled' && e.label?.name === LABELS.specApproved).pop();
     const prs = await gh.paged('/repos/{repo}/pulls?state=open');
+    // The shared eligibility rule (#176) needs what the approval route sees: the labels, the bot's package marker, the
+    // live blockers of a work package, and whether the pinned plan is decomposed. The comments are read only when approved.
+    const bot = factoryBotLogin();
+    const pkg = packageMarkerOf(i.body, i.user?.login, bot);
+    let planDecomposed = false;
+    if (labels.includes(LABELS.specApproved)) {
+      const comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+      const spec = findSpec({ comments: comments.map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, association: c.author_association, body: c.body ?? '' })) }, { bot });
+      planDecomposed = planIsDecomposed(spec.plan, bot);
+    }
     return {
       open: i.state === 'open',
       halted: labels.includes(LABELS.halted),
       approved: labels.includes(LABELS.specApproved),
       approvedBy: approval ? (classifySender(approval.actor) === 'human' ? 'human' : (approval.actor?.login ?? null)) : null,
       openPr: prs.some((p) => linkedIssueNumber(p.body, p.head?.ref) === number),
+      labels,
+      package: pkg,
+      planDecomposed,
+      blockers: pkg ? await blockersOf(gh, number) : undefined,
     };
   } catch (e) { console.error(`could not read issue #${number}: ${e.message}`); return undefined; }
 }
@@ -855,12 +920,20 @@ export async function cmdRun(a, { gh: given } = {}) {
   // Incremental review (#122), behind INCREMENTAL_REVIEW_ENABLED (`--incremental` overrides it). A later code-reviewer
   // round gets the prior findings and the changed files. With the switch off this makes no GitHub call and the prompt is unchanged.
   let incremental;
-  if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
+  if (agent === 'code-reviewer' && w.subject?.type === 'pr' && w.data?.audit === true) {
+    // The shadow full review of a sampled incremental round (#165): a full review of the same head, with no decision and no package.
+    roundFields = auditRoundFields(w.data);
+  } else if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
     const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
     try {
       // A review.rerun dispatch (needs_full_review, #122) asks for the full review of this head; its reason goes in run.json.
       const requested = w.data?.full_review === true ? { trigger: 'reviewer-request', detail: String(w.data.reason ?? 'the reviewer asked for a full review').slice(0, 300) } : null;
-      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn, requested });
+      // The audit sample (#165): --audit-rate overrides INCREMENTAL_AUDIT_RATE for this run. Deterministic per PR and head.
+      const { rate, notice } = parseAuditRate(a['audit-rate']);
+      if (notice) console.error(notice);
+      const head = w.subject.headSha ?? null;
+      const auditSample = auditSampleOf({ pr: w.subject.number, head, rate });
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head, pins: pinsRecord(contract), enabled: incrementalOn, requested, auditSample });
       incremental = plan.incremental;
       roundFields = plan.review;
     } catch (e) {
@@ -1133,6 +1206,85 @@ export async function storeRoundRecord({ gh, agent, w, result, outDir }) {
   }
 }
 
+/** Whether these effects open the docs batch's pull request. */
+function docsOpened(effects) {
+  return effects.some((e) => e.op === 'createPr' && e.head === DOCS_BRANCH && Number.isInteger(e.result?.number));
+}
+
+/**
+ * Closes any factory/docs duplicate the factory opened, keeping the lowest-numbered one (docsDuplicateEffects). A
+ * failure is logged, not thrown: the pull request this run opened is already published.
+ */
+export async function closeDocsDuplicates(gh) {
+  try {
+    const fx = docsDuplicateEffects(await openDocsPrs(gh), factoryBotLogin());
+    if (fx.length) await execute(gh, fx);
+  } catch (e) { console.error(`docs duplicate check: ${sanitize(e.message)}`); }
+}
+
+/**
+ * The audit of a sampled incremental round (#165), queued by that round's apply. It sends one review.audit dispatch to
+ * wake the code-reviewer in full mode on the same head. Nothing else: the round's own verdict, threads and status are
+ * as they were. A round that cannot be audited records why in run.json (skipped, never a miss and never a pass).
+ * Best effort: a failed dispatch is logged and the apply carries on.
+ */
+export async function dispatchAudit({ gh, w, result, outDir, threads }) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental' || run.review_audit !== true) return;
+  if (!w.subject || w.subject.type !== 'pr' || !w.subject.number || !w.subject.headSha) return;
+  const planned = auditDispatch({
+    mode: run.review_mode,
+    audit: run.review_audit,
+    escalated: Boolean(reviewerEscalation(result, 'incremental')),
+    hop: w.hop,
+    round: w.round ?? 0,
+    subject: w.subject,
+    runId: process.env.GITHUB_RUN_ID ?? null,
+    findings: roundFindings({ judged: judgeFindings(result.comments ?? [], 'code-reviewer'), resolutions: result.thread_resolutions ?? [], threads: threads ?? [] }),
+    changed: Array.isArray(run.review_changed) ? run.review_changed : [],
+  });
+  if (!planned) return;
+  if (planned.skip) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: planned.skip, audit_reason: planned.reason });
+    summary(`Audit of this round not run: ${planned.reason}. Not a miss and not a pass.`);
+    return;
+  }
+  try {
+    await execute(gh, [{ op: 'dispatch', type: planned.dispatch.type, payload: planned.dispatch.payload }]);
+    summary(`Shadow full review of ${String(w.subject.headSha).slice(0, 12)} queued (review.audit). It is measured, not posted.`);
+  } catch (e) {
+    console.error(`audit not queued: ${e.message}`);
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'not-sent', audit_reason: String(e.message ?? e).slice(0, 200) });
+  }
+}
+
+/**
+ * The shadow full review of a sampled incremental round (#165). It is read-only toward the PR: no review, comment,
+ * thread, status, round record, verify or start comment. It compares its findings with the incremental round's, which
+ * the dispatch carried, and records the result in run.json and the scorecard. A head that moved or a PR that closed
+ * while it ran drops the audit: not a miss, not a pass.
+ */
+export async function applyAudit({ w, result, outDir, dry, given }) {
+  const shadow = roundFindings({ judged: judgeFindings(result.comments ?? [], 'code-reviewer') });
+  const compared = compareAudit({
+    shadow,
+    incremental: Array.isArray(w.data?.findings) ? w.data.findings : [],
+    changed: Array.isArray(w.data?.changed) ? w.data.changed : [],
+  });
+  if (dry) { console.log(JSON.stringify(compared, null, 2)); return; }
+  const gh = given ?? client();
+  const stale = await staleReason(gh, w.subject, null).catch((e) => `the pull request could not be read (${e.message})`);
+  if (stale) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'dropped', audit_reason: stale });
+    summary(`Audit dropped: ${stale}. Not a miss and not a pass.`);
+    await scorecard(gh, w.subject, outDir);
+    return;
+  }
+  mergeRunJson(outDir, compared);
+  summary(`Audit of the incremental round (run ${w.data?.run_id ?? '?'}): ${compared.audit_result}; ${compared.audit_findings} finding(s), ${compared.audit_misses} miss(es), ${compared.audit_missed_in_unchanged} in unchanged files. Shadow only: nothing was posted.`);
+  await scorecard(gh, w.subject, outDir);
+}
+
 /**
  * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
  * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
@@ -1187,13 +1339,19 @@ const REVIEWERS_WITH_NITS = new Set(['code-reviewer', 'originality-reviewer']);
 /**
  * The scorecard's review counts: blocking, nits, demoted and each blocking reason, as the policy judged
  * them. Written beside the run's telemetry, so the scorecard can total them with the rest of the run.
+ * `finding_classes` (#164) is one class-keyed record per finding, in review order, for the line review (#73). It covers the
+ * same list as the counts, so it has one entry per counted finding (a docs hint is counted, as it always was).
+ * `finding_classes_v` (#164) is the CLASS_VERSION the keys were made under, so a later change to the normalisation can be
+ * told apart from these records.
  */
-function recordFindings(outDir, agent, result) {
+export function recordFindings(outDir, agent, result) {
   const f = join(outDir, 'run.json');
   if (!existsSync(f)) return;
   const list = agent === 'code-reviewer' ? result.comments : result.findings;
-  const findings = findingCounts(judgeFindings(list ?? [], agent));
-  writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
+  const judged = judgeFindings(list ?? [], agent);
+  const findings = findingCounts(judged);
+  const finding_classes = judged.map((j) => findingClass(j, agent));
+  writeFileSync(f, JSON.stringify({ ...readJson(f), findings, finding_classes, finding_classes_v: CLASS_VERSION }, null, 2));
 }
 
 export async function cmdApply(a, { gh: given } = {}) {
@@ -1204,6 +1362,15 @@ export async function cmdApply(a, { gh: given } = {}) {
   const dry = Boolean(a['dry-run']);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
   const ctxBase = { hop: w.hop, round: w.round ?? 0, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
+
+  // The shadow full review of a sampled incremental round (#165) that produced no result is measured as skipped, and
+  // never posted: a stop on the PR would be a comment the audit is not allowed to make.
+  if (agent === 'code-reviewer' && w.data?.audit === true && !existsSync(resultPath)) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'dropped', audit_reason: 'the shadow review produced no result' });
+    if (!dry) await scorecard(given ?? client(), w.subject, outDir);
+    summary('Audit of a sampled incremental round produced no result: not a miss and not a pass.');
+    return;
+  }
 
   const stopFile = join(outDir, 'stop.json');
   if (!existsSync(resultPath) && existsSync(stopFile)) {
@@ -1219,6 +1386,7 @@ export async function cmdApply(a, { gh: given } = {}) {
 
   const result = acceptResult(agent, readJson(resultPath), 'apply');
   if (agent === 'verify') return applyVerify({ w, result, outDir, ctxBase, runUrl, dry });
+  if (agent === 'code-reviewer' && w.data?.audit === true) return applyAudit({ w, result, outDir, dry, given });
   // perf.json is written by the factory before perf-sentinel runs; the agent cannot write it.
   const perfFile = join(outDir, 'perf.json');
   const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
@@ -1247,6 +1415,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A review says where its nits went: the bulk-fix issue's number, when it exists yet.
   const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
   // The docs batch opens its pull request only when none is open: read that now, unknown means refuse (see planEffects).
+  // This apply job runs after the push job, so the read is after the push (the push refuses while one is open, see pushBundle).
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
@@ -1257,9 +1426,13 @@ export async function cmdApply(a, { gh: given } = {}) {
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
+  // Two batches can both read no open docs pull request: a duplicate the factory opened is closed, the lowest number kept.
+  if (docsOpened(effects)) await closeDocsDuplicates(gh);
   // The round record goes after the review's own effects and is read back by the next round, never by this one.
   // It is not behind the incremental switch: a full review always leaves one (#122 amendment 7767434209).
   const recorded = await storeRoundRecord({ gh, agent, w, result, outDir });
+  // A sampled incremental round queues its shadow full review (#165). Best effort: it never fails this apply.
+  if (agent === 'code-reviewer') await dispatchAudit({ gh, w, result, outDir, threads });
   if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
@@ -1467,6 +1640,8 @@ function cmdBundle(a) {
   writeFileSync(join(dirname(resultPath) || '.', 'base.json'), JSON.stringify(baseRecord(plan.remote, remoteTip(plan.remote)), null, 2));
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  // Run records are never committed, for any agent: a forced `git add` is refused here, before any bundle is written.
+  refuseRunMetadata(`refs/heads/${plan.local}`, 'bundle refused');
   if (agent === 'nit-sweeper') {
     // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
     const touched = changedVsMain(`refs/heads/${plan.local}`);
@@ -1480,6 +1655,15 @@ function cmdBundle(a) {
   }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
+}
+
+/**
+ * Throws when the branch at `ref` changes run metadata (out/, transcript/) against main. The whole branch is refused, never
+ * stripped: a bundle with a record in it is not pushed at all. Used by the bundle step and, on the trusted side, the push.
+ */
+function refuseRunMetadata(ref, verb) {
+  const meta = committedRunMetadata(changedVsMain(ref));
+  if (meta.length) throw new Error(`${verb}: run metadata is committed: ${meta.join(', ')}`);
 }
 
 /**
@@ -1508,21 +1692,33 @@ async function cmdPush(a) {
   const plan = pushPlan(agent, result, w.subject);
   if (!plan) { summary(`${agent}: no branch to push`); return; }
   // Commits made on a PR's head only go out if that head is still the one the agent started from.
-  const stale = await staleReason(client(), w.subject);
+  const gh = client();
+  const stale = await staleReason(gh, w.subject);
   if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
-  const sha = pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject });
+  const sha = await pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject, gh });
+  if (sha === null) return;   // refused and said so in the summary: no pushed.json, so apply records no push
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
   summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
 
 /**
  * The push core, shared by `push` and `republish`: verify the bundle, fetch its branch under refs/factory-incoming,
- * check a docs batch, push to origin and return the pushed sha. Review fixes add to an existing branch, so they
- * must fast-forward; a fresh branch may be replaced.
+ * check a docs batch, push to origin and return the pushed sha, or null when a docs push is refused. Review fixes add
+ * to an existing branch, so they must fast-forward; a fresh branch may be replaced.
+ *
+ * A docs batch is refused before anything is fetched when a docs pull request is open or cannot be read. This is the
+ * check before the push; the apply job reads again after it and closes any duplicate (see cmdApply). The window
+ * between this read and the push is still open: a concurrent batch can replace the branch in those seconds.
  */
-export function pushBundle({ bundle, plan, agent, result, subject }) {
+export async function pushBundle({ bundle, plan, agent, result, subject, gh }) {
+  if (agent === 'docs-keeper') {
+    const why = await docsPushRefusal(gh);
+    if (why) { summary(`${agent}: not pushing: ${why}`); return null; }
+  }
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  // The trusted check: the branch is recomputed from the bundle here, so a bundle from an older or hand-made job is refused too.
+  refuseRunMetadata(`refs/factory-incoming/${plan.remote}`, 'push refused');
   if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
   const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
@@ -1884,7 +2080,7 @@ async function cmdRepublish(a) {
     if (refused) throw new Refused(refused.outcome, refused.reason);
     await markLanded(gh, effects, runId, process.env.GITHUB_REPOSITORY);
   }
-  const toRun = effects.filter((e) => !e.landed);
+  let toRun = effects.filter((e) => !e.landed);
   if (live !== head) {
     // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
     // Fetched locally only; the push itself is still pushBundle's.
@@ -1912,7 +2108,8 @@ async function cmdRepublish(a) {
   }
 
   if (live !== head) {
-    try { pushBundle({ bundle, plan, agent, result, subject: wake.subject }); }
+    let sha;
+    try { sha = await pushBundle({ bundle, plan, agent, result, subject: wake.subject, gh }); }
     catch (e) {
       try {
         mkdirSync(join(outDir, 'republish'), { recursive: true });
@@ -1920,9 +2117,18 @@ async function cmdRepublish(a) {
       } catch (werr) { console.error(`failure not recorded: ${werr.message}`); }
       throw new Refused(permissionDenied(e.message) ? 'permission_denied' : 'publication_failed', sanitize(e.message));
     }
+    if (sha === null) throw new Refused('publication_failed', `the ${DOCS_BRANCH} branch was not pushed: a docs pull request is open or could not be read; nothing was published`);
+  }
+  if (agent === 'docs-keeper') {
+    // The read before the push is not the last word: a docs pull request opened since then is adopted, not duplicated.
+    const n = await openDocsPrNumber(gh);
+    if (n === undefined) throw new Refused('publication_failed', `the open ${DOCS_BRANCH} pull request could not be read after the push; no pull request was opened`);
+    const i = n === null ? -1 : toRun.findIndex((e) => e.op === 'createPr' && e.head === DOCS_BRANCH);
+    if (i >= 0) toRun = toRun.map((e, j) => (j === i ? { op: 'note', message: `docs-keeper: pull request #${n} from ${DOCS_BRANCH} is open; no new docs pull request` } : e));
   }
 
   await execute(gh, toRun, {});
+  if (docsOpened(toRun)) await closeDocsDuplicates(gh);
   const pr = effects.find((e) => e.op === 'createPr')?.result?.number ?? null;
   const login = process.env.GITHUB_ACTOR ?? '';
   const actor = /^[A-Za-z0-9-]+$/.test(login) ? '`' + login + '`' : 'a person';

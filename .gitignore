@@ -17,6 +17,9 @@ Build/*/Build*/
 
 # Tooling
 node_modules/
+# Run records (out/) and raw agent transcripts (transcript/) stay out of git; bundle and push refuse them if forced in.
+/out/
+/transcript/
 result.json
 .claude/settings.local.json
 .claude/worktrees/
