@@ -202,3 +202,20 @@ test('SkidPatrol.Factory.Pin.Dedupe.NoticesStillPostedWhenPinSkipped: an ignored
   await approve(fakeGh(s, { permissions: perms }), ev);
   assert.equal(notices().length, 1, 'still one notice');
 }));
+
+test('SkidPatrol.Factory.Pin.Dedupe.FirstApprovalPostsOnePin: with no pin on the thread, one approval posts exactly one pin and deletes nothing', () => withDir(async (dir) => {
+  const s = store();
+  const res = await approve(fakeGh(s), approvalPayload(dir));
+  assert.equal(pins(s).length, 1);
+  assert.deepEqual(s.deleted, []);
+  assert.equal(res.wake[0].contract.brief.id, 1);
+}));
+
+test('SkidPatrol.Factory.Pin.Dedupe.RouteJobHasNoConcurrencyGroup: the route job and workflow gain no concurrency group', () => {
+  const text = readFileSync(new URL('../.github/workflows/factory.yml', import.meta.url), 'utf8');
+  assert.doesNotMatch(text, /^concurrency:/m);
+  const start = text.indexOf('\n  route:\n');
+  const end = text.indexOf('\n  reconcile-watchdog:\n');
+  assert.ok(start > 0 && end > start, 'route job found');
+  assert.doesNotMatch(text.slice(start, end), /^    concurrency:/m);
+});
