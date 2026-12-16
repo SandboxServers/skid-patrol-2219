@@ -433,7 +433,7 @@ The delete runs after the artifacts upload, so `out/` survives for the classifie
 
 **Open for a human.** The pool has no per-runner label yet, so the exclusion works by refusal, and a pool with only one runner for that role will end the retry as `infrastructure_failed` rather than find another machine. Adding a per-runner label to `register-runner.ps1` would let the retry route to another runner directly. The finalizer cannot see the pool, so it does not check for another runner before dispatching.
 
-**CI.** The `unreal` CI job runs Stage 0 and the same preflight (without the clean and re-check, which only agent jobs need) and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. Its job summary says so. A release (`release.yml`) runs Stage 0 and the preflight before packaging and fails on a failed preflight; a human re-runs it.
+**CI.** The `unreal` CI job runs Stage 0 and the same preflight (without the clean and re-check, which only agent jobs need) and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. The preflight runs after the Lore dependency probe, and not at all while a PR waits on that probe: the wait belongs to the probe (a PR's Lore submit is #62's), so a waiting PR reports `waiting`, not an infrastructure failure, and nothing compiles on it. Its job summary says so. A release (`release.yml`) runs Stage 0 and the preflight before packaging and fails on a failed preflight; a human re-runs it.
 
 ## Runner pools
 

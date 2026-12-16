@@ -144,27 +144,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # Stage 1 runner health before any compile (#93). Read-only; run-preflight.ps1 stops a hang at 60 s. No editor
-      # or agent checks run here (no -EditorJob or -AgentJob). Pinned to the commit the event named. A failure
-      # stops the job here: CI does not retry it.
-      - name: Preflight (runner health)
-        id: preflight
-        continue-on-error: true
-        run: |
-          $p = @{ OutFile = 'ci-preflight.txt'; WorkRoot = $env:GITHUB_WORKSPACE; ExpectedSha = $env:HEAD_SHA }
-          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
-          exit $LASTEXITCODE
-        shell: pwsh
-        env:
-          HEAD_SHA: ${{ github.sha }}
-      - id: infra
-        name: Classify a failed preflight
-        if: steps.preflight.outcome == 'failure'
-        run: |
-          node factory/cli.mjs infra --text ci-preflight.txt --out ci-infra
-          "infra=true" | Add-Content -Path $env:GITHUB_OUTPUT
-          "### Runner preflight failed: this runner is unhealthy, so the build did not run. CI does not retry it; re-run on a healthy runner." | Add-Content -Path $env:GITHUB_STEP_SUMMARY
-          exit 2
       # While a PR waits on an external dependency (a binary asset not yet in the CI Lore workspace), the
       # integrated checks below are skipped and the job says why. Source-only checks run in the harness job.
       - id: dep
@@ -181,6 +160,30 @@ jobs:
         run: Write-Output "::notice::Integrated Unreal checks skipped, waiting on $env:WAITING_FOR. Source-only checks ran in the harness job."
         env:
           WAITING_FOR: ${{ steps.dep.outputs.waiting_for }}
+      # Stage 1 runner health before any compile (#93). Read-only; run-preflight.ps1 stops a hang at 60 s. No editor
+      # or agent checks run here (no -EditorJob or -AgentJob). Pinned to the commit the event named. A failure
+      # stops the job here: CI does not retry it. It runs after the dependency probe, and not at all while a PR waits:
+      # the wait is the probe's (a PR's Lore submit is #62's), so a waiting PR's runner is not failed for it. Nothing
+      # compiles on a waiting run.
+      - name: Preflight (runner health)
+        id: preflight
+        if: steps.dep.outputs.waiting != 'true'
+        continue-on-error: true
+        run: |
+          $p = @{ OutFile = 'ci-preflight.txt'; WorkRoot = $env:GITHUB_WORKSPACE; ExpectedSha = $env:HEAD_SHA }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
+          exit $LASTEXITCODE
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ github.sha }}
+      - id: infra
+        name: Classify a failed preflight
+        if: steps.preflight.outcome == 'failure'
+        run: |
+          node factory/cli.mjs infra --text ci-preflight.txt --out ci-infra
+          "infra=true" | Add-Content -Path $env:GITHUB_OUTPUT
+          "### Runner preflight failed: this runner is unhealthy, so the build did not run. CI does not retry it; re-run on a healthy runner." | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          exit 2
       - name: Lore content
         if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1

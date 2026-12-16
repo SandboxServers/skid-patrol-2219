@@ -100,6 +100,17 @@ test('the CI unreal job runs the preflight before any compile and exposes the St
   assert.match(ci, /infra: \$\{\{ steps\.stage0\.outputs\.infra \|\| steps\.infra\.outputs\.infra \}\}/);
 });
 
+test('the CI unreal job probes the Lore dependency first, and a waiting PR skips the preflight (the wait is the probe\'s)', () => {
+  const ci = ciUnreal();
+  const dep = idx(ci, '- id: dep');
+  const pre = idx(ci, 'id: preflight');
+  assert.ok(dep < pre, 'the dependency probe runs before the preflight');
+  const preStep = ci.slice(pre, idx(ci, 'Classify a failed preflight'));
+  assert.match(preStep, /if: steps\.dep\.outputs\.waiting != 'true'/, 'a waiting PR does not run the preflight');
+  assert.ok(idx(ci, 'Waiting on a dependency') < pre, 'the waiting notice is part of the probe\'s path');
+  assert.ok(pre < idx(ci, 'Lore content'), 'the preflight still runs before the Lore sync and any compile');
+});
+
 test('the release job runs the preflight before packaging', () => {
   const wf = releasePackage();
   assert.ok(idx(wf, 'run-preflight.ps1') < idx(wf, 'scripts/unreal/package.ps1'));

@@ -12,6 +12,7 @@ import {
 } from '../factory/lib/infra.mjs';
 import { finalizeRun, runnerFacts } from '../factory/lib/finalize.mjs';
 import { route } from '../factory/lib/routes.mjs';
+import { infraRetryPr } from '../factory/cli.mjs';
 
 const HEALTHY = [
   'CHECK workspace ok', 'CHECK git ok', 'CHECK disk ok 120 GB free',
@@ -170,15 +171,63 @@ test('renderInfraComment names the class in plain words, with no raw log text, a
   assert.doesNotMatch(retried, /Next step:\*\* [^\n]*frees/);
 });
 
+// The live pull request a retry of RETRY_WAKE is checked against: open, not halted, not a fork, same head.
+const RETRY_SUBJECT = { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 'abc' };
+const LIVE_PR = { open: true, halted: false, fork: false, headRef: 'factory/issue-9', headSha: 'abc' };
+const retryRoute = (wake, pr) => route('repository_dispatch', { action: 'infra.retry', client_payload: { wake, exclude_runner: 'r1', infra_attempt: 2 } }, pr === undefined ? {} : { pr });
+
 test('the infra.retry route re-wakes the same agent at the same hop and round, excluding the runner', () => {
-  const orig = { agent: 'cpp-implementer', hop: 3, round: 2, subject: { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 'abc' } };
-  const r = route('repository_dispatch', { action: 'infra.retry', client_payload: { wake: orig, exclude_runner: 'r1', infra_attempt: 2 } }, {});
+  const orig = { agent: 'cpp-implementer', hop: 3, round: 2, subject: RETRY_SUBJECT };
+  const r = retryRoute(orig, LIVE_PR);
   assert.equal(r.wake.length, 1);
   assert.equal(r.wake[0].agent, 'cpp-implementer');
   assert.equal(r.wake[0].hop, 3);
   assert.equal(r.wake[0].round, 2);
   assert.equal(r.wake[0].infra_attempt, 2);
   assert.equal(r.wake[0].exclude_runner, 'r1');
+});
+
+test('the infra.retry route refuses a pull request that is closed, halted, moved or from a fork (the live PR is checked)', () => {
+  const wake = { agent: 'cpp-implementer', hop: 3, round: 0, subject: RETRY_SUBJECT };
+  assert.equal(retryRoute(wake, LIVE_PR).wake.length, 1, 'control: the live PR at the same head is retried');
+  const refused = [
+    ['closed', { ...LIVE_PR, open: false }, /closed/],
+    ['halted', { ...LIVE_PR, halted: true }, /halted/],
+    ['moved', { ...LIVE_PR, headSha: 'def' }, /moved past/],
+    ['from a fork', { ...LIVE_PR, fork: true }, /fork/],
+    ['unreadable', undefined, /could not be read/],
+  ];
+  for (const [name, pr, why] of refused) {
+    const r = retryRoute(wake, pr);
+    assert.equal(r.wake.length, 0, `${name}: no agent is woken`);
+    assert.match(r.ignore, why, `${name}: the reason is named`);
+  }
+});
+
+test('the infra.retry route keeps the lane, runner and model the failed wake had', () => {
+  // nit-sweeper's Source/ group runs on Windows (wake()), while its roster entry is hosted. The Windows runner labels come back with it.
+  const windows = { agent: 'nit-sweeper', lane: 'windows', runs_on: ['self-hosted', 'windows', 'unreal-build'], model: 'haiku', effort: 'medium', hop: 1, round: 0, subject: { type: 'none' } };
+  const w = retryRoute(windows, {}).wake[0];
+  assert.equal(w.lane, 'windows');
+  assert.deepEqual(w.runs_on, ['self-hosted', 'windows', 'unreal-build']);
+  // A fix round's model (sonnet from round 4) survives the retry; the roster's haiku does not replace it.
+  const round4 = { agent: 'cpp-implementer', lane: 'windows', hop: 1, round: 4, model: 'sonnet', effort: 'high', subject: { type: 'none' } };
+  const r4 = retryRoute(round4, {}).wake[0];
+  assert.equal(r4.model, 'sonnet');
+  assert.deepEqual(r4.runs_on, ['self-hosted', 'windows', 'unreal-build'], 'a Windows wake gets the runner labels its agent takes');
+  // A hosted wake stays hosted, with no runner labels, even for a Windows-roster agent.
+  const hosted = retryRoute({ agent: 'test-engineer', lane: 'hosted', hop: 1, round: 0, subject: { type: 'none' } }, {}).wake[0];
+  assert.equal(hosted.lane, 'hosted');
+  assert.equal(hosted.runs_on, undefined);
+});
+
+test('infraRetryPr reads the pull request an infra.retry names from its wake, and nothing else', () => {
+  assert.equal(infraRetryPr({ wake: { subject: { type: 'pr', number: 9 } } }), 9);
+  assert.equal(infraRetryPr({ wake: { subject: { type: 'pr', number: '12' } } }), 12);
+  assert.equal(infraRetryPr({ wake: { subject: { type: 'issue', number: 9 } } }), undefined);
+  assert.equal(infraRetryPr({ wake: { subject: { type: 'pr', number: 'x' } } }), undefined);
+  assert.equal(infraRetryPr({ wake: { subject: { type: 'none' } } }), undefined);
+  assert.equal(infraRetryPr({}), undefined);
 });
 
 test('the infra.retry route refuses a second attempt, an unknown agent and a bad hop', () => {

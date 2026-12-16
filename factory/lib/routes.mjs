@@ -404,7 +404,20 @@ export function route(event, payload, ctx = {}) {
       if (!Number.isInteger(orig.hop) || orig.hop < 1 || orig.hop > MAX_HOPS) return { wake: [], ignore: 'infra.retry carries no valid hop' };
       if (!Number.isInteger(orig.round ?? 0) || (orig.round ?? 0) < 0) return { wake: [], ignore: 'infra.retry carries no valid round' };
       const exclude = typeof p.exclude_runner === 'string' && p.exclude_runner.length <= 60 ? p.exclude_runner : null;
-      return { wake: [{ ...orig, agent: orig.agent, ...ROSTER[orig.agent], infra_attempt: 2, exclude_runner: exclude, event: 'infra.retry' }] };
+      // The wake may be minutes old: it is checked against the live pull request, as every other dispatch that names one.
+      // cli.mjs reads ctx.pr for infra.retry from this same subject (infraRetryPr). A missing read refuses.
+      const s = orig.subject;
+      if (s?.type === 'pr') {
+        const why = livePrRefusal({ pr: Number(s.number), head_ref: s.headRef, head_sha: s.headSha }, ctx.pr);
+        if (why) return { wake: [], ignore: why };
+      }
+      // The retry keeps the lane the failed wake had. nit-sweeper's Source/ group runs on Windows (wake()), and the
+      // roster's hosted lane must not overwrite that. The roster fills only what the payload does not carry.
+      const lane = orig.lane === 'windows' || orig.lane === 'hosted' ? orig.lane : ROSTER[orig.agent].lane;
+      const base = { ...orig };
+      delete base.runs_on;
+      const retry = { ...ROSTER[orig.agent], ...base, agent: orig.agent, lane, infra_attempt: 2, exclude_runner: exclude, event: 'infra.retry' };
+      return { wake: [lane === 'windows' ? { ...retry, runs_on: runsOn(orig.agent) } : retry] };
     }
     // The probe (cli dependency-probe) found the Lore workspace matches lore-manifest.json. No model runs.
     if (payload.action === 'dependency.cleared') {

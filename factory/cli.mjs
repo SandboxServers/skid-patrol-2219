@@ -94,6 +94,16 @@ export function dispatchPrNumber(event, payload) {
 }
 
 /**
+ * The pull request an infra.retry re-runs: the subject of the wake it carries. routes.mjs checks that PR against the
+ * live pull request (livePrRefusal), so the route job reads it live too. Undefined when the wake is not about a PR.
+ */
+export function infraRetryPr(p) {
+  const s = p?.wake?.subject;
+  const n = Number(s?.number);
+  return s?.type === 'pr' && Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/**
  * What a closed issue or pull request sets off, in the route job: its final scorecard, and (for a pull request)
  * the loss of its evidence images. No agent is woken, and neither hook can fail the route.
  */
@@ -259,6 +269,7 @@ async function cmdRoute(a) {
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
+    : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
     : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
