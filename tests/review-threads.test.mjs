@@ -269,10 +269,27 @@ test('a passing reviewer\'s review, dismissal and status all carry the PR and ho
 test('the scorecard counts a reviewer\'s thread events from the threads before and after its run', () => {
   const before = [thread({ id: 'T1' })];
   const after = [thread({ id: 'T1', isResolved: true }), thread({ id: 'T2' }), humanThread()];
+  const t2 = after[1];
   assert.deepEqual(threadEvents(before, after, { round: 2 }), [
     { type: 'resolved', id: 'T1', round: 2, agent: 'code-reviewer' },
-    { type: 'opened', id: 'T2', agent: 'code-reviewer', round: 2, reopened: false, blocking: true },
+    { type: 'opened', id: 'T2', agent: 'code-reviewer', round: 2, reopened: false, blocking: true, path: t2.path, fingerprint: t2.fingerprint, mode: null },
   ]);
+});
+
+test('an opened thread event names its finding (path and fingerprint) and the review mode that opened it (#122)', () => {
+  const [ev] = threadEvents([], [thread({ id: 'T3' })], { round: 1, mode: 'incremental' });
+  assert.equal(ev.mode, 'incremental');
+  assert.match(ev.path, /\S/);
+  assert.match(ev.fingerprint, /\S/);
+});
+
+test('the ledger keeps the path, fingerprint and mode of an opened thread; threads from before them keep null', () => {
+  let ledger = addThreadEvents({ v: 1, runs: [], threads: [] }, [
+    { type: 'opened', id: 'T1', agent: 'code-reviewer', round: 0, reopened: false, blocking: true, path: 'a.mjs', fingerprint: 'fp1', mode: 'full' },
+  ]);
+  ledger = addThreadEvents(ledger, [{ type: 'opened', id: 'OLD', agent: 'code-reviewer', round: 0, reopened: false, blocking: true }]);
+  assert.deepEqual(ledger.threads[0], { id: 'T1', agent: 'code-reviewer', opened: 0, resolved: null, reopened: false, path: 'a.mjs', fingerprint: 'fp1', mode: 'full' });
+  assert.deepEqual(ledger.threads[1], { id: 'OLD', agent: 'code-reviewer', opened: 0, resolved: null, reopened: false, path: null, fingerprint: null, mode: null });
 });
 
 // ---------- execute: the live checks that decide what reaches GitHub ----------

@@ -45,6 +45,7 @@ import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { gatherMergeOnly, ORIGINALITY_TOUCHED } from './lib/merge-only-gh.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
+import { REVIEW_MODES } from './lib/scorecard.mjs';
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
@@ -997,6 +998,12 @@ export function reviewScope(outDir) {
   return { mode: 'incremental', changed: Array.isArray(run.review_changed) ? run.review_changed : [] };
 }
 
+/** The review mode this run recorded in run.json ('full' or 'incremental'), or null when it recorded none. */
+export function runReviewMode(outDir) {
+  const mode = (readIfExists(join(outDir, 'run.json')) ?? {}).review_mode;
+  return REVIEW_MODES.includes(mode) ? mode : null;
+}
+
 /**
  * The round record a full code-reviewer review leaves on its PR (#122). An incremental round does not rewrite it: the
  * record stays the last full review's. Returns no effects for other agents, other subjects and an incremental round.
@@ -1159,7 +1166,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
-  const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
+  const events = after ? threadEvents(threads, after, { round: ctxBase.round, mode: runReviewMode(outDir) }) : [];
   await scorecard(gh, w.subject, outDir, events);
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
   if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);

@@ -174,7 +174,8 @@ export async function reviewRoundPlan({
 } = {}) {
   // A reviewer's request for a full review (a review.rerun dispatch, #122) makes this round full, whatever the record says.
   if (requested) return { incremental: undefined, review: reviewFields('full', [requested], [], null) };
-  if (!enabled) return { incremental: undefined, review: null };
+  // Switched off, every review is full. The triggers are null: the decision never ran, so the metrics do not count it.
+  if (!enabled) return { incremental: undefined, review: reviewFields('full', null, null, null) };
   const ctx = await reviewRoundContext({ gh, pr, head, pins, bot, enabled, thresholds, boundary, auditSample });
   const { decision } = ctx;
   const triggers = [...decision.triggers];

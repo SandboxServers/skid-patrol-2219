@@ -30,7 +30,8 @@ export async function fetchFacts(gh, subject, bot = factoryBotLogin()) {
     const reviews = await gh.paged(`/repos/{repo}/pulls/${n}/reviews`);
     const facts = {
       kind: 'pr', created_at: pr.created_at, merged_at: pr.merged_at, closed_at: pr.closed_at,
-      commits: commits.map((c) => ({ author: c.author?.login ?? c.commit?.author?.name, bot: isFactoryCommit(c, bot) })),
+      // The commit date (not the push time: the API does not give one) is what the time-to-acceptance figure reads.
+      commits: commits.map((c) => ({ author: c.author?.login ?? c.commit?.author?.name, bot: isFactoryCommit(c, bot), at: c.commit?.committer?.date ?? null })),
       reviews: reviews.filter((r) => r.user?.login === bot).length,
       files: pr.changed_files, additions: pr.additions, deletions: pr.deletions,
     };
