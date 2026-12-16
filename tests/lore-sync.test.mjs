@@ -436,3 +436,20 @@ test('Windows-lane agents: an issue wake syncs to the work branch\'s manifest, w
   assert.match(step, /\$lore\['Manifest'\] = \$branchManifest/);
   assert.doesNotMatch(step, /\$\{\{\s*github\.event/, 'no event text is interpolated into the script');
 });
+
+test('sync: a -Manifest that does not exist fails under -Require and does not fall back to the checkout\'s manifest (#188)', { skip: shimSkip, timeout: 300000 }, (t) => {
+  const ctx = setup(t, { manifest: { manifestRev: A } });
+  const missing = join(ctx.checkout, 'no-such-manifest.json');
+  const r = runScript([...base(ctx), '-Require', '-Manifest', missing], envFor(ctx));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /lore-manifest\.json is missing/);
+  assert.equal(callsLog(ctx), '', 'nothing is synced from the checkout manifest');
+});
+
+test('Windows-lane agents: the branch manifest is only used for issue wakes and only when it was read, else main\'s manifest stands (#188)', () => {
+  const { step } = loreStep();
+  assert.match(step, /\$env:SUBJECT_TYPE -eq 'issue'/);
+  assert.match(step, /SUBJECT_NUMBER -match '\^\[0-9\]\+\$'/, 'the number is validated as digits');
+  assert.match(step, /\$LASTEXITCODE -eq 0[^\n]*Length -gt 0\)\s*\{\s*\$lore\['Manifest'\]/, 'Manifest is set only after a successful, non-empty read');
+  assert.ok(step.indexOf("$lore['Manifest']") < step.indexOf('sync-content.ps1'), 'Manifest is set before the sync runs');
+});
