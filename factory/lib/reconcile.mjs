@@ -7,9 +7,14 @@
 //   tracking: { id, body }|null         its hidden-marker comment
 //   issues:  [{ number, state, labels[], bot, member, fork:false, texts[] (body+comments, oldest first),
 //              comments:[{ id, body, createdAt }], approvedAt, approvedBot, hasBrief, hasPlan,
-//              mergedPrs:[{ number, merged:true, mergedAt, linked }]|null }]
+//              mergedPrs:[{ number, merged:true, mergedAt, linked }]|null,
+//              decomposed: boolean (label factory:decomposed, or the pinned plan's bot-written block is decomposed),
+//              package: { parent, id, plan }|null (the bot-authored work-package marker),
+//              blockers: { open:[numbers] }|{ error }|undefined (native blocked_by, read for work packages at the wake point) }]
 //            mergedPrs: merged pull requests GitHub links to the issue, read only for approved issues at the
 //            wake point (see MERGED_LOOKUP_CAP); null when that lookup failed or was not made.
+//            blockers: read for approved work packages at the wake point (see BLOCKER_LOOKUP_CAP); undefined when
+//            not read, which holds the package (fails closed).
 //   prs:     [{ number, state, merged, mergedAt, draft, fork, bot, member, labels[], linked, agent, autofix,
 //              factoryBranch, headRef, headSha, headAt, closedAt, texts[], comments[],
 //              reviews:[{ state, commitId, submittedAt }], files[], statuses:[{ context, state }] }]
@@ -23,6 +28,7 @@ import { createHash } from 'node:crypto';
 import { CI_WORKFLOW_NAME, LABELS, MAX_FIX_ROUNDS, MAX_HOPS, ORIGINALITY_PATHS, PERF_PATHS, STATUS } from './config.mjs';
 import { latestHop, latestRound, nextHop, marker } from './hop.mjs';
 import { IMPLEMENTER_FOR, kindsOf } from './routes.mjs';
+import { approvalEligibility } from './packages.mjs';
 
 /** An item is repaired only after this long without activity: the factory's own writes lag a few seconds. */
 export const GRACE_MS = 30 * 60 * 1000;
@@ -46,6 +52,11 @@ export const DISPATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
  * one pull request GET per cross-reference). Candidates past the cap are not looked up.
  */
 export const MERGED_LOOKUP_CAP = 5;
+/**
+ * At most this many approved work packages per sweep have their native blockers read (lowest number first, the same
+ * shape as MERGED_LOOKUP_CAP). A package past the cap is held with a "blockers not read" finding, never woken (#176).
+ */
+export const BLOCKER_LOOKUP_CAP = 5;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
 /** Why a repair is report-only when there is no tracking comment: the attempt guard lives only in that comment. */
@@ -257,6 +268,10 @@ export function reconcile(s, now) {
     const kind = kindsOf(i.labels ?? [])[0];
     const subject = { type: 'issue', number: i.number };
     if (i.approvedBot) { fix(ctx, { key, check: 1, message: `#${i.number} is approved by a bot; a human must approve it` }); continue; }
+    // The shared eligibility rule (packages.mjs, #176), the same one the approval route and the live check use.
+    const gate = approvalEligibility({ labels: i.labels, packageMarker: i.package, blockers: i.blockers, planDecomposed: i.decomposed === true });
+    // A decomposed parent is tracked through its children: no finding and no wake (it sits approved with no run by design).
+    if (gate.kind === 'decomposed-parent') continue;
     if (!i.hasBrief || (kind === 'systems' && !i.hasPlan)) {
       fix(ctx, { key, check: 1, message: `#${i.number} is approved but has no brief${kind === 'systems' ? ' or plan' : ''}` });
       continue;
@@ -265,6 +280,16 @@ export function reconcile(s, now) {
     const merged = deliveredPr(i, prs);
     if (merged !== null) {
       ctx.findings.push({ key: `delivered:${i.number}`, check: 1, message: `#${i.number} is approved, its work merged in #${merged}, and it awaits human acceptance; no wake`, action: 'report' });
+      continue;
+    }
+    // A work package waits for its native blockers. Report-only: a later sweep reads them again (no attempt is used).
+    if (!gate.ok) {
+      const message = gate.kind === 'blocked'
+        ? `#${i.number} is approved but ${gate.reason}; no wake`
+        : gate.error !== undefined
+          ? `#${i.number} is approved but its blockers could not be read (${gate.error}); no wake this sweep`
+          : `#${i.number} is approved but blockers not read this sweep; no wake`;
+      ctx.findings.push({ key: `blocked:${i.number}`, check: 1, message, action: 'report' });
       continue;
     }
     wakeRepair(ctx, {
