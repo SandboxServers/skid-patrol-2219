@@ -45,7 +45,7 @@ import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
-import { classifyPreflight } from './lib/infra.mjs';
+import { classifyPreflight, classifyText } from './lib/infra.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1377,13 +1377,27 @@ async function cmdRepublish(a) {
  * retry decision). Exit 0 when healthy (no infra.json is written), 2 when a check failed, so the workflow can stop.
  * `--cleaned-from FILE` is the first preflight's output, given when the re-check passed after a guarded clean: the
  * healthy runner is then stamped `recovery: cleaned` (only for a workspace_corrupt first failure), and no retry runs.
+ * `--log FILE` classifies a failed job's log instead of a preflight: exit 2 when the log carries an infrastructure
+ * signature (a locked DLL, a broken checkout), so CI does not send build.failed for it (#93). It writes nothing
+ * for a log that matches no signature, and never stamps a runner.
  * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--slot ID] [--attempt 1] [--out out]
+ *        cli.mjs infra --log logs/ci-build-win64.log [--out out]
  */
 async function cmdInfra(a) {
-  const textFile = String(a.text ?? '');
+  const logMode = a.log !== undefined;
+  const textFile = String(logMode ? a.log : (a.text ?? ''));
   const text = textFile && existsSync(textFile) ? readFileSync(textFile, 'utf8') : '';
   const outDir = String(a.out ?? 'out');
   const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: a.slot ? String(a.slot) : null, infraAttempt: Number(a.attempt ?? 1) || 1 };
+  if (logMode) {
+    const hit = classifyText(text, ctx);
+    if (!hit) { console.log('infra: no infrastructure signature in the log'); return; }
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'infra.json'), JSON.stringify(hit, null, 2));
+    console.log(`infra: log matches ${hit.class} (${hit.check ?? 'no check'})`);
+    process.exitCode = 2;
+    return;
+  }
   const cls = classifyPreflight(text, ctx);
   mkdirSync(outDir, { recursive: true });
   if (!cls) {

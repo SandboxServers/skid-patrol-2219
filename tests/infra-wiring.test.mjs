@@ -153,7 +153,7 @@ test('clean-workspace.ps1 does nothing when the preflight text shows no corrupt 
   const dir = mkdtempSync(join(tmpdir(), 'clean-ws-'));
   const text = join(dir, 'pre.txt');
   writeFileSync(text, 'CHECK disk fail 1 GB free\nREASON: disk failed: 1 GB free\n');
-  const script = new URL('../scripts/setup/clean-workspace.ps1', import.meta.url).pathname;
+  const script = fileURLToPath(new URL('../scripts/setup/clean-workspace.ps1', import.meta.url));
   const pwsh = spawnSync('pwsh', ['-NoProfile', '-File', script, '-WorkRoot', dir, '-PreflightText', text], { encoding: 'utf8' });
   if (pwsh.error) return; // pwsh is not on this machine; the static checks above still hold.
   assert.equal(pwsh.status, 0);
@@ -166,7 +166,7 @@ test('the infra CLI exits 2 and writes infra.json for a failed preflight, and wr
   writeFileSync(bad, 'CHECK workspace ok\nCHECK git fail fatal: not a git repository\n{"ok":false}\nREASON: git\n');
   const good = join(dir, 'good.txt');
   writeFileSync(good, 'CHECK git ok\n{"ok":true}\nREASON: healthy\n');
-  const cli = new URL('../factory/cli.mjs', import.meta.url).pathname;
+  const cli = fileURLToPath(new URL('../factory/cli.mjs', import.meta.url));
   const r1 = spawnSync('node', [cli, 'infra', '--text', bad, '--out', join(dir, 'o1'), '--runner', 'editor-5'], { encoding: 'utf8' });
   assert.equal(r1.status, 2);
   const info = JSON.parse(readFileSync(join(dir, 'o1', 'infra.json'), 'utf8'));

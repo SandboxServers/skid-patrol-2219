@@ -44,6 +44,7 @@ export function permissionDenied(text) {
  *
  *   cancelled      the Actions run was cancelled
  *   infra          truthy when a preflight or a mid-run infrastructure signature (see infra.mjs) named a broken runner
+ *   infraMidRun    true when `infra` came from a step that failed after the run (a push or apply), not from the preflight
  *   rejected       the factory refused the request itself (non-human approval, an issue with no single kind)
  *   stopped        stop.json: the factory stopped before the model call (pin edited, MCP down, prerequisites missing)
  *   agent          'failed' when the model run exited non-zero, timed out or gave no structured output; 'ok' otherwise
@@ -57,13 +58,19 @@ export function permissionDenied(text) {
  *
  * Precedence, first match wins. The more specific outcome beats the general one: permission_denied over
  * publication_failed, and stale over publication_failed.
+ *
+ * A preflight failure (`infra` without `infraMidRun`) is decided before anything else: the runner failed before any
+ * model call, so there is no work to keep. A mid-run infrastructure signature wins only when the run left no saved
+ * result. Once a result is saved, the work is finished, and a push or apply error that merely matches a signature is
+ * a publication failure: the bundle is kept for `republish`, not thrown away and re-run.
  */
 export function decideOutcome(state = {}) {
   const s = state ?? {};
   if (s.cancelled) return 'cancelled';
   if (s.rejected) return 'rejected';
-  if (s.infra) return 'infrastructure_failed';
+  if (s.infra && !s.infraMidRun) return 'infrastructure_failed';
   if (s.stopped) return 'blocked';
+  if (s.infra && !s.hasResult) return 'infrastructure_failed';
   if (s.agent === 'failed') return 'agent_failed';
   if (s.agentReport === 'blocked') return 'blocked';
   if (!s.hasResult) return 'agent_failed';

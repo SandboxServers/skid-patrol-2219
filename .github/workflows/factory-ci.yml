@@ -212,9 +212,27 @@ jobs:
         with:
           app-id: ${{ vars.FACTORY_APP_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      # A failed log that carries an infrastructure signature (a locked DLL, a broken checkout) names a runner
+      # problem, not a build problem. The same classifier the preflight uses reads each log (#93). Exit 2 means a
+      # match; any other non-zero exit is a classifier crash, which must not hide a real build failure.
+      - name: Classify the failed logs
+        id: classify
+        run: |
+          for f in logs/*.log; do
+            [ -f "$f" ] || continue
+            rc=0
+            node factory/cli.mjs infra --log "$f" --out "$RUNNER_TEMP/ci-infra" || rc=$?
+            if [ "$rc" -eq 2 ]; then
+              echo "infra=true" >> "$GITHUB_OUTPUT"
+              echo "### A failed log matches an infrastructure signature, so build-doctor was not woken. Re-run on a healthy runner." >> "$GITHUB_STEP_SUMMARY"
+              break
+            elif [ "$rc" -ne 0 ]; then
+              echo "::warning::the log classifier failed (exit $rc); the failure is treated as a build failure"
+            fi
+          done
       # An infrastructure failure is not a build failure: no agent is woken to fix code (#93).
       - name: Dispatch build.failed
-        if: steps.app.outputs.token != '' && needs.unreal.outputs.infra != 'true'
+        if: steps.app.outputs.token != '' && needs.unreal.outputs.infra != 'true' && steps.classify.outputs.infra != 'true'
         run: |
           STAGE=$([ "$HARNESS" = failure ] && echo harness || echo unreal)
           TAIL=$(cat logs/*.log 2>/dev/null | tail -c 6000 || true)

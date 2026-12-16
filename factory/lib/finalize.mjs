@@ -78,9 +78,12 @@ export function infraFacts({ outDir, failure, wake = {} }) {
     });
   }
   // A mid-run failure carries only the check id (recorded.mjs), so the class comes from the same table as preflight.
+  // It is marked midRun: no clean runs at finalization, and decideOutcome lets it win only when nothing was saved.
   const check = typeof failure?.infra_check === 'string' ? failure.infra_check : null;
   return check && CHECK_CLASS[check]
-    ? describeClass(CHECK_CLASS[check], { check, runner: who?.runner ?? null, slot: who?.slot ?? null, infraAttempt: who?.infraAttempt ?? attempt })
+    ? describeClass(CHECK_CLASS[check], {
+      check, runner: who?.runner ?? null, slot: who?.slot ?? null, infraAttempt: who?.infraAttempt ?? attempt, midRun: true,
+    })
     : undefined;
 }
 
@@ -116,6 +119,7 @@ export function readState({ wake = {}, outDir, env = {} }) {
   return {
     cancelled: env.JOB_STATUS === 'cancelled',
     infra,
+    infraMidRun: infra?.mid_run === true,
     stopped: stop !== null,
     agent: normalizeOutcome(run?.outcome) === 'agent_failed' ? 'failed' : 'ok',
     agentReport: resultValid && result?.status === 'blocked' ? 'blocked' : undefined,
@@ -216,7 +220,8 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
         } catch (e) { note('infra.retry', e); }
       }
       fx = { head: renderInfraComment({ agent, cls, retried }), next: null };
-      telemetry = { ...telemetry, ...infraTelemetry(cls, { runner: cls.runner, slot: cls.slot }) };
+      // A mid-run failure keeps the spend the run.json recorded: the model ran before the step failed.
+      telemetry = { ...telemetry, ...infraTelemetry(cls, { runner: cls.runner, slot: cls.slot, run }) };
     }
 
     // out/run.json carries the outcome, so the artifact and the ledger agree.

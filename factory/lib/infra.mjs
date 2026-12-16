@@ -6,7 +6,7 @@
 //
 // Nothing in this module wakes an agent or spends a model call. A class with no automatic recovery names a human.
 
-import { isAbsolute, relative, resolve, win32, posix } from 'node:path';
+import { win32, posix } from 'node:path';
 import { sanitize } from './outcome.mjs';
 
 /** Every class a preflight or a mid-run signature can produce. `unknown` is the fallback: it never retries. */
@@ -62,7 +62,8 @@ const REASON = Object.freeze({
 export const SIGNATURES = Object.freeze([
   { pattern: /fatal: not a git repository/i, check: 'git' },
   { pattern: /index\.lock['"]?:?\s*File exists|Unable to create .*index\.lock/i, check: 'git' },
-  { pattern: /(?:UnrealEditor|UnrealBuildTool)[^\n]*\.dll[^\n]*(?:being used by another process|locked|access to the path .* is denied)/i, check: 'stale_editor' },
+  // A locked module DLL: the linker's LNK1104 ("cannot open file ... UnrealEditor-*.dll") or the copy's "being used by another process".
+  { pattern: /LNK1104[^\n]*(?:UnrealEditor|UnrealBuildTool)[^\n]*\.dll|(?:UnrealEditor|UnrealBuildTool)[^\n]*\.dll[^\n]*(?:being used by another process|locked|access to the path .* is denied)/i, check: 'stale_editor' },
   { pattern: /(?:cannot bind|cannot validate)[^\n]*['"]?Since['"]?|Since\s*(?:is|=)?\s*['"]{2}/i, check: 'clock' },
   { pattern: /MCP port \d+ (?:is )?(?:answered|in use) by (?:another|a foreign|an unowned) editor/i, check: 'mcp_port' },
   { pattern: /lore revision \S+ (?:is )?(?:missing|not found)/i, check: 'lore' },
@@ -70,10 +71,15 @@ export const SIGNATURES = Object.freeze([
   { pattern: /(?:pwsh|node|git|claude)(?:\.exe)?: (?:command not found|not found)|is not recognized as (?:the name of )?a cmdlet/i, check: 'tools' },
 ]);
 
-/** The class and recovery for one check, with the reason and the next step as readers see them. */
-export function describeClass(cls, { check = null, runner = null, slot = null, infraAttempt = 1, runners = null } = {}) {
+/**
+ * The class and recovery for one check, with the reason and the next step as readers see them.
+ * `midRun` marks a signature found at finalization (a push or apply step failed). No clean runs at finalization, so
+ * a mid-run failure never claims `cleaned`: its recovery is `retried` when one retry is allowed, `human` otherwise.
+ */
+export function describeClass(cls, { check = null, runner = null, slot = null, infraAttempt = 1, runners = null, midRun = false } = {}) {
   const c = INFRA_CLASSES.includes(cls) ? cls : 'unknown';
   const decision = retryDecision({ class: c, infraAttempt, runner, runners });
+  const recovery = midRun && decision.recovery === 'cleaned' ? 'retried' : decision.recovery;
   const where = check ? ` (check \`${sanitize(check, 40)}\`)` : '';
   return {
     class: c,
@@ -81,9 +87,10 @@ export function describeClass(cls, { check = null, runner = null, slot = null, i
     runner: runner ? sanitize(runner, 60) : null,
     slot: slot ? sanitize(slot, 40) : null,
     infra_attempt: infraAttempt,
-    recovery: decision.recovery,
+    recovery,
     retry: decision.retry,
     exclude: decision.exclude,
+    mid_run: midRun === true,
     reason: `${REASON[c]}${where}`.trim(),
     next_step: decision.retry ? null : RECOVERY[c].human,
   };
@@ -159,34 +166,41 @@ export function guardCleanPath(target, { workRoot, lore = null } = {}) {
   if (typeof workRoot !== 'string' || !workRoot) return { ok: false, reason: 'no work root' };
   const win = /^[a-z]:[\\/]|\\/i.test(workRoot) || /^[a-z]:[\\/]/i.test(target);
   const p = win ? win32 : posix;
-  const norm = (s) => (win ? p.resolve(s).toLowerCase() : resolve(s));
+  // One path flavour for the whole comparison: the host's `resolve` would mix a Windows drive into POSIX paths.
+  const norm = (s) => (win ? p.resolve(s).toLowerCase() : p.resolve(s));
   const t = norm(target);
   const root = norm(workRoot);
   const rel = p.relative(root, t);
-  if (!rel || rel.startsWith('..') || (win ? /^[a-z]:/i.test(rel) : isAbsolute(rel))) {
+  if (!rel || rel.startsWith('..') || (win ? /^[a-z]:/i.test(rel) : p.isAbsolute(rel))) {
     return { ok: false, reason: 'the target is not strictly inside the runner work root' };
   }
   if (lore) {
     const l = norm(lore);
     const toLore = p.relative(l, t);
-    const loreInside = toLore === '' || (!toLore.startsWith('..') && !(win ? /^[a-z]:/i.test(toLore) : isAbsolute(toLore)));
+    const loreInside = toLore === '' || (!toLore.startsWith('..') && !(win ? /^[a-z]:/i.test(toLore) : p.isAbsolute(toLore)));
     const loreContained = p.relative(t, l);
-    const containsLore = loreContained === '' || (!loreContained.startsWith('..') && !(win ? /^[a-z]:/i.test(loreContained) : isAbsolute(loreContained)));
+    const containsLore = loreContained === '' || (!loreContained.startsWith('..') && !(win ? /^[a-z]:/i.test(loreContained) : p.isAbsolute(loreContained)));
     if (loreInside || containsLore) return { ok: false, reason: 'the target overlaps the Lore workspace' };
   }
   return { ok: true, reason: 'inside the work root, clear of the Lore workspace' };
 }
 
-/** Telemetry fields an infrastructure run adds to its ledger entry. Model calls and cost are always zero. */
-export function infraTelemetry(cls, { runner = null, slot = null } = {}) {
+/**
+ * Telemetry fields an infrastructure run adds to its ledger entry. A preflight failure never reached the model, so
+ * its model calls and cost are zero. A mid-run failure happened after the model ran: `run` (the run.json the job wrote)
+ * keeps its real model calls and cost, so the scorecard does not lose the spend.
+ */
+export function infraTelemetry(cls, { runner = null, slot = null, run = null } = {}) {
+  const spent = cls.mid_run === true
+    ? { model_calls: Number(run?.model_calls) || 0, cost_usd: Number(run?.cost_usd) || 0 }
+    : { model_calls: 0, cost_usd: 0 };
   return {
     outcome: 'infrastructure_failed',
     infra: {
       class: cls.class, check: cls.check, runner: cls.runner ?? runner, slot: cls.slot ?? slot,
       recovery: cls.recovery, infra_attempt: cls.infra_attempt,
     },
-    model_calls: 0,
-    cost_usd: 0,
+    ...spent,
   };
 }
 

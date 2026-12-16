@@ -15,12 +15,14 @@
 # Flags say which job this is. -EditorJob (content-builder, verify, perf-sentinel and build jobs that drive the editor)
 # adds the MCP port check. -AgentJob adds the `claude` CLI check. CI and release jobs pass neither.
 #
-# Constants shared with factory/lib/config.mjs: the disk floor (40 GB) and the 30 s budget. Keep them in step.
+# Constants shared with factory/lib/config.mjs: the disk floors (40 GB workspace, 10 GB other drives) and the 30 s
+# budget. Keep them in step.
 
 [CmdletBinding()]
 param(
     [string]$WorkRoot = $env:SKID_WORK_ROOT,
     [int]$DiskFloorGb = 40,
+    [int]$DiskFloorOtherGb = 10,
     [int]$McpPort = 0,
     [switch]$EditorJob,
     [switch]$AgentJob,
@@ -133,14 +135,31 @@ if (-not $parsedOk) { Add-Check 'clock' 'fail' "the runner clock did not produce
 elseif ($parsed.Year -lt 2025) { Add-Check 'clock' 'fail' "the runner clock reads $($parsed.Year), which is before the project's history" }
 else { Add-Check 'clock' 'ok' "UTC $stamp" }
 
-# disk: free space on the work root's drive clears the floor (config: DISK_FLOOR_WORKSPACE_GB).
+# disk: free space on the work root's drive clears the floor (config: DISK_FLOOR_WORKSPACE_GB). The engine's
+# derived-data cache lives under LOCALAPPDATA (or UE_DDC_PATH when set). When that is another drive, it must clear
+# the other-drive floor (config: DISK_FLOOR_OTHER_GB).
+$workDriveRoot = $null
 try {
     $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $WorkRoot).Path)
+    $workDriveRoot = $root
     $free = [math]::Floor((New-Object System.IO.DriveInfo $root).AvailableFreeSpace / 1GB)
     if ($free -ge $DiskFloorGb) { Add-Check 'disk' 'ok' "$free GB free on $root (floor $DiskFloorGb GB)" }
     else { Add-Check 'disk' 'fail' "$free GB free on $root, below the $DiskFloorGb GB floor" }
 } catch {
     Add-Check 'disk' 'fail' "free space could not be read: $($_.Exception.Message)"
+}
+try {
+    $ddcBase = if ($env:UE_DDC_PATH) { $env:UE_DDC_PATH } else { $env:LOCALAPPDATA }
+    if ($ddcBase -and (Test-Path -LiteralPath $ddcBase)) {
+        $ddcRoot = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $ddcBase).Path)
+        if ($ddcRoot -ne $workDriveRoot) {
+            $ddcFree = [math]::Floor((New-Object System.IO.DriveInfo $ddcRoot).AvailableFreeSpace / 1GB)
+            if ($ddcFree -ge $DiskFloorOtherGb) { Add-Check 'disk' 'ok' "$ddcFree GB free on $ddcRoot, the derived-data drive (floor $DiskFloorOtherGb GB)" }
+            else { Add-Check 'disk' 'fail' "$ddcFree GB free on $ddcRoot, the derived-data drive, below the $DiskFloorOtherGb GB floor" }
+        }
+    }
+} catch {
+    Add-Check 'disk' 'fail' "derived-data drive free space could not be read: $($_.Exception.Message)"
 }
 
 # unreal_install: when a project exists, the UE 5.9 install must be complete (version, editor command, Build.bat).
