@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cmdRun } from '../factory/cli.mjs';
-import { buildRecord, pinHashes } from '../factory/lib/review-round.mjs';
+import { cmdRun, roundRecordEffects } from '../factory/cli.mjs';
+import { buildRecord, parseRecord, pinHashes } from '../factory/lib/review-round.mjs';
 
 const BOT = 'skid-factory[bot]';
 const PR = 9;
@@ -131,4 +131,56 @@ test('cmdRun with --incremental false overrides a switch that is on: no review r
   assert.equal(gh.calls.some((c) => /\/compare\/|\/commits\/|^GQL/.test(c)), false);
   assert.equal('review_mode' in run, false);
   assert.equal(prompt.includes('section="previous-review"'), false);
+});
+
+// roundRecordEffects (#122, part 2a-ii): the record a full code-reviewer review leaves on the PR, written by apply.
+const APPLY_RESULT = { verdict: 'pass', summary_markdown: 'Looks right.', contract: [], comments: [] };
+/** roundRecordEffects with the bot login pinned, so the record's author check does not depend on this machine. */
+const roundEffects = (args) => withEnv({ FACTORY_BOT_LOGIN: BOT }, () => roundRecordEffects(args));
+
+/** An apply-side outDir with a run.json (optional fields) and a pins.json the run wrote. */
+function applyDir(runFields = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'review-apply-'));
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({ agent: 'code-reviewer', ...runFields }));
+  writeFileSync(join(dir, 'pins.json'), JSON.stringify({}));
+  return dir;
+}
+
+test('roundRecordEffects: a full review with no record yet posts the record as a new comment on the PR', async () => {
+  const gh = reviewGh({ comments: [], files: BASE });
+  const effects = await roundEffects({ gh, agent: 'code-reviewer', w: reviewWake, result: APPLY_RESULT, outDir: applyDir() });
+  assert.equal(effects.length, 1);
+  assert.equal(effects[0].op, 'comment');
+  assert.equal(effects[0].issue, PR);
+  const rec = parseRecord(effects[0].body);
+  assert.ok(rec, 'the body carries a valid record');
+  assert.equal(rec.pr, PR);
+  assert.equal(rec.head, HEAD_B);
+  assert.equal(rec.mode, 'full');
+  assert.equal(rec.verdict, 'pass');
+});
+
+test('roundRecordEffects: a later full review edits the bot record in place and never adds a second one', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const effects = await roundEffects({ gh, agent: 'code-reviewer', w: reviewWake, result: APPLY_RESULT, outDir: applyDir({ review_mode: 'full' }) });
+  assert.equal(effects.length, 1);
+  assert.equal(effects[0].op, 'updateComment');
+  assert.equal(effects[0].id, 41);
+  assert.equal(parseRecord(effects[0].body).head, HEAD_B);
+});
+
+test('roundRecordEffects: an incremental round does not rewrite the record', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const effects = await roundEffects({ gh, agent: 'code-reviewer', w: reviewWake, result: APPLY_RESULT, outDir: applyDir({ review_mode: 'incremental' }) });
+  assert.deepEqual(effects, []);
+  assert.deepEqual(gh.calls, [], 'no GitHub read either');
+});
+
+test('roundRecordEffects: other agents and non-PR subjects write no record', async () => {
+  const gh = reviewGh({ comments: [], files: BASE });
+  const outDir = applyDir();
+  assert.deepEqual(await roundEffects({ gh, agent: 'implementer', w: reviewWake, result: APPLY_RESULT, outDir }), []);
+  const issueWake = { ...reviewWake, subject: { type: 'issue', number: PR } };
+  assert.deepEqual(await roundEffects({ gh, agent: 'code-reviewer', w: issueWake, result: APPLY_RESULT, outDir }), []);
+  assert.deepEqual(gh.calls, []);
 });
