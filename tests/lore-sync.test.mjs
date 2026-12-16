@@ -416,3 +416,40 @@ test('SkidPatrol.Factory.Lore.RequireIsSplattedAsASwitch: the agent job passes -
   assert.ok(/\$lore\['Require'\]\s*=\s*\$true/.test(wf), 'Require is set as a named switch');
   assert.ok(!/\$lore\s*\+=\s*'-Require'/.test(wf), 'an array splat would pass -Require as the Path argument');
 });
+
+test('sync: -Manifest syncs to that manifest\'s revision, not the checkout\'s (#188)', { skip: shimSkip, timeout: 300000 }, (t) => {
+  // The checkout (main) names the old revision; the work branch's manifest names the new one.
+  const ctx = setup(t, { manifest: { manifestRev: A } });
+  const alt = mkdtempSync(join(tmpdir(), 'lore-branch-manifest-'));
+  t.after(() => rmSync(alt, { recursive: true, force: true }));
+  writeManifest(alt, {});
+  const r = runScript([...base(ctx), '-Manifest', join(alt, 'lore-manifest.json')], envFor(ctx));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`Verified 2 assets at revision ${B}`));
+  assert.match(callsLog(ctx), new RegExp(`^sync ${B} --repository .* reset=1$`, 'm'));
+});
+
+test('Windows-lane agents: an issue wake syncs to the work branch\'s manifest, with the number passed through env (#188)', () => {
+  const { step } = loreStep();
+  assert.match(step, /SUBJECT_NUMBER: \$\{\{ matrix\.wake\.subject\.number \}\}/);
+  assert.match(step, /refs\/remotes\/origin\/factory\/issue-\$\(\$env:SUBJECT_NUMBER\):lore-manifest\.json/);
+  assert.match(step, /\$lore\['Manifest'\] = \$branchManifest/);
+  assert.doesNotMatch(step, /\$\{\{\s*github\.event/, 'no event text is interpolated into the script');
+});
+
+test('sync: a -Manifest that does not exist fails under -Require and does not fall back to the checkout\'s manifest (#188)', { skip: shimSkip, timeout: 300000 }, (t) => {
+  const ctx = setup(t, { manifest: { manifestRev: A } });
+  const missing = join(ctx.checkout, 'no-such-manifest.json');
+  const r = runScript([...base(ctx), '-Require', '-Manifest', missing], envFor(ctx));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /lore-manifest\.json is missing/);
+  assert.equal(callsLog(ctx), '', 'nothing is synced from the checkout manifest');
+});
+
+test('Windows-lane agents: the branch manifest is only used for issue wakes and only when it was read, else main\'s manifest stands (#188)', () => {
+  const { step } = loreStep();
+  assert.match(step, /\$env:SUBJECT_TYPE -eq 'issue'/);
+  assert.match(step, /SUBJECT_NUMBER -match '\^\[0-9\]\+\$'/, 'the number is validated as digits');
+  assert.match(step, /\$LASTEXITCODE -eq 0[^\n]*Length -gt 0\)\s*\{\s*\$lore\['Manifest'\]/, 'Manifest is set only after a successful, non-empty read');
+  assert.ok(step.indexOf("$lore['Manifest']") < step.indexOf('sync-content.ps1'), 'Manifest is set before the sync runs');
+});

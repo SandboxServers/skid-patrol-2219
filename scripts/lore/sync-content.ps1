@@ -17,6 +17,7 @@
   The git checkout is never synced. If it is the workspace, the script only verifies it.
 .PARAMETER Require             Exit 1 where otherwise it would skip: no SKID_LORE_WORKSPACE, no manifest, no Content folder.
 .PARAMETER Workspace           The Lore workspace. Defaults to SKID_LORE_WORKSPACE.
+.PARAMETER Manifest            A manifest file to use in place of the checkout's lore-manifest.json (#188: an issue wake checks out main, but the work branch's manifest names the revision its assets are at).
 .PARAMETER Checkout            The git checkout to fill. Defaults to this repository. Tests point it at a temporary folder.
 .PARAMETER LockTimeoutSeconds  How long to wait for another job's sync or copy on this box (default 600).
 .EXAMPLE   pwsh -NoProfile -File scripts/lore/sync-content.ps1 -Require
@@ -25,6 +26,7 @@ param(
     [string]$Workspace = $env:SKID_LORE_WORKSPACE,
     [switch]$Require,
     [string]$Checkout,
+    [string]$Manifest,
     [int]$LockTimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
@@ -66,22 +68,22 @@ if (-not $Workspace) {
 if (-not (Test-Path -LiteralPath (Join-Path $Workspace '.lore') -PathType Container)) { Fail "$Workspace is not a Lore workspace (no .lore folder)." }
 
 # The manifest: its top-level lore_revision is the revision the workspace must be at.
-$manifest = $null
+$loreManifest = $null
 $manifestProblem = $null
-$manifestPath = Join-Path $root 'lore-manifest.json'
+$manifestPath = if ($Manifest) { $Manifest } else { Join-Path $root 'lore-manifest.json' }
 if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { $manifestProblem = 'lore-manifest.json is missing' }
 else {
-    try { $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json }
+    try { $loreManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json }
     catch { $manifestProblem = "lore-manifest.json is not valid JSON: $($_.Exception.Message)" }
-    if (-not $manifestProblem -and -not $manifest.lore_revision) { $manifestProblem = 'lore-manifest.json has no top-level lore_revision' }
+    if (-not $manifestProblem -and -not $loreManifest.lore_revision) { $manifestProblem = 'lore-manifest.json has no top-level lore_revision' }
 }
 if ($manifestProblem) {
     if ($Require) { Fail "$manifestProblem; the Lore content cannot be checked." }
     Write-Host "::notice::$manifestProblem; skipping Lore sync, copy and verify."
     exit 0
 }
-$target = [string]$manifest.lore_revision
-$assetCount = @($manifest.assets).Count
+$target = [string]$loreManifest.lore_revision
+$assetCount = @($loreManifest.assets).Count
 
 $isCheckout = (Resolve-Path -LiteralPath $Workspace).Path -eq $root
 $lock = $null
@@ -142,7 +144,7 @@ try {
 
     # Every manifest asset must exist in the checkout with the manifest's SHA-256. Collect all problems before failing.
     $problems = @()
-    foreach ($asset in $manifest.assets) {
+    foreach ($asset in $loreManifest.assets) {
         $file = Join-Path $root ($asset.path -replace '/', [IO.Path]::DirectorySeparatorChar)
         $expected = ([string]$asset.sha256).ToLowerInvariant()
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $problems += "  $($asset.path): expected $expected, actual missing"; continue }
