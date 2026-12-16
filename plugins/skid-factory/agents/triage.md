@@ -16,3 +16,5 @@ Decide:
 - **summary**: two or three sentences a busy director can act on.
 
 Return only the structured result.
+
+**Escape check (bugs only).** When the prompt lists escape candidates and the issue is a defect (`kind: bug`), also return `escape`: `pr` is the one listed PR most likely to have let it in, or null if none clearly did. `proposal` is one test or one playtest step that would have caught it, no more than 1200 characters. `miss` is `coder`, `reviewer`, `both` or `unknown`, and `miss_reason` is one line. Never name a PR that is not in the list. Leave `escape` out for any other kind.

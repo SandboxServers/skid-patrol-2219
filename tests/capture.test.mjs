@@ -148,8 +148,9 @@ test('compareShots: a PNG that cannot be decoded fails with a reason', () => {
   assert.match(r.reason, /cannot decode/);
 });
 
-test('TOLERANCE is provisional and uncalibrated until the calibration run sets it', () => {
-  assert.equal(TOLERANCE.calibrated, false);
+test('TOLERANCE is calibrated (#86) and is not wider than the floor (2/255, 0.5%)', () => {
+  assert.equal(TOLERANCE.calibrated, true);
+  assert.ok(TOLERANCE.mean <= 2 / 255 && TOLERANCE.frac <= 0.005);
 });
 
 // ---- PNG codec ----------------------------------------------------------
@@ -321,10 +322,10 @@ test('calibrate: needs at least two runs', () => {
 
 // ---- the gate stays closed ----------------------------------------------
 
-test('the verify gate stays off and the capture driver is still a stub', () => {
-  assert.equal(VERIFY_ENABLED, false);
+test('the verify gate is on while the capture driver is switched on', () => {
+  assert.equal(VERIFY_ENABLED, true);
   const ps1 = readFileSync(join(ROOT, 'scripts', 'unreal', 'capture.ps1'), 'utf8');
-  assert.match(ps1, /^\$HookBuilt = \$false$/m);
+  assert.match(ps1, /^\$HookBuilt = \$true$/m);
 });
 
 // ---- CLI subcommands ----------------------------------------------------
@@ -372,4 +373,13 @@ test('cli capture-calibrate: prints a measurement that is not marked calibrated'
   assert.equal(out.runs, 2);
   assert.equal(out.maxMean, 0);
   assert.equal(out.calibrated, false);
+});
+
+test('calibrated TOLERANCE still rejects a real difference and accepts identical frames', () => {
+  assert.equal(TOLERANCE.calibrated, true);
+  const same = compareShots({ name: 'x', width: W, height: H, rgba: BASE }, { name: 'x', width: W, height: H, rgba: scene(W, H) });
+  assert.equal(same.match, true);
+  assert.equal(same.meanDiff, 0);
+  const off = compareShots({ name: 'x', width: W, height: H, rgba: BASE }, { name: 'x', width: W, height: H, rgba: scene(W, H, { offset: 20 }) });
+  assert.equal(off.match, false);
 });

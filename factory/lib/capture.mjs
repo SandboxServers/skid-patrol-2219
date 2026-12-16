@@ -10,14 +10,18 @@ import { gifInfo } from './evidence.mjs';
 import { EVIDENCE } from './config.mjs';
 import { sameSimState, validateCapture } from './verify.mjs';
 
-// PROVISIONAL AND UNCALIBRATED. These numbers are placeholders. They become real only after the calibration
-// step (capture-calibrate on the reference runner, BATTLESTATION-unreal, RTX 4090, with a 1.5x margin) has
-// measured real captures. Until then, nothing may cite them as a measured tolerance.
+// Measurement record (#86, 2026-12-16). Runner: BATTLESTATION-unreal, NVIDIA GeForce RTX 4090, driver 621.47
+// (nvidia-smi), Unreal Engine 5.9.0. `capture.ps1 -Determinism -Runs 10` on reference track
+// factory/capture/harborline-course.json: runs 10, maxMean 0, maxFrac 0, simMismatch 0, incomparable 0. Every pair
+// and every shot is therefore 0, so the worst pair and shot are not singled out. 1.5 x 0 is 0, which would reject
+// any driver, engine or GPU change. DECISION FOR A HUMAN (#86 open question 1): the tolerance is the floor
+// (mean 2/255, frac 0.5%) instead of 1.5 x the maxima. Nothing is widened past the floor. Re-measure after a
+// driver, engine or GPU change.
 export const TOLERANCE = Object.freeze({
   mean: 2 / 255,     // mean per-channel difference over RGB, as a fraction of 255 (alpha ignored)
   frac: 0.005,       // fraction of pixels whose largest channel difference is over `pixel`
   pixel: 8 / 255,    // per-pixel threshold for counting a pixel as changed
-  calibrated: false,
+  calibrated: true,
 });
 
 export const CALIBRATION_MARGIN = 1.5;

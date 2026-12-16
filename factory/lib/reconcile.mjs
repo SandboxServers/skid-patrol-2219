@@ -43,7 +43,11 @@ export const ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 export const OVERLAP_MS = 60 * 60 * 1000;
 /** How far back the scan reads when it has no usable watermark (and the oldest a watermark may be). */
 export const LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
-/** The stored watermark moves at most this often, so a quiet repo does not edit the tracking comment. */
+/**
+ * The stored watermark moves at most this often, so a quiet repo does not edit the tracking comment. It stays daily:
+ * check 5 (apply failures) and check 3 (Factory CI on a head) read only the window, so a short cadence would drop a
+ * failed apply from the report after about an hour. Check 3 has its own head-SHA lookup (reconcile-gh.mjs readRuns).
+ */
 export const WATERMARK_EVERY_MS = 24 * 60 * 60 * 1000;
 /** Repair dispatches are counted over this window. */
 export const DISPATCH_WINDOW_MS = 24 * 60 * 60 * 1000;

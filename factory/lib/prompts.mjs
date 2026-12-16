@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { factoryBotLogin } from './config.mjs';
 import { REVIEW_AGENTS, ownerOf } from './threads.mjs';
 import { renderAmendmentBody } from './contract.mjs';
+import { MISS_TAGS } from './escape.mjs';
 // What each headless agent run is told.
 // Role instructions live in plugins/skid-factory/agents/<agent>.md; this adds the event.
 
@@ -75,7 +76,7 @@ const TASK = {
   'originality-reviewer': (s) => `Review ${subjectLine(s)} for originality against the guardrails. Read the diff with \`gh pr diff ${s.number}\`.`,
   'perf-sentinel': (s) => `Frame time regressed on the reference scene for ${subjectLine(s)}. The factory built this commit and ran \`scripts/unreal/perf.ps1\`; its result is \`Saved/Perf/latest.json\`, and it has already set the failing commit status. Do not run the capture again. Explain the regression: name the top costs (Unreal MCP's profiling tools can help) and what in this change likely caused them.`,
   'build-doctor': (s, d) => `The build failed for ${subjectLine(s)} at stage \`${d?.stage ?? 'unknown'}\`. Log excerpt:\n\n\`\`\`\n${String(d?.log_tail ?? '').slice(-6000)}\n\`\`\`\n\nDiagnose it, fix it on this branch, commit, and do not push.`,
-  'playtest-analyst': (s, d) => `Turn this playtest report into issues. Build: ${d?.build ?? 'unknown'}.\n\n${String(d?.notes ?? '').slice(0, 20000)}`,
+  'playtest-analyst': (s, d) => `Turn this playtest report into issues. Build: ${d?.build ?? 'unknown'}.\n\nFor each bug finding, name the behaviour that regressed (what the player saw against what was expected) and the paths that own it (under Source/, Content/ or factory/), so triage can run the escape check (#72). Name only paths you can see in the report or the repository.\n\n${String(d?.notes ?? '').slice(0, 20000)}`,
   'verify': (s) => `Capture the evidence for ${subjectLine(s)}. The approved contract below lists its acceptance criteria (or the pull request's linked issue, if it has one): cover each one. Write out/verify/capture.json, run scripts/unreal/capture.ps1 as your instructions say, read every frame it lists, and return a verdict for each criterion. Copy each criterion's text verbatim. If the capture cannot run, return status \`no-evidence\` with the reason.`,
   'release-captain': (s) => `Draft the release notes and store text for ${subjectLine(s)}. Compare against the previous tag with \`git log\`.`,
   'nit-sweeper': (s, d) => (s.type === 'pr' ? fixReview(s, d) : sweep(s, d)),
@@ -273,7 +274,24 @@ export function resumeBlock(resume, { nonce = randomBytes(6).toString('hex') } =
  * on a PR). Reviewers are told to close their own; fixers to answer.
  * `resume` is set only when cmdRun restored a checkpoint for this run (#91); absent, the prompt is unchanged.
  */
-export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads, dependency, incremental, resume }) {
+/**
+ * The escape candidates for a triage run (#72): merged PRs that touched the paths the report names, from git.
+ * The model only chooses among them; it proposes nothing outside the list.
+ */
+function escapeBlock(esc) {
+  const list = Array.isArray(esc?.candidates) ? esc.candidates : [];
+  const paths = Array.isArray(esc?.paths) && esc.paths.length ? esc.paths.map((p) => `\`${p}\``).join(', ') : 'none';
+  const lines = list.length
+    ? list.map((c) => `- #${c.pr} ${c.title ?? ''} (merged ${c.merged_at ?? 'unknown'}), paths hit: ${(c.paths_hit ?? []).map((p) => `\`${p}\``).join(', ') || 'none'}`)
+    : ['- none: no merged PR touched these paths recently'];
+  return [
+    `Escape check. Paths this report names: ${paths}. Merged PRs that touched them, newest first:`,
+    ...lines,
+    `If this is a bug (kind \`bug\`), also return \`escape\`: \`pr\` is the one candidate number most likely to have let the defect in, or null if none clearly does; \`confidence\` is high or low; \`proposal\` is one test or one playtest step that would have caught it (one test only, at most 1200 characters); \`miss\` is one of ${MISS_TAGS.join(', ')}; \`miss_reason\` is one line. Leave \`escape\` out for any other kind.`,
+  ].join('\n');
+}
+
+export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads, dependency, incremental, resume, escape }) {
   const task = TASK[agent];
   if (!task) throw new Error(`no prompt for agent ${agent}`);
   const block = context ? issueBlock(context, { projectOnly, nonce, contract, amendments }) : '';
@@ -282,6 +300,7 @@ export function buildPrompt(agent, { subject, hop, event, data, context, contrac
     `Factory event: ${event}. You are step ${hop} of at most 5 before a human must act.`,
     task(subject, data, resume),
     resume ? resumeBlock(resume) : '',
+    agent === 'triage' && escape ? escapeBlock(escape) : '',
     // Pass 4's fifth check, only when the route says the docs hint applies to this pull request (see docsHintApplies).
     // Known state, not a defect: the integrated checks wait on a dependency; the reviewers still review the diff.
     (agent === 'code-reviewer' || agent === 'test-engineer') && dependency?.set

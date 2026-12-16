@@ -107,13 +107,13 @@ export const STATUS = {
 export const DEPENDENCY_KINDS = ['lore'];
 
 /**
- * Verify is built but gated off. Its capture needs a game-side hook (fixed-step simulation, frame-indexed input
- * replay and shot capture) that does not exist yet: scripts/unreal/capture.ps1 refuses, so a woken verify could
- * only ever report "No evidence". While this is false: route ignores verify.requested, apply sends none, and the
- * ready ping does not wait for factory/verify. Turn it on only once the hook exists and is verified deterministic
- * (docs/factory.md#verify). Tests exercise the enabled path by passing `verifyEnabled: true` explicitly.
+ * Verify is on. Its capture is the game-side hook (fixed-step simulation, frame-indexed input replay and shot
+ * capture, SkidPatrol), calibrated on the reference runner (#86; docs/factory.md#verify). While this is true, apply
+ * sends verify.requested on green PRs, the route acts on it, and the ready ping waits for factory/verify. While it is
+ * false, the route ignores verify.requested, apply sends none, and the ping does not wait for it. Tests that need a
+ * particular state pass `verifyEnabled` explicitly.
  */
-export const VERIFY_ENABLED = false;
+export const VERIFY_ENABLED = true;
 
 /**
  * Limits on the evidence verify publishes (screenshots and short GIFs). Enforced by apply, never trusted

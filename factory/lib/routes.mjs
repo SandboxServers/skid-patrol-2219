@@ -600,8 +600,8 @@ function routeWake(event, payload, ctx = {}) {
       return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? [], info.agent) })] };
     }
     if (payload.action === 'verify.requested') {
-      // Inert while the capture hook is missing (VERIFY_ENABLED): nothing is woken, however the dispatch arrived.
-      if (!(ctx.verifyEnabled ?? VERIFY_ENABLED)) return { wake: [], ignore: 'verify is off until the game-side capture hook exists' };
+      // Inert while VERIFY_ENABLED is false: nothing is woken, however the dispatch arrived.
+      if (!(ctx.verifyEnabled ?? VERIFY_ENABLED)) return { wake: [], ignore: 'verify is off (VERIFY_ENABLED is false)' };
       // Sent by apply once a PR's reviewers, perf, CI and tests are green on this commit. Verify runs only
       // for a factory branch (or an opted-in PR) whose live head is still that commit.
       const info = ctx.pr;

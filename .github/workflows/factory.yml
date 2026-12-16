@@ -76,6 +76,7 @@ jobs:
       count: ${{ steps.route.outputs.count }}
       hosted: ${{ steps.route.outputs.hosted }}
       windows: ${{ steps.route.outputs.windows }}
+      ready: ${{ steps.route.outputs.ready }}   # the wakes the ready job can check (PR reviewers only)
       decompose: ${{ steps.route.outputs.decompose }}   # issue number of an approved, decomposed plan (#92); no agent
     steps:
       - uses: actions/checkout@v4
@@ -599,7 +600,9 @@ jobs:
   # effect waits on or is cancelled by this job.
   ready:
     needs: [route, apply]
-    if: always() && needs.route.outputs.count != '' && needs.route.outputs.count != '0'
+    # Only the wakes ready can act on (a PR reviewer agent): route lists them in `ready`, so a run that wakes
+    # other agents allocates no runner and no App token for a check that would exit at once.
+    if: always() && needs.route.outputs.ready != '' && needs.route.outputs.ready != '[]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -613,7 +616,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wake: ${{ fromJSON(needs.route.outputs.wake) }}
+        wake: ${{ fromJSON(needs.route.outputs.ready) }}
     steps:
       - uses: actions/checkout@v4
         with:

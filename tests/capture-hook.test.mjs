@@ -58,8 +58,8 @@ test('every scripted input falls inside the run', () => {
   }
 });
 
-test('the reference track is marked untuned until #86 plays it', () => {
-  assert.equal(track.tuned, false);
+test('the reference track is marked tuned after #86 played it', () => {
+  assert.equal(track.tuned, true);
 });
 
 test('the map file exists in the checkout when the content is present', (t) => {
@@ -74,10 +74,10 @@ test('the C++ capture test names the same map path as the track', () => {
   assert.ok(read('Source/SkidPatrolCore/Private/Tests/SkidCaptureTests.cpp').includes(`TEXT("${MAP}")`));
 });
 
-test('capture.ps1 keeps $HookBuilt false, with the refusal worded for #86', () => {
+test('capture.ps1 has $HookBuilt on after the #86 calibration, with no leftover refusal', () => {
   const ps = read('scripts/unreal/capture.ps1');
-  assert.match(ps, /^\$HookBuilt = \$false$/m);
-  assert.ok(ps.includes('hook built, not yet calibrated and switched on (see #86)'));
+  assert.match(ps, /^\$HookBuilt = \$true$/m);
+  assert.ok(!ps.includes('not yet calibrated and switched on'));
   assert.ok(!/not built yet/i.test(ps), 'no "not built yet" wording');
 });
 
@@ -139,6 +139,22 @@ test('capture.ps1 does not call the Unreal MCP server', () => {
   assert.ok(!/ModelContextProtocol|ensure-mcp|Get-McpPort/.test(read('scripts/unreal/capture.ps1')));
 });
 
-test('the factory gate stays off until the hook is calibrated', () => {
-  assert.equal(VERIFY_ENABLED, false);
+test('the factory gate is on once the hook is calibrated (#86)', () => {
+  assert.equal(VERIFY_ENABLED, true);
 });
+
+test('the fire-drone shot lands while the fire input is held', () => {
+  const shot = track.shots.find((s) => s.name === 'fire-drone');
+  const press = track.inputs.find((i) => i.action === 'fire.press');
+  const release = track.inputs.find((i) => i.action === 'fire.release');
+  assert.ok(shot && press && release);
+  assert.ok(shot.at_frame > press.frame && shot.at_frame < release.frame,
+    `shot at ${shot.at_frame} is outside fire ${press.frame}..${release.frame}`);
+});
+
+test('capture.ps1 -Preflight and -Capture no longer exit through a refusal', () => {
+  const ps = read('scripts/unreal/capture.ps1');
+  assert.ok(!/\$refusal/.test(ps), 'no leftover $refusal variable');
+  assert.ok(!/if \(-not \$HookBuilt\)/.test(ps), 'no HookBuilt gate left');
+});
+

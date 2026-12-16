@@ -5,7 +5,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { linkedIssueNumber, note, prFiles } from './github.mjs';
-import { factoryBotLogin, autofixOn, LABELS } from './config.mjs';
+import { factoryBotLogin, autofixOn, LABELS, CI_WORKFLOW_NAME } from './config.mjs';
 import { parseMarkers } from './hop.mjs';
 import { findSpec } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
@@ -205,8 +205,16 @@ async function collectSlice(gh, from, to, found) {
  * falls outside it (check 2 needs its conclusion). A run that no longer exists is left out; the check then skips
  * that comment. One run per (id, attempt).
  */
-async function readRuns(gh, items, window) {
+export async function readRuns(gh, items, window) {
   const found = new Map((await readRunsWindow(gh, window)).map((r) => [`${r.id}:${r.runAttempt}`, r]));
+  // Check 3 needs the Factory CI run for each open pull request's head. A head whose run is older than the window is
+  // looked up by head SHA, so the check does not depend on the window's length. Forks are never checked.
+  const heads = new Set(items.filter((x) => x.headSha && x.state === 'open' && !x.draft && !x.fork).map((x) => x.headSha));
+  for (const sha of heads) {
+    if ([...found.values()].some((r) => r.name === CI_WORKFLOW_NAME && r.headSha === sha)) continue;
+    const page = await gh.req('GET', `/repos/{repo}/actions/runs?per_page=${PAGE}&head_sha=${encodeURIComponent(sha)}`);
+    for (const r of page.workflow_runs ?? []) { const run = toRun(r); found.set(`${run.id}:${run.runAttempt}`, run); }
+  }
   const wanted = new Set();
   for (const x of items) {
     for (const c of x.comments ?? []) {
@@ -227,7 +235,7 @@ async function readRuns(gh, items, window) {
  * Failed factory runs whose apply job failed, with each apply artifact (`factory-<agent>`) still in retention.
  * Only runs from the last 14 days are looked at.
  */
-async function readApplyFailures(gh, runs, now) {
+export async function readApplyFailures(gh, runs, now) {
   const out = [];
   for (const r of runs) {
     if (r.path !== FACTORY_WORKFLOW_PATH || r.conclusion !== 'failure' || !(time(r.createdAt) >= now - APPLY_LOOKBACK_MS)) continue;
