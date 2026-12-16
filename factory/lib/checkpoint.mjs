@@ -118,7 +118,7 @@ const isPin = (v) => typeof v === 'string' && v.length > 0;
  */
 export function pinFromContract(contract) {
   if (!contract || typeof contract !== 'object') return {};
-  const pair = (p) => (p && typeof p.id === 'string' && typeof p.sha256 === 'string' ? `${p.id}:${p.sha256}` : undefined);
+  const pair = (p) => (p && (Number.isInteger(p.id) || typeof p.id === 'string') && typeof p.sha256 === 'string' ? `${p.id}:${p.sha256}` : undefined);
   let plan;
   if ('plan' in contract) plan = contract.plan === null ? 'none' : pair(contract.plan);
   return {
