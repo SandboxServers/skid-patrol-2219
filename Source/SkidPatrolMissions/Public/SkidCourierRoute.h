@@ -67,10 +67,31 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0"))
 	float ParSeconds = 0.f;
 
+	/**
+	 * Length of the final straight in centimetres, measured back from the path end. On the straight the courier can
+	 * be shot from any lane (owner decision 2). The default is 350 m.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0"))
+	float FinalStraightCm = 35000.f;
+
+	/**
+	 * Seconds the botched reference pilot stalls at the drift entry. PLACEHOLDER, pending playtest: 6.5 makes a botched
+	 * service-lane run clear later than the clean run; below about 6 s it does not. Route data so it can be retuned here.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0"))
+	float BotchedStallSeconds = 6.5f;
+
 	/** Total length of PathCm in centimetres. */
 	UFUNCTION(BlueprintPure, Category = "Route")
 	float GetPathLengthCm() const;
 
-	/** Needs at least two points, a gate segment longer than zero, and par above zero. OutWhy names the first failure. */
+	/** Distance along PathCm where the final straight starts: the path length less FinalStraightCm. */
+	UFUNCTION(BlueprintPure, Category = "Route")
+	float GetFinalStraightStartCm() const;
+
+	/**
+	 * Needs at least two points, a gate segment longer than zero, a final straight that is above zero and no longer
+	 * than the path, a stall of zero or more, and par above zero. OutWhy names the first failure.
+	 */
 	bool IsValidRoute(FString& OutWhy) const;
 };

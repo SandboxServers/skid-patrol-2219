@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Delegates/Delegate.h"
+#include "SkidCourierRoute.h"
 #include "SkidMissionScore.h"
 #include "SkidInterceptObjective.generated.h"
 
@@ -37,6 +38,15 @@ struct SKIDPATROLMISSIONS_API FSkidInterceptRunStats
 	/** The course's measured par. Must be > 0; anything else takes the failed path, never the 300 s default. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Intercept")
 	float ParSeconds = 0.f;
+
+	/** Stats for a run on Route, with par read from the route asset. A null route gives zero par, which fails the run. */
+	static FSkidInterceptRunStats FromRoute(const USkidCourierRoute* Route, float ArmourLostFraction)
+	{
+		FSkidInterceptRunStats Stats;
+		Stats.ArmourLostFraction = ArmourLostFraction;
+		Stats.ParSeconds = Route ? Route->ParSeconds : 0.f;
+		return Stats;
+	}
 };
 
 /**

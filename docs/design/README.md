@@ -153,6 +153,8 @@ Intercepts and escorts echo TD2192; the rest extend them.
 
 **Damage and consequence.** Shields regenerate, armour does not; damage carries between linked missions. Lost wingmen stay lost. Difficulty settings change enemy accuracy and numbers, never the story.
 
+**Lane rule for intercepts.** The target courier flies its own lane, apart from both player lanes (the main channel and the service lane). A shot counts only when the shooter shares the courier's lane, or when the courier is on the final straight (the last 350 m of its route). Being in range does not change this: a pilot in an adjacent lane at 60 m cannot hit a courier that is still off the straight. The 60 m range is a separate check.
+
 ## Visual direction and modern graphics
 
 Build Port Halcyon as a real 3D city seen from a near-top-down camera, then light it like a night war zone. The read stays 1994: a skid in the middle, the city scrolling under it. The 2026 render is what you see in that frame.

@@ -262,4 +262,27 @@ bool FSkidInterceptGradeAgainstPar::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptParFromRoute, "SkidPatrol.Missions.Intercept.ParFromRoute", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptParFromRoute::RunTest(const FString& Parameters)
+{
+	USkidCourierRoute* Route = NewObject<USkidCourierRoute>(GetTransientPackage());
+	Route->AddToRoot();
+	Route->ParSeconds = 50.f;
+
+	const FSkidInterceptRunStats Stats = FSkidInterceptRunStats::FromRoute(Route, 0.25f);
+	TestEqual(TEXT("par is read from the route"), Stats.ParSeconds, 50.f);
+	TestEqual(TEXT("armour lost passes through"), Stats.ArmourLostFraction, 0.25f);
+
+	const FSkidInterceptRunStats NoRoute = FSkidInterceptRunStats::FromRoute(nullptr, 0.f);
+	TestEqual(TEXT("a null route gives zero par"), NoRoute.ParSeconds, 0.f);
+
+	FSkidInterceptObjective Obj;
+	Obj.Raise(ESkidInterceptEvent::CourierStopped, 47.0);
+	Obj.SettleStep(5640);
+	TestFalse(TEXT("a null route takes the failed path"), Obj.GetResult(NoRoute).bPrimaryComplete);
+
+	Route->RemoveFromRoot();
+	return true;
+}
+
 #endif

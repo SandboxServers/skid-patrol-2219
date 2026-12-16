@@ -12,6 +12,11 @@ float USkidCourierRoute::GetPathLengthCm() const
 	return Total;
 }
 
+float USkidCourierRoute::GetFinalStraightStartCm() const
+{
+	return GetPathLengthCm() - FinalStraightCm;
+}
+
 bool USkidCourierRoute::IsValidRoute(FString& OutWhy) const
 {
 	if (PathCm.Num() < 2)
@@ -22,6 +27,21 @@ bool USkidCourierRoute::IsValidRoute(FString& OutWhy) const
 	if (FVector2D::Distance(GateA, GateB) <= KINDA_SMALL_NUMBER)
 	{
 		OutWhy = TEXT("gate segment has zero length");
+		return false;
+	}
+	if (FinalStraightCm <= 0.f)
+	{
+		OutWhy = TEXT("final straight must be above zero");
+		return false;
+	}
+	if (FinalStraightCm > GetPathLengthCm())
+	{
+		OutWhy = TEXT("final straight is longer than the courier path");
+		return false;
+	}
+	if (BotchedStallSeconds < 0.f)
+	{
+		OutWhy = TEXT("botched stall must be zero or more");
 		return false;
 	}
 	if (ParSeconds <= 0.f)

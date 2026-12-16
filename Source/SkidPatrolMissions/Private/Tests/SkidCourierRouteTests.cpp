@@ -88,4 +88,40 @@ bool FSkidCourierRouteValidity::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidCourierFinalStraight, "SkidPatrol.Missions.Route.FinalStraight", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidCourierFinalStraight::RunTest(const FString& Parameters)
+{
+	USkidCourierRoute* Route = NewObject<USkidCourierRoute>(GetTransientPackage());
+	Route->AddToRoot();
+
+	Route->PathCm = SkidRouteTestSupport::SyntheticCourse();
+	Route->GateA = FVector2D(129000.f, -1500.f);
+	Route->GateB = FVector2D(129000.f, 1500.f);
+	Route->ParSeconds = 50.f;
+
+	TestEqual(TEXT("the default straight is 350 m"), Route->FinalStraightCm, 35000.f);
+	TestEqual(TEXT("the straight starts at 950 m on a 1,300 m course"), Route->GetFinalStraightStartCm(), 95000.f);
+
+	FString Why;
+	Route->FinalStraightCm = 0.f;
+	TestFalse(TEXT("a zero straight is rejected"), Route->IsValidRoute(Why));
+	TestFalse(TEXT("the zero straight gives a reason"), Why.IsEmpty());
+
+	Route->FinalStraightCm = 130001.f;
+	TestFalse(TEXT("a straight longer than the path is rejected"), Route->IsValidRoute(Why));
+
+	Route->FinalStraightCm = 130000.f;
+	TestTrue(TEXT("a straight equal to the whole path is valid"), Route->IsValidRoute(Why));
+
+	Route->FinalStraightCm = 35000.f;
+	Route->BotchedStallSeconds = -1.f;
+	TestFalse(TEXT("a negative botch stall is rejected"), Route->IsValidRoute(Why));
+
+	Route->BotchedStallSeconds = 6.5f;
+	TestTrue(TEXT("the placeholder stall is valid"), Route->IsValidRoute(Why));
+
+	Route->RemoveFromRoot();
+	return true;
+}
+
 #endif

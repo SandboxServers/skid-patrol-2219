@@ -1,0 +1,268 @@
+// Skid Patrol 2219
+
+#include "SkidInterceptSim.h"
+#include "SkidCombatFeedback.h"
+#include "SkidCourierRoute.h"
+#include "SkidCourierRouteFollower.h"
+#include "SkidCourseLanes.h"
+#include "SkidFixedStepClock.h"
+#include "SkidInterceptObjective.h"
+#include "SkidMovementModel.h"
+#include "SkidPracticeDroneModel.h"
+#include "SkidWeaponHeat.h"
+
+namespace
+{
+	/** How far ahead along its own line the pilot looks for steering. */
+	constexpr float LookaheadCm = 1500.f;
+	/** A pilot that has run out of line chases the courier when the courier is more than this far ahead. */
+	constexpr float ChaseGapCm = 4000.f;
+	/** Within this distance of the route end, the pilot has run out of line. */
+	constexpr float RouteEndSlackCm = 100.f;
+	/** The closest-point search looks this many segments on from the last hit. */
+	constexpr int32 SearchSegments = 4;
+
+	/** A polyline measured by arc length, so progress and drift windows are distances along the line. */
+	struct FLine
+	{
+		TArray<FVector2D> Points;
+		TArray<float> Cumulative;
+		float TotalCm = 0.f;
+
+		void Build(const TArray<FVector2D>& InPoints)
+		{
+			Points = InPoints;
+			Cumulative.Reset();
+			Cumulative.Add(0.f);
+			for (int32 i = 1; i < Points.Num(); ++i)
+			{
+				Cumulative.Add(Cumulative[i - 1] + FVector2D::Distance(Points[i - 1], Points[i]));
+			}
+			TotalCm = Cumulative.Last();
+		}
+
+		bool IsUsable() const { return Points.Num() >= 2; }
+
+		float DistanceAtIndex(int32 Index) const
+		{
+			return Cumulative[FMath::Clamp(Index, 0, Cumulative.Num() - 1)];
+		}
+
+		/** Progress along the line of the point closest to Position. The search starts at Segment and moves Segment on. */
+		float ProgressOf(FVector2D Position, int32& Segment) const
+		{
+			float BestDistance = TNumericLimits<float>::Max();
+			float BestProgress = 0.f;
+			int32 BestSegment = Segment;
+			const int32 LastSegment = FMath::Min(Points.Num() - 2, Segment + SearchSegments - 1);
+			for (int32 i = Segment; i <= LastSegment; ++i)
+			{
+				const FVector2D A = Points[i];
+				const FVector2D AB = Points[i + 1] - A;
+				const float LengthSq = AB.SizeSquared();
+				const float T = LengthSq > 0.f ? FMath::Clamp(FVector2D::DotProduct(Position - A, AB) / LengthSq, 0.f, 1.f) : 0.f;
+				const float Distance = FVector2D::Distance(Position, A + AB * T);
+				if (Distance < BestDistance)
+				{
+					BestDistance = Distance;
+					BestSegment = i;
+					BestProgress = Cumulative[i] + FMath::Sqrt(LengthSq) * T;
+				}
+			}
+			Segment = BestSegment;
+			return BestProgress;
+		}
+
+		/** The point at a distance along the line, clamped to the ends. */
+		FVector2D PointAt(float DistanceCm) const
+		{
+			const float D = FMath::Clamp(DistanceCm, 0.f, TotalCm);
+			int32 i = 0;
+			while (i < Points.Num() - 2 && Cumulative[i + 1] < D)
+			{
+				++i;
+			}
+			const float Length = Cumulative[i + 1] - Cumulative[i];
+			const float T = Length > 0.f ? (D - Cumulative[i]) / Length : 0.f;
+			return Points[i] + (Points[i + 1] - Points[i]) * T;
+		}
+	};
+
+	/** Modern-scheme input. The model takes unit intent only, so a far target means full throttle. */
+	FSkidMovementInput ModernInput(FVector2D Intent, bool bDrift)
+	{
+		if (Intent.SizeSquared() > 1.f)
+		{
+			Intent.Normalize();
+		}
+		FSkidMovementInput Input;
+		Input.Scheme = ESkidControlScheme::Modern;
+		Input.MoveIntent = Intent;
+		Input.bBoostDrift = bDrift;
+		return Input;
+	}
+}
+
+FSkidDamageSpec FSkidInterceptSim::CourierDamageSpec()
+{
+	FSkidDamageSpec Spec;
+	Spec.MaxShield = 80.f;
+	Spec.MaxArmour = 80.f;
+	return Spec;
+}
+
+FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, ESkidReferencePilot Pilot, double FrameSeconds)
+{
+	FSkidInterceptSimResult Result;
+	if (!Route || Route->PathCm.Num() < 2 || !(FrameSeconds > 0.0))
+	{
+		return Result;
+	}
+
+	const bool bHasPilot = Pilot != ESkidReferencePilot::Idle;
+	const bool bMain = Pilot == ESkidReferencePilot::MainChannel;
+	const bool bClean = Pilot == ESkidReferencePilot::ServiceLaneClean;
+	const bool bBotched = Pilot == ESkidReferencePilot::ServiceLaneBotched;
+	const int32 ShooterLane = FSkidCourseLanes::LaneForBranch(bMain ? ESkidCourseBranch::MainChannel : ESkidCourseBranch::ServiceLane);
+
+	// The drift window and the botch stall are both on the service lane, so both use its indices.
+	FLine PilotLine;
+	PilotLine.Build(bMain ? Route->MainChannelPlayerPathCm : Route->ServiceLanePlayerPathCm);
+	if (bHasPilot && !PilotLine.IsUsable())
+	{
+		return Result;
+	}
+	const float DriftStartCm = PilotLine.IsUsable() ? PilotLine.DistanceAtIndex(Route->ServiceLaneDriftStartIndex) : 0.f;
+	const float DriftEndCm = PilotLine.IsUsable() ? PilotLine.DistanceAtIndex(Route->ServiceLaneDriftEndIndex) : 0.f;
+
+	FLine CourierLine;
+	CourierLine.Build(Route->PathCm);
+	FSkidCourierRouteFollower Courier;
+	Courier.Init(Route->PathCm, Route->CruiseSpeedCmPerSec);
+	const float StraightStartCm = Route->GetFinalStraightStartCm();
+
+	FVector2D PilotPos = bHasPilot ? PilotLine.Points[0] : FVector2D::ZeroVector;
+	int32 PilotSegment = 0;
+	int32 PilotOnCourierSegment = 0;
+	FSkidMovementState Motion;
+	const FSkidMovementParams MoveParams;
+	const FSkidWeaponSpec Weapon;
+	FSkidWeaponHeat Heat;
+	FSkidPracticeDroneModel CourierDrone;
+	CourierDrone.Init(CourierDamageSpec());
+	FSkidInterceptObjective Objective;
+	float StallRemaining = 0.f;
+	bool bStallSpent = false;
+	const float StepSec = static_cast<float>(FSkidFixedStepClock::StepSeconds);
+	const double StepSeconds = FSkidFixedStepClock::StepSeconds;
+
+	// One fixed step. Returns true when the objective reaches its terminal state on this step.
+	auto RunStep = [&](int64 StepIndex) -> bool
+	{
+		const double SimSeconds = static_cast<double>(StepIndex) * StepSeconds;
+
+		const FVector2D CourierBefore = Courier.GetPosition();
+		Courier.Step(StepSec);
+		const FVector2D CourierPos = Courier.GetPosition();
+		if (FSkidCourierRouteFollower::CrossedSegment(CourierBefore, CourierPos, Route->GateA, Route->GateB))
+		{
+			Objective.Raise(ESkidInterceptEvent::GateCrossed, SimSeconds);
+		}
+
+		if (bHasPilot)
+		{
+			const float Progress = PilotLine.ProgressOf(PilotPos, PilotSegment);
+			FVector2D Intent = FVector2D::ZeroVector;
+			bool bDrift = false;
+
+			if (Progress < PilotLine.TotalCm - RouteEndSlackCm)
+			{
+				Intent = PilotLine.PointAt(Progress + LookaheadCm) - PilotPos;
+				if (bClean)
+				{
+					bDrift = Progress >= DriftStartCm && Progress < DriftEndCm;
+				}
+				if (bBotched && !bStallSpent && Progress >= DriftStartCm)
+				{
+					StallRemaining = Route->BotchedStallSeconds;
+					bStallSpent = true;
+				}
+			}
+			else
+			{
+				// Route end: hold, unless the courier is well ahead of the pilot on its own line, then close on it.
+				const FVector2D Gap = CourierPos - PilotPos;
+				if (Gap.Size() > ChaseGapCm && Courier.GetDistanceCm() > CourierLine.ProgressOf(PilotPos, PilotOnCourierSegment))
+				{
+					Intent = Gap;
+				}
+			}
+
+			if (StallRemaining > 0.f)
+			{
+				StallRemaining -= StepSec;
+				Intent = FVector2D::ZeroVector;
+				Motion.Velocity = FVector2D::ZeroVector;
+			}
+
+			Motion = FSkidMovementModel::Step(Motion, ModernInput(Intent, bDrift), MoveParams, StepSec);
+			PilotPos += Motion.Velocity * StepSec;
+		}
+
+		// Shots: held only when in range and the lane rule passes. The weapon's own cadence and heat decide the rest.
+		const float Gap = FVector2D::Distance(PilotPos, CourierPos);
+		const bool bShootable = bHasPilot && !CourierDrone.IsDestroyed() && Gap <= Weapon.RangeCm && FSkidCourseLanes::ShotCounts(ShooterLane, FSkidCourseLanes::CourierLane, Courier.GetDistanceCm(), StraightStartCm);
+		const FSkidWeaponStepResult Shot = Heat.Step(Weapon, StepSec, bShootable);
+		if (Shot.bFired)
+		{
+			++Result.ShotsFired;
+			const TOptional<ESkidCombatFeedback> Feedback = CourierDrone.ApplyHit(Weapon.DamagePerHit);
+			if (Feedback.IsSet())
+			{
+				++Result.HitsLanded;
+				if (Feedback.GetValue() == ESkidCombatFeedback::Destroyed)
+				{
+					Courier.Halt();
+					Objective.Raise(ESkidInterceptEvent::CourierStopped, SimSeconds);
+				}
+			}
+		}
+		CourierDrone.Step(StepSec);
+
+		return Objective.SettleStep(StepIndex);
+	};
+
+	// The frame time only groups whole fixed steps. The steps, and so the result, are the same at every frame rate.
+	FSkidFixedStepClock Clock;
+	double FrameClock = 0.0;
+	int64 StepIndex = 0;
+	bool bEnded = false;
+	while (!bEnded && FrameClock < MaxSimSeconds)
+	{
+		FrameClock += FrameSeconds;
+		const int32 Steps = Clock.Advance(FrameSeconds);
+		for (int32 Step = 0; Step < Steps && !bEnded; ++Step)
+		{
+			++StepIndex;
+			bEnded = RunStep(StepIndex);
+		}
+	}
+
+	if (Objective.IsTerminal())
+	{
+		Result.bWon = Objective.GetState() == ESkidInterceptState::Won;
+		Result.bGateCrossed = Objective.GetState() == ESkidInterceptState::FailedEscaped;
+		Result.TerminalSeconds = Objective.GetTerminalSeconds();
+	}
+	return Result;
+}
+
+float FSkidInterceptSim::MeasurePar(const USkidCourierRoute* Route)
+{
+	const FSkidInterceptSimResult Clean = Run(Route, ESkidReferencePilot::ServiceLaneClean, FSkidFixedStepClock::StepSeconds);
+	if (!Clean.bWon)
+	{
+		return 0.f;
+	}
+	return static_cast<float>(FMath::CeilToDouble(Clean.TerminalSeconds));
+}
