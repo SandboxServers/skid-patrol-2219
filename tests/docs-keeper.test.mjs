@@ -242,6 +242,10 @@ test('the docs-keeper result schema accepts a real result and refuses stray or m
   assert.deepEqual(validate(schema, docsOut({ fixes: [{ path: 'docs/a.md', summary: 'x', caused_by_pr: null }] })), []);
 });
 
+test('a watermark with Windows line endings still parses', () => {
+  assert.equal(parseWatermark(''+'a'.repeat(40)+'\r\n'), 'a'.repeat(40));
+});
+
 test('the committed watermark parses to a full SHA', () => {
   const text = readFileSync(join(ROOT, DOCS_WATERMARK), 'utf8');
   assert.match(parseWatermark(text), /^[0-9a-f]{40}$/);
