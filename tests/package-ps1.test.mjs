@@ -117,3 +117,43 @@ test('with the editor running, package.ps1 prints one ::error:: line and exits b
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const iniValue = (text, key) => [...text.matchAll(new RegExp(`^${key}=(.*)$`, 'gm'))].map((m) => m[1].trim());
+const pkgOf = (v) => v.replace(/\.[^./]+$/, '');
+
+test('config layering: packaged default is E1M01, editor and unpackaged default stay Harborline', () => {
+  const win = read('Config/Windows/WindowsEngine.ini');
+  const def = read('Config/DefaultEngine.ini');
+  assert.deepEqual(iniValue(win, 'GameDefaultMap').map(pkgOf), ['/Game/Maps/L_E1M01']);
+  assert.deepEqual(iniValue(def, 'GameDefaultMap').map(pkgOf), ['/Game/Maps/L_Harborline_Course']);
+  assert.deepEqual(iniValue(def, 'EditorStartupMap').map(pkgOf), ['/Game/Maps/L_Harborline_Course']);
+  assert.equal(iniValue(win, 'EditorStartupMap').length, 0, 'Windows override must not move the editor map');
+});
+
+test('DefaultGame.ini cooks both maps; no UE4-style WindowsNoEditor config', () => {
+  const game = read('Config/DefaultGame.ini');
+  for (const m of ['/Game/Maps/L_E1M01', '/Game/Maps/L_Harborline_Course']) {
+    assert.ok(game.includes(`+MapsToCook=(FilePath="${m}")`), `${m} missing from MapsToCook`);
+  }
+  const dir = fileURLToPath(new URL('../Config/', import.meta.url));
+  assert.throws(() => readFileSync(join(dir, 'WindowsNoEditor', 'WindowsNoEditorEngine.ini')));
+});
+
+test('with Live Coding running, package.ps1 prints one ::error:: line and exits before UAT', { skip }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pkg-lc-'));
+  const fake = join(dir, 'LiveCodingConsole.exe');
+  copyFileSync(process.execPath, fake);
+  const child = spawn(fake, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const r = packageRun([]);
+    assert.equal(r.status, 2, r.out);
+    assert.equal(r.out.split(/\r?\n/).filter((l) => l.includes('::error::')).length, 1, r.out);
+    assert.doesNotMatch(r.out, />> /);
+  } finally {
+    const exited = once(child, 'exit');
+    child.kill();
+    await exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
