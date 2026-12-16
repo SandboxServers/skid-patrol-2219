@@ -1,0 +1,13 @@
+{
+  "cause": "player_destroyed",
+  "mission": "E1M01",
+  "outcome": "lost",
+  "post_skipped": false,
+  "pre_skipped": false,
+  "retries": 0,
+  "route": "main",
+  "scheme": "classic",
+  "scheme_switches": 0,
+  "schema": 2,
+  "time_seconds": 34.1
+}
