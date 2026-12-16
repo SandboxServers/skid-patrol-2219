@@ -665,13 +665,59 @@ Known gap, not filed (recorded in the pull request; no issue opened by the agent
 
 This repository is public, so hosted runner minutes are free; what the factory spends is the one Windows box (one editor at a time) and model calls. The rules that keep both down:
 
-- **CI skips the Windows jobs when the change can't reach the game.** The `scope` job runs `factory scope`; a diff touching only docs, `factory/`, `.github/`, tests, plugins or story-free scripts reports `runtime=false` and `unreal` is skipped (a skipped job satisfies the required check). Unknown or empty diffs count as runtime.
+- **CI skips the Windows jobs when the change can't reach the game.** The `scope` job runs `factory scope`; a diff touching only docs, `factory/`, `.github/`, tests, plugins or story-free scripts reports `runtime=false` and `unreal` is skipped (a skipped job satisfies the required check). Unknown or empty diffs count as runtime. A commit by a factory identity that touches no checked file (`factory/lib/scope.mjs`) reports `runtime=false` and `harness=false`, so both heavy jobs are skipped; the rule reads the `scope` output and never uses `paths-ignore`, so the required check still reports. `docs/` is a harness path, so a factory commit that only touches `docs/` still runs the harness.
 - **Only Unreal or GPU work runs on the Windows box.** Pure code stays on hosted runners whoever the agent is. An approved `area:factory` issue goes to a hosted implementer (the label is advisory: agents can write `area:` labels and approval does not pin them, so a hosted implementer that edits `Source/` fails later in the `unreal` CI job, not before); fix rounds, build fixes, the test-engineer and the review-fixer go hosted when every changed file is in `HARNESS_PATHS` (`factory/lib/routes.mjs` `harnessOnly`). An unknown file list or no area label stays on Windows, as does the content-builder. The `unreal` CI job is skipped by the `scope` job for changes that cannot reach the game.
 - **Perf is measured only for PRs that touch runtime paths** (`PERF_PATHS` in config.mjs: `Source/`, `Config/`, `Plugins/`, non-story `Content/`, `.uproject`, `lore-manifest.json`, the perf budget, `scripts/unreal/`). Other PRs get `factory/perf` = "Not affected" on the hosted lane: no build, no capture, no model, no Claude install.
 - **Commits on main are not measured again.** Their PR was. Take a baseline by hand with `perf.ps1`.
 - **A model is woken for perf only on a regression.**
 - **No loop can run away.** Comments and commit statuses don't trigger workflows. Label and PR events from the factory carry the hop count (cap 5 per chain, restarting each fix round) and the round (cap 7), so a PR is bounded at 7 × 5 = 35 agent steps. The only repository dispatch comes from CI's failure report. The ready-for-review ping carries a per-commit marker, so it posts once per commit.
 - **Runs queue, they don't cancel**: concurrency is per thread and agent on the agent and apply jobs.
+- **Early exits before a runner is allocated.** A job-level `if:` skips a job before a runner is taken, so a skipped job costs no minutes. `route` and `reconcile-watchdog` in `factory.yml` run only on the events that wake an agent (the same rule as `runnerGate` in `factory/lib/routes.mjs`; a parity test in `tests/route-gate.test.mjs` keeps the two in step, and routes.mjs stays the source of truth). A cancelled or skipped Factory CI run does not wake the factory (its `workflow_run` is gated off). Forks never reach a self-hosted runner. There is no workflow-level `concurrency` group: one pending run per group would cancel a burst of wakes.
+  - **The named exception:** a cancelled or skipped Factory CI run does not remove `factory:ready`. A manual cancel therefore leaves it on, and a human removes it.
+  - **The watchdog trade-off:** the reconcile watchdog's 25-minute stale rule is checked at the wakes it now runs on, plus the weekly schedule. A chain that stalls during a quiet stretch with no wake is found at the next wake or the Monday sweep, not at once. This is the price of the early exit.
+- **Merge-only pushes and unchanged patches do not re-run the reviewers.** When a push changes nothing in the PR's own patch (`patchFingerprint`) and the previous review still passes, `mergeOnlyVerdict` carries the review onto the new head and wakes no reviewer. A push to `main` never reaches `route`. The card's `merge_only_wakes` counts the reviewer runs that still ran on a merge-commit push; that count is the measure of how well the carry works.
+- **A superseded head stops its checks.** Factory CI runs one per PR with `cancel-in-progress`, so a newer push cancels the older run. An agent run whose PR has moved on is dropped when it returns (`staleReason`); the new head gets its own run.
+- **Workflow cost is measured, and budgeted without blocking.** The PR card has a Workflow cost table read from the Actions API (runs started, skipped, cancelled by superseded head or other causes, failed by job, hosted and self-hosted minutes, minutes spent in runs that woke no agent, skipped-job share, recovery runs, re-review wakes and merge-only wakes, queue time). `node factory/workflow-baseline.mjs` reads the last merged PRs (the last 20, or all merged in 14 days if more). `WORKFLOW_BUDGET` in `factory/lib/config.mjs` holds the per-merge ceilings (workflows per merge, and runner minutes per merge on hosted and self-hosted lanes). An unset ceiling reads `Not set`. An exceeded ceiling is a warning on the card and in the report, never a failure or a block.
+- **New designs state their expected workflow cost.** A design note gives the expected workflow runs and runner minutes per merge, and the baseline is the check on it after merge.
+
+### Workflow baseline
+
+The baseline is a read-only measurement (`node factory/workflow-baseline.mjs [--json] [--now <iso>]`). It writes nothing to GitHub and calls no model. It reads every run in the window, so it spends the installation's API quota: run it once, when the factory is idle, and not in a loop. The installation's quota is shared with the factory.
+
+**Measured 2026-12-16 (read at 19:46 UTC, before the WP2–WP4 changes in this PR take effect).** Window: 127 merged PRs, 2026-12-14 to 2026-12-16. All merged within the 14-day window, so it is larger than the 20-PR minimum. Of those, 87 are factory PRs (branch `factory/…`) and 40 are other PRs. This is a measurement, not a budget.
+
+Workflow cost per merged PR (all 127; median / p90 / worst):
+
+| Field | Median | P90 | Worst | Total |
+|---|--:|--:|--:|--:|
+| Workflow runs started | 13 | 34 | 75 | 1873 |
+| Runs skipped | 0 | 12 | 26 | 502 |
+| Runs failed | 0 | 2 | 6 | 72 |
+| Hosted runner minutes | 9.1 | 40.3 | 98.7 | 2019.4 |
+| Self-hosted runner minutes | 0 | 18.6 | 124.2 | 846 |
+| Minutes in runs that woke no agent | 0.5 | 1.8 | 3.6 | 83.6 |
+
+Skip rate on merged PRs: 27% of started runs (502 of 1873), all `Factory / issue_comment`. Across every Factory run in the window: 3062 runs, 1252 skipped (41%). The two rates differ because the second includes runs no PR claims.
+
+Failed Factory CI: 42 runs in the window (73.2 min). On factory PRs: 37 runs (63.6 min), which is 0.4 runs and 0.7 minutes per factory PR.
+
+Not measured here, shown as `–` or 0 in the report: recovery-induced agent runs and re-review wakes need the run ledger, which the baseline does not read, so the 0 in the spread means "not measured", not "none". Merge-only reviewer wakes: 0 across all PRs.
+
+Unattributed: 1727 runs claimed by no PR or issue (mostly `Factory / issue_comment` skips, `Factory / workflow_run`, `Factory / repository_dispatch`, `Factory CI / push`). Their minutes are not read, and they are never spread across PRs.
+
+Verdicts on the issue's figures:
+
+| Figure in the issue | Measured | Verdict |
+|---|---|---|
+| About 44% of Factory runs skipped | 41% of Factory runs in the window | confirmed (within 5 points) |
+| About 42 workflows per merged PR | mean 19.7 started per factory PR; median 13 across all merged PRs | different |
+| 8 failed CI across 3 PRs (2.7 per PR) | 37 failed factory CI runs across 87 factory PRs (0.4 per PR) | different |
+| About 98 min failed CI across 3 PRs (33 per PR) | 63.6 min across 87 factory PRs (0.7 per PR) | different |
+| Up from about 26 workflows per PR | no earlier window read | not reproduced |
+
+The Actions run list is capped at 1000 runs per query. `listRuns` reads it per day and halves any slice that reaches the cap, so no run is missed.
+
+Quota cost: a full read of this window uses several thousand API requests from the installation's shared quota. Two earlier attempts hit the installation rate limit (403) at about 19:00 and 19:02 UTC, so run the baseline once, when the factory is idle, and not in a loop. A post-merge re-measurement of this PR's effect is still to be done.
 
 ## Preflight and infrastructure failures
 
