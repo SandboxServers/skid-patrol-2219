@@ -681,7 +681,8 @@ export function resumeImplementer({ resolutionPath, subject, repo }) {
     resumed_from: r.resumed,
     checkpoint_skipped: skipped,
     resume_saved_commits: r.saved_commits,
-    resume: { ...r.resumed, saved_commits: r.saved_commits, patch: r.patch },
+    // `prior` is the checkpointed run's own account (#91). It goes into the prompt only, never into run.json.
+    resume: { ...r.resumed, saved_commits: r.saved_commits, patch: r.patch, prior: r.prior },
   };
 }
 

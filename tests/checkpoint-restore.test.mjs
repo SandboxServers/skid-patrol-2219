@@ -239,3 +239,63 @@ test('a truncated checkpoint or a refused decision is never restored', () => {
     f.cleanup();
   }
 });
+
+test('restore hands the checkpointed run\'s own account over as prior, and keeps it out of the restore facts', () => {
+  const f = fixture();
+  try {
+    commit(f.repo, 'Add the rule', { 'factory/rule.mjs': 'export const rule = 1;\n' });
+    write(f.repo, 'factory/x.mjs', 'export const x = 2;\n');
+    const cap = capture(f, {
+      result: {
+        status: 'blocked',
+        body_markdown: 'Rule added; map paths still open.',
+        remaining_criteria: ['Map paths render'],
+        tests_run: ['node --test tests/rule.test.mjs'],
+        open_decisions: ['Lane rule: strict or loose?'],
+      },
+    });
+    assert.equal(cap.written, true, cap.reason);
+
+    const fresh = freshCheckout(f);
+    const { resolved, restored } = resolveAndRestore(f, fresh, current());
+    assert.ok(resolved.chosen, JSON.stringify(resolved.skipped));
+    assert.equal(restored.ok, true, restored.reason);
+
+    assert.deepEqual(restored.prior, {
+      status: 'blocked',
+      progress_summary: 'Rule added; map paths still open.',
+      agent_gave_result: true,
+      remaining_criteria: ['Map paths render'],
+      tests_run: ['node --test tests/rule.test.mjs'],
+      open_decisions: ['Lane rule: strict or loose?'],
+    });
+    const facts = Object.keys(restored.resumed);
+    for (const k of ['prior', 'progress_summary', 'agent_gave_result', 'remaining_criteria', 'tests_run', 'open_decisions']) {
+      assert.ok(!facts.includes(k), `${k} must not be a restore fact (run.json records resumed_from)`);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('a checkpoint with no structured result says so in prior: its summary is mechanical, not progress', () => {
+  const f = fixture();
+  try {
+    commit(f.repo, 'Partial work', { 'factory/p.mjs': 'export const p = 1;\n' });
+    write(f.repo, 'factory/p.mjs', 'export const p = 2;\n');
+    const cap = capture(f, { ended: { outcome: 'failure', exit: 1 } });
+    assert.equal(cap.written, true, cap.reason);
+
+    const fresh = freshCheckout(f);
+    const { resolved, restored } = resolveAndRestore(f, fresh, current());
+    assert.ok(resolved.chosen, JSON.stringify(resolved.skipped));
+    assert.equal(restored.ok, true, restored.reason);
+    assert.equal(restored.prior.agent_gave_result, false);
+    assert.equal(restored.prior.status, 'agent_failed');
+    assert.deepEqual(restored.prior.remaining_criteria, []);
+    assert.deepEqual(restored.prior.tests_run, []);
+    assert.match(restored.prior.progress_summary, /No acceptance criteria were checked/);
+  } finally {
+    f.cleanup();
+  }
+});

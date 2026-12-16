@@ -22,9 +22,29 @@ const git = (repo, args, extra = {}) => spawnSync('git', ['-c', 'core.hooksPath=
 
 const text = (r) => (r.stderr || r.stdout || 'failed').trim().split('\n').slice(0, 2).join(' ').slice(0, 300);
 
+const strings = (x) => (Array.isArray(x) ? x.filter((s) => typeof s === 'string') : []);
+
+/**
+ * What the checkpointed run said about its own work (#91): the progress summary, whether it gave a structured result,
+ * and its lists. The manifest was sealed and its lists were capped when it was captured, so these are copied as data.
+ * The prompt caps and fences them again before the model reads them. They go on `resume`, never into run.json's
+ * `resumed_from`, which records only the facts of the restore.
+ */
+function priorFrom(m) {
+  return {
+    status: typeof m.status === 'string' ? m.status : null,
+    progress_summary: typeof m.progress?.summary === 'string' ? m.progress.summary : '',
+    agent_gave_result: m.progress?.agent_gave_result === true,
+    remaining_criteria: strings(m.remaining_criteria),
+    tests_run: strings(m.tests_run),
+    open_decisions: strings(m.open_decisions),
+  };
+}
+
 /**
  * Restore the chosen checkpoint into `repo`. `chosen` is the resolver's pick: { pointer, dir, manifest, action,
- * changed, drift }. Returns { ok:true, resumed, saved_commits, patch } or { ok:false, step, reason }.
+ * changed, drift }. Returns { ok:true, resumed, prior, saved_commits, patch } or { ok:false, step, reason }.
+ * `resumed` is the restore's facts (run.json); `prior` is the run's own account of its work (the resume prompt).
  * On failure the checkout is put back to where it was.
  */
 export function restoreCheckpoint({ chosen, subject = {}, repo, deps }) {
@@ -99,6 +119,7 @@ export function restoreCheckpoint({ chosen, subject = {}, repo, deps }) {
         changed: chosen.changed ?? [],
         drift: chosen.drift ?? [],
       },
+      prior: priorFrom(m),
       saved_commits: Number(count.stdout.trim()),
       patch: patchBytes !== null,
     };
