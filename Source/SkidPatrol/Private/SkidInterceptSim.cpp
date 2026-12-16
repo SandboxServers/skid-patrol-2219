@@ -88,6 +88,43 @@ namespace
 		}
 	};
 
+	/** Seeded draws (SplitMix64). Engine-free, so one seed gives the same draws on every platform. */
+	struct FSeededDraws
+	{
+		uint64 State = 0;
+
+		uint64 Next()
+		{
+			State += 0x9E3779B97F4A7C15ULL;
+			uint64 Z = State;
+			Z = (Z ^ (Z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+			Z = (Z ^ (Z >> 27)) * 0x94D049BB133111EBULL;
+			return Z ^ (Z >> 31);
+		}
+
+		/** Uniform in -1..1. */
+		double Signed()
+		{
+			const double Unit = static_cast<double>(Next() >> 11) * (1.0 / 9007199254740992.0);
+			return Unit * 2.0 - 1.0;
+		}
+	};
+
+	/** Folds one value into a running FNV-1a style hash. */
+	void HashInto(uint64& Hash, int64 Value)
+	{
+		Hash ^= static_cast<uint64>(Value);
+		Hash *= 0x100000001B3ULL;
+	}
+
+	/** Turns a vector by Radians. */
+	FVector2D Rotated(FVector2D V, float Radians)
+	{
+		const float C = FMath::Cos(Radians);
+		const float S = FMath::Sin(Radians);
+		return FVector2D(C * V.X - S * V.Y, S * V.X + C * V.Y);
+	}
+
 	/** Modern-scheme input. The model takes unit intent only, so a far target means full throttle. */
 	FSkidMovementInput ModernInput(FVector2D Intent, bool bDrift)
 	{
@@ -114,7 +151,7 @@ FSkidDamageSpec FSkidInterceptSim::CourierDamageSpec()
 	return Spec;
 }
 
-FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, ESkidReferencePilot Pilot, double FrameSeconds)
+FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, ESkidReferencePilot Pilot, double FrameSeconds, const FSkidInterceptSimVariant& Variant)
 {
 	FSkidInterceptSimResult Result;
 	if (!Route || Route->PathCm.Num() < 2 || !(FrameSeconds > 0.0))
@@ -165,6 +202,14 @@ FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, E
 	const float StepSec = static_cast<float>(FSkidFixedStepClock::StepSeconds);
 	const double StepSeconds = FSkidFixedStepClock::StepSeconds;
 
+	// Variant knobs. The defaults (no hold, no error) leave every branch below as it was before they existed.
+	const double LateStartSeconds = FMath::Max(0.0, Variant.LateStartSeconds);
+	const bool bErrorOn = Variant.ControlErrorMagnitude > 0.0;
+	const double ErrorMagnitude = FMath::Max(0.0, Variant.ControlErrorMagnitude);
+	FSeededDraws Draws;
+	Draws.State = Variant.Seed;
+	uint64 TraceHash = 0xCBF29CE484222325ULL;
+
 	// One fixed step. Returns true when the objective reaches its terminal state on this step.
 	auto RunStep = [&](int64 StepIndex) -> bool
 	{
@@ -180,6 +225,10 @@ FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, E
 
 		if (bHasPilot)
 		{
+			// Two error draws on every fixed step, whatever the pilot is doing, so the draws stay on the step clock.
+			const double SteerDraw = bErrorOn ? Draws.Signed() : 0.0;
+			const double ThrustDraw = bErrorOn ? Draws.Signed() : 0.0;
+
 			const float Progress = PilotLine.ProgressOf(PilotPos, PilotSegment);
 			FVector2D Intent = FVector2D::ZeroVector;
 			bool bDrift = false;
@@ -191,7 +240,7 @@ FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, E
 				{
 					bDrift = Progress >= DriftStartCm && Progress < DriftEndCm;
 				}
-				if (bBotched && !bStallSpent && Progress >= DriftStartCm)
+				if (bBotched && !bStallSpent && Progress >= DriftStartCm && SimSeconds >= LateStartSeconds)
 				{
 					StallRemaining = Route->BotchedStallSeconds;
 					bStallSpent = true;
@@ -214,16 +263,44 @@ FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, E
 				Motion.Velocity = FVector2D::ZeroVector;
 			}
 
-			Motion = FSkidMovementModel::Step(Motion, ModernInput(Intent, bDrift), MoveParams, StepSec);
-			PilotPos += Motion.Velocity * StepSec;
+			if (SimSeconds < LateStartSeconds)
+			{
+				// Holding still: the pilot does not steer, thrust or move until the late start has passed.
+				Motion.Velocity = FVector2D::ZeroVector;
+			}
+			else
+			{
+				FSkidMovementInput Input = ModernInput(bErrorOn ? Rotated(Intent, static_cast<float>(ErrorMagnitude * SteerDraw)) : Intent, bDrift);
+				if (bErrorOn)
+				{
+					const float ThrustScale = FMath::Max(0.f, static_cast<float>(1.0 + ErrorMagnitude * ThrustDraw));
+					Input.MoveIntent *= ThrustScale;
+					if (Input.MoveIntent.SizeSquared() > 1.f)
+					{
+						Input.MoveIntent.Normalize();
+					}
+				}
+				Motion = FSkidMovementModel::Step(Motion, Input, MoveParams, StepSec);
+				PilotPos += Motion.Velocity * StepSec;
+			}
+			HashInto(TraceHash, FMath::RoundToInt64(PilotPos.X * 100.0));
+			HashInto(TraceHash, FMath::RoundToInt64(PilotPos.Y * 100.0));
 		}
 
 		// Shots: held only when in range and the lane rule passes. The weapon's own cadence and heat decide the rest.
 		const float Gap = FVector2D::Distance(PilotPos, CourierPos);
+		if (bHasPilot && Result.FirstInRangeSeconds == 0.0 && Gap <= Weapon.RangeCm)
+		{
+			Result.FirstInRangeSeconds = SimSeconds;
+		}
 		const bool bShootable = bHasPilot && !CourierDrone.IsDestroyed() && Gap <= Weapon.RangeCm && FSkidCourseLanes::ShotCounts(ShooterLane, FSkidCourseLanes::CourierLane, Courier.GetDistanceCm(), StraightStartCm);
 		const FSkidWeaponStepResult Shot = Heat.Step(Weapon, StepSec, bShootable);
 		if (Shot.bFired)
 		{
+			if (Result.ShotsFired == 0)
+			{
+				Result.FirstShotSeconds = SimSeconds;
+			}
 			++Result.ShotsFired;
 			const TOptional<ESkidCombatFeedback> Feedback = CourierDrone.ApplyHit(Weapon.DamagePerHit);
 			if (Feedback.IsSet())
@@ -263,6 +340,7 @@ FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, E
 		Result.bGateCrossed = Objective.GetState() == ESkidInterceptState::FailedEscaped;
 		Result.TerminalSeconds = Objective.GetTerminalSeconds();
 	}
+	Result.PilotTraceHash = bHasPilot ? TraceHash : 0;
 	return Result;
 }
 

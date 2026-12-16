@@ -23,6 +23,23 @@ enum class ESkidReferencePilot : uint8
 	ServiceLaneBotched
 };
 
+/**
+ * Pilot-variant knobs for the par sweep. Test and tuning tooling only: they never ship in play. The defaults reproduce
+ * the reference runs exactly, so a run with a default variant is the same run as one without it.
+ */
+struct SKIDPATROL_API FSkidInterceptSimVariant
+{
+	/** The pilot holds still until this many sim seconds have run. The run clock starts on the first fixed step. */
+	double LateStartSeconds = 0.0;
+	/**
+	 * Control error, per fixed step. Steering is turned by up to this many radians and thrust is scaled by up to this
+	 * fraction, each a fresh uniform draw on every step. Zero turns error off and draws nothing.
+	 */
+	double ControlErrorMagnitude = 0.0;
+	/** Seeds the per-step error draws. The same seed replays the same run; a different seed gives a different one. */
+	uint64 Seed = 0;
+};
+
 /** What one headless run of the intercept produced. */
 struct SKIDPATROL_API FSkidInterceptSimResult
 {
@@ -32,6 +49,12 @@ struct SKIDPATROL_API FSkidInterceptSimResult
 	double TerminalSeconds = 0.0;
 	int32 ShotsFired = 0;
 	int32 HitsLanded = 0;
+	/** Sim seconds at the first shot fired. Zero when nothing fired. */
+	double FirstShotSeconds = 0.0;
+	/** Sim seconds at which the pilot first had the courier in weapon range. Zero when it never did. */
+	double FirstInRangeSeconds = 0.0;
+	/** Fingerprint of the pilot's position on every fixed step. Equal runs have equal traces; zero without a pilot. */
+	uint64 PilotTraceHash = 0;
 };
 
 /** Headless intercept runner. Fixed step, frame-rate independent: the frame time only decides how steps are grouped. */
@@ -44,7 +67,7 @@ struct SKIDPATROL_API FSkidInterceptSim
 	static FSkidDamageSpec CourierDamageSpec();
 
 	/** Runs Pilot on Route. FrameSeconds must be above zero; the sim runs whole fixed steps within each frame. */
-	static FSkidInterceptSimResult Run(const USkidCourierRoute* Route, ESkidReferencePilot Pilot, double FrameSeconds);
+	static FSkidInterceptSimResult Run(const USkidCourierRoute* Route, ESkidReferencePilot Pilot, double FrameSeconds, const FSkidInterceptSimVariant& Variant = FSkidInterceptSimVariant());
 
 	/**
 	 * Par, as the design defines it: the clean service-lane stop, rounded up to a whole second. Zero when the clean pilot
