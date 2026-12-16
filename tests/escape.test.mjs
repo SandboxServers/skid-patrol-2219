@@ -326,3 +326,22 @@ test('escape: the run keeps its escape block and the scorecard shows it on the c
   assert.match(renderReport(agg), /Escape checks: 1\. #7 #41, coder, pending/);
   assert.equal(JSON.parse(JSON.stringify(agg)).escapes.length, 1);
 });
+
+test('cli: apply --dry-run on a triage result plans the escape comment from escape-candidates.json, and none for a non-bug', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'escape-apply-'));
+  writeFileSync(join(dir, 'escape-candidates.json'), JSON.stringify(escapeCands));
+  const wake = JSON.stringify({ agent: 'triage', hop: 1, subject: { type: 'issue', number: 7 } });
+  const apply = (result) => {
+    writeFileSync(join(dir, 'result.json'), JSON.stringify(result));
+    const out = execFileSync('node', [join(ROOT, 'factory/cli.mjs'), 'apply', '--agent', 'triage', '--wake', wake, '--result', join(dir, 'result.json'), '--dry-run'], { cwd: ROOT, encoding: 'utf8' });
+    return JSON.parse(out.slice(out.indexOf('[')));
+  };
+  const bug = escapeComments(apply(triageOut({ escape: goodEscape })));
+  assert.equal(bug.length, 1);
+  assert.match(bug[0].body, /#41/);
+  assert.match(bug[0].body, /"pr":41/);
+  assert.equal(escapeComments(apply(triageOut({ kind: 'chore', escape: goodEscape }))).length, 0);
+  const bad = escapeComments(apply(triageOut({ escape: { ...goodEscape, pr: 999 } })));
+  assert.equal(bad.length, 1);
+  assert.match(bad[0].body, /No merged PR clearly owns this/);
+});
