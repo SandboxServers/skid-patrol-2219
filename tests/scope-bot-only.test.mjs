@@ -96,7 +96,9 @@ test('factory-ci.yml gates harness on the scope output and never skips it when s
   const text = readFileSync(fileURLToPath(new URL('../.github/workflows/factory-ci.yml', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
   const harness = text.slice(text.indexOf('\n  harness:\n'), text.indexOf('\n  scope:\n'));
   assert.match(harness, /needs: scope/);
-  assert.match(harness, /if: always\(\) && !\(needs\.scope\.result == 'success' && needs\.scope\.outputs\.harness == 'false'\)/);
+  assert.match(harness, /if: \$\{\{ !cancelled\(\) && !\(needs\.scope\.result == 'success' && needs\.scope\.outputs\.harness == 'false'\) \}\}/);
+  // !cancelled(), not always(): a superseded run must stop, not run the hosted checks (reviewer, #208).
+  assert.doesNotMatch(harness, /always\(\)/);
   assert.match(text, /harness: \$\{\{ steps\.scope\.outputs\.harness \}\}/);
   assert.match(text, /--previous "\$PREVIOUS"/);
   assert.match(text, /PREVIOUS: \$\{\{ github\.event\.action == 'synchronize' && github\.event\.before \|\| '' \}\}/);

@@ -113,7 +113,7 @@ function jobIf(job) {
   return block.slice(i);
 }
 
-for (const job of ['route', 'reconcile-watchdog']) {
+for (const job of ['route']) {
   test(`factory.yml ${job} gate names exactly the labels routes.mjs reads`, () => {
     const text = jobIf(job);
     const named = [...text.matchAll(/github\.event\.label\.name == '([^']+)'/g)].map((m) => m[1]).sort();
@@ -133,6 +133,15 @@ for (const job of ['route', 'reconcile-watchdog']) {
     ]) assert.ok(text.includes(needle), `${job} gate lacks: ${needle}`);
   });
 }
+
+test('the reconcile watchdog gate stays on the low-rate set (#135), never on labels, comments or issues', () => {
+  const text = jobIf('reconcile-watchdog');
+  const events = JSON.parse(text.match(/contains\(fromJSON\('(\[[^']*\])'\), github\.event_name\)/)[1]);
+  assert.deepEqual([...events].sort(), ['repository_dispatch', 'schedule', 'workflow_dispatch']);
+  assert.ok(!/github\.event\.label\.name/.test(text), 'no label filter on the watchdog');
+  assert.ok(!/issue_comment|'issues'|'pull_request'/.test(text), 'no issue, PR or comment wake on the watchdog');
+  assert.ok(text.includes("github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped'"), 'a cancelled or skipped CI run starts no runner');
+});
 
 test('the route job can read the Actions API for the scorecard (actions: read)', () => {
   const block = jobIf('route');

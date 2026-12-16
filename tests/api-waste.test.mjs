@@ -28,6 +28,16 @@ test('an issue labeled with a label outside the filter wakes no one in routes.mj
   assert.deepEqual(d.wake, []);
 });
 
+test('the reconcile watchdog is limited to low-volume events', () => {
+  const block = job('reconcile-watchdog');
+  const m = block.match(/contains\(fromJSON\('(\[[^']*\])'\), github\.event_name\)/);
+  assert.ok(m, 'the watchdog gate lists its events');
+  const events = JSON.parse(m[1]);
+  assert.ok(!events.includes('issue_comment') && !events.includes('issues') && !events.includes('pull_request'));
+  for (const e of ['repository_dispatch', 'schedule']) assert.ok(events.includes(e), e);
+  assert.match(block, /github\.event\.workflow_run\.conclusion != 'cancelled'/);
+});
+
 test('the ready job runs on route.outputs.ready and its matrix reads the same list', () => {
   const r = job('ready');
   assert.match(r, /if: always\(\) && needs\.route\.outputs\.ready != '' && needs\.route\.outputs\.ready != '\[\]'/);

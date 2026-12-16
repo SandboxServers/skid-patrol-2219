@@ -18,7 +18,8 @@ jobs:
   # A skipped job satisfies the required check. If scope itself failed, harness still runs: a failed scope never skips it.
   harness:
     needs: scope
-    if: always() && !(needs.scope.result == 'success' && needs.scope.outputs.harness == 'false')
+    # !cancelled() and not the always-run form: a superseded run (cancel-in-progress) stops here, not after the hosted checks.
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.harness == 'false') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -301,7 +302,7 @@ jobs:
   # A skipped unreal job (no runtime change, or a fork) reports nothing.
   report-unreal:
     needs: unreal
-    if: always() && github.event_name == 'pull_request' && needs.unreal.result != 'skipped'
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.unreal.result != 'skipped' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
