@@ -73,6 +73,8 @@ Each failed rule is named (`unknown-dependency`, `cycle`, `package-turns`, …).
 
 **Where the packages live.** `apply` writes the `## Module plan` comment with a rendered package table and a hidden `<!-- skid-factory:work-packages {json} -->` block. The contract pin hashes that comment, so approval pins the packages. Editing the comment afterwards stops the next run with the existing "Stopped before starting" check. An invalid decomposition is still posted, with a `**Decomposition invalid:**` list, and approval is refused with a notice.
 
+Only the factory's bot can make a work-packages block or a package marker count. A plan comment from anyone else that carries a block is refused (`not written by the factory`), and a plan comment with more than one block is refused as ambiguous. A child issue whose author is not the bot is an ordinary issue: its marker is ignored, so it is never adopted, reported on, or gated on blockers.
+
 **Execution.** When a human adds `spec:approved` to a valid decomposed parent, the route job wakes no implementer. It wakes the `decompose` job (`node factory/cli.mjs decompose --issue <n>`). That job runs default-branch code with the factory App token, and no agent runs in it. For each package, in dependency order:
 
 - it creates an issue titled `<parent title> — WP<k>: <package title>`, labelled with the parent's one `kind:*`, its `area:*` labels and `spec:ready` (never `spec:approved`, `needs-spec` or `needs-plan`);

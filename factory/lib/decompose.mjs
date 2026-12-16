@@ -8,10 +8,10 @@
 //   blocked by:  POST /repos/{repo}/issues/{n}/dependencies/blocked_by   body { issue_id: <database id of the blocker> }
 //                GET  /repos/{repo}/issues/{n}/dependencies/blocked_by
 
-import { DECOMPOSITION, LABELS } from './config.mjs';
+import { DECOMPOSITION, LABELS, factoryBotLogin } from './config.mjs';
 import { BRIEF_HEADING, PLAN_HEADING, latestPinRecord, sha256 } from './contract.mjs';
 import { issueContext } from './github.mjs';
-import { orderedPackages, packageMarker, parsePackageMarker, parseWorkPackages, validatePlan } from './packages.mjs';
+import { orderedPackages, packageMarker, packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
 
 const PLAN_MARKER = (sha) => `<!-- skid-factory:decomposition plan=${sha} -->`;
 const NOTICE_MARKER = (sha) => `<!-- skid-factory:decomposition-notice plan=${sha} -->`;
@@ -31,7 +31,7 @@ export function pinnedPlan(parent) {
   if (!c) return { error: `the pinned plan comment ${rec.pin.plan.id} is gone` };
   const sha = sha256(c.body);
   if (sha !== rec.pin.plan.sha256) return { error: 'the pinned plan comment was edited after approval' };
-  return { id: c.id, sha256: sha, body: c.body };
+  return { id: c.id, sha256: sha, body: c.body, author: c.author };
 }
 
 /** Open and closed native blockers of an issue. Returns { open: [numbers] } or { error }. Read-only. */
@@ -48,13 +48,14 @@ export async function blockersOf(gh, number) {
  * The children this parent already has: issues whose hidden package marker names this parent. Searched by the
  * parent's kind label, which every child inherits, so the search stays small.
  */
-export async function existingChildren(gh, parentNumber, kindLabel) {
+export async function existingChildren(gh, parentNumber, kindLabel, bot = factoryBotLogin()) {
   const q = kindLabel ? `&labels=${encodeURIComponent(kindLabel)}` : '';
   const list = await gh.paged(`/repos/{repo}/issues?state=all${q}`);
   const out = [];
   for (const i of list) {
     if (i.pull_request) continue;
-    const m = parsePackageMarker(i.body);
+    // Only the bot's issues count as children: a human's issue that copies the marker is not one of ours to adopt or to report on.
+    const m = packageMarkerOf(i.body, i.user?.login, bot);
     if (!m || m.parent !== parentNumber) continue;
     const comments = await gh.paged(`/repos/{repo}/issues/${i.number}/comments`);
     out.push({ number: i.number, id: i.id, title: i.title, state: i.state, labels: (i.labels ?? []).map((l) => (typeof l === 'string' ? l : l.name)), body: i.body ?? '', marker: m, comments: comments.map((c) => ({ id: c.id, body: c.body ?? '' })) });
@@ -116,7 +117,7 @@ export function moduleComment({ parent, pkg, planUrl }) {
  * @param opts.dryRun when true, no write is made; `actions` lists what would be written
  * @returns {Promise<{ ok: boolean, refused?: string, actions: string[], children: object[], failures: string[], notice?: string }>}
  */
-export async function decompose(gh, { issue, dryRun = false } = {}) {
+export async function decompose(gh, { issue, dryRun = false, bot = factoryBotLogin() } = {}) {
   const actions = [];
   const failures = [];
   const parent = await issueContext(gh, issue);
@@ -124,7 +125,9 @@ export async function decompose(gh, { issue, dryRun = false } = {}) {
 
   const pinned = pinnedPlan(parent);
   if (pinned.error) return refuse(pinned.error);
-  const parsed = parseWorkPackages(pinned.body);
+  const planBlock = planBlockOf({ body: pinned.body, author: pinned.author }, bot);
+  if (planBlock.error) return refuse(planBlock.error);
+  const parsed = planBlock.block;
   if (!parsed?.execution) return refuse('the pinned plan has no work-packages block');
   const check = validatePlan(parsed.execution, parsed.work_packages);
   if (!check.decomposed) return refuse('the pinned plan is not decomposed');
@@ -138,7 +141,7 @@ export async function decompose(gh, { issue, dryRun = false } = {}) {
   const planSha = pinned.sha256;
 
   // What already exists. A child from another plan, or one whose package is gone, means the plan changed: say so once, create nothing.
-  const kids = await existingChildren(gh, issue, labels.kind);
+  const kids = await existingChildren(gh, issue, labels.kind, bot);
   const ids = new Set(ordered.map((p) => p.id));
   const stale = kids.filter((k) => k.marker.plan !== planSha || !ids.has(k.marker.id));
   if (stale.length) {

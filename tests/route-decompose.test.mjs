@@ -1,5 +1,6 @@
 // Routing for decomposed work (#92): an invalid plan is refused, a valid one wakes `decompose` and no
-// implementer, a child waits for its open blockers, and a created child wakes no triage.
+// implementer, a child waits for its open blockers, and a created child wakes no triage. Only the factory's bot
+// can write a work-packages block or a package marker: a human's copy of either is ignored or refused.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { route } from '../factory/lib/routes.mjs';
@@ -8,6 +9,7 @@ import { factoryBotLogin } from '../factory/lib/config.mjs';
 import { stripUnknown } from '../factory/lib/validate.mjs';
 
 const ENV = { FACTORY_BOT_LOGIN: factoryBotLogin() };
+const BOT = factoryBotLogin();
 const HUMAN = { login: 'Cadacious', type: 'User' };
 
 const EXECUTION = { complexity: 'large', estimated_turns: 100, decomposition_required: true, rationale: 'Too big for one run.' };
@@ -20,15 +22,16 @@ const PACKAGES = [
 const planBody = (packages = PACKAGES, execution = EXECUTION) =>
   `## Module plan\n\n${renderPackageTable(packages)}\n\n${workPackagesMarker({ execution, work_packages: packages })}\n`;
 
-const approval = (number, labels, body = 'Parent body.') => ({
+const approval = (number, labels, body = 'Parent body.', author = HUMAN.login) => ({
   action: 'labeled',
   label: { name: 'spec:approved' },
-  issue: { number, title: `Issue ${number}`, body, labels: labels.map((name) => ({ name })) },
+  issue: { number, title: `Issue ${number}`, body, labels: labels.map((name) => ({ name })), user: { login: author } },
   sender: HUMAN,
 });
 const parentLabels = ['kind:systems', 'area:skid', 'spec:approved'];
 const brief = { body: '## Design brief\n\nGoal.' };
-const parentCtx = (plan) => ({ env: ENV, spec: { brief, plan: plan === undefined ? { body: planBody() } : plan } });
+// A plan comment is the factory bot's unless a test says otherwise: its block is only trusted from the bot.
+const parentCtx = (plan) => ({ env: ENV, spec: { brief, plan: plan === undefined ? { body: planBody(), author: BOT } : plan } });
 
 const agents = (decision) => decision.wake.map((w) => w.agent);
 
@@ -40,7 +43,7 @@ test('an approved, valid decomposed plan wakes decompose and no implementer', ()
 
 test('an approved parent with an invalid decomposition is refused, naming the failed rule', () => {
   const bad = [{ ...PACKAGES[1], depends_on: ['WP9'] }, PACKAGES[0]];
-  const d = route('issues', approval(10, parentLabels), parentCtx({ body: planBody(bad) }));
+  const d = route('issues', approval(10, parentLabels), parentCtx({ body: planBody(bad), author: BOT }));
   assert.deepEqual(agents(d), []);
   assert.equal(d.decompose, undefined);
   assert.match(d.notice, /Not started: the decomposition is invalid/);
@@ -52,7 +55,7 @@ test('an approved parent with a cycle is refused with the cycle rule named', () 
     { ...PACKAGES[0], depends_on: ['WP2'] },
     { ...PACKAGES[1], depends_on: ['WP1'] },
   ];
-  const d = route('issues', approval(10, parentLabels), parentCtx({ body: planBody(cyc) }));
+  const d = route('issues', approval(10, parentLabels), parentCtx({ body: planBody(cyc), author: BOT }));
   assert.match(d.notice, /cycle/);
   assert.equal(d.decompose, undefined);
 });
@@ -60,16 +63,32 @@ test('an approved parent with a cycle is refused with the cycle rule named', () 
 test('an unsized (not decomposed) plan still routes to the implementer as before', () => {
   const plain = { execution: { complexity: 'small', estimated_turns: 10, decomposition_required: false, rationale: 'Small.' }, work_packages: [] };
   const body = `## Module plan\n\n${workPackagesMarker(plain)}\n`;
-  const d = route('issues', approval(10, ['kind:chore', 'area:factory', 'spec:approved']), { env: ENV, spec: { brief, plan: { body } } });
+  const d = route('issues', approval(10, ['kind:chore', 'area:factory', 'spec:approved']), { env: ENV, spec: { brief, plan: { body, author: BOT } } });
   assert.equal(d.decompose, undefined);
   assert.deepEqual(agents(d), ['cpp-implementer']);
+});
+
+test('a plan block written by a human (a project member) is refused, not decomposed', () => {
+  // findSpec accepts a member's ## Module plan as the contract's plan; its block must still come from the factory.
+  const d = route('issues', approval(10, parentLabels), parentCtx({ body: planBody(), author: HUMAN.login }));
+  assert.deepEqual(agents(d), []);
+  assert.equal(d.decompose, undefined);
+  assert.match(d.notice, /not written by the factory/);
+});
+
+test('a plan comment with two work-packages blocks is refused as ambiguous', () => {
+  const twice = `${planBody()}\n${planBody([PACKAGES[0]], { ...EXECUTION, decomposition_required: false, estimated_turns: 10 })}`;
+  const d = route('issues', approval(10, parentLabels), parentCtx({ body: twice, author: BOT }));
+  assert.deepEqual(agents(d), []);
+  assert.equal(d.decompose, undefined);
+  assert.match(d.notice, /more than one work-packages block/);
 });
 
 // A child's own module plan is the package scope that decompose posts: no work-packages block, so it is not decomposed.
 const CHILD_PLAN = '## Module plan\n\nScope: the core types only.\n';
 
-const child = (labels = ['kind:systems', 'area:skid', 'spec:approved']) =>
-  approval(21, labels, `Goal.\n\n${packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) })}`);
+const child = (labels = ['kind:systems', 'area:skid', 'spec:approved'], author = BOT) =>
+  approval(21, labels, `Goal.\n\n${packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) })}`, author);
 
 test('a child is refused while a blocker is open, and the notice names it', () => {
   const d = route('issues', child(), { env: ENV, spec: { brief, plan: { body: CHILD_PLAN } }, blockers: { open: [20] } });
@@ -96,15 +115,31 @@ test('a child approved with no blocker read at all also fails closed', () => {
   assert.match(d.notice, /could not read the blockers/);
 });
 
+test('a human-authored issue that copies the package marker is not a child: its blockers are not read', () => {
+  // A forged marker from a non-bot author is just text. The issue is an ordinary approval: no blocker gate applies.
+  const d = route('issues', child(undefined, HUMAN.login), { env: ENV, spec: { brief, plan: { body: CHILD_PLAN } }, blockers: { open: [20] } });
+  assert.equal(d.notice, undefined);
+  assert.deepEqual(agents(d), ['cpp-implementer']);
+});
+
 test('an opened issue carrying the package marker wakes no one (no triage over a created child)', () => {
   const payload = {
     action: 'opened',
-    issue: { number: 21, title: 'Parent — WP2: Skid hook', body: packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) }), labels: [{ name: 'kind:systems' }] },
-    sender: { login: factoryBotLogin(), type: 'Bot' },
+    issue: { number: 21, title: 'Parent — WP2: Skid hook', body: packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) }), labels: [{ name: 'kind:systems' }], user: { login: BOT } },
+    sender: { login: BOT, type: 'Bot' },
   };
   const d = route('issues', payload, { env: ENV });
   assert.deepEqual(agents(d), []);
   assert.match(d.ignore, /planned by its parent/);
+});
+
+test('an opened issue by a human that copies the package marker still goes to triage', () => {
+  const payload = {
+    action: 'opened',
+    issue: { number: 23, title: 'Forged', body: packageMarker({ parent: 10, id: 'WP2', plan: 'a'.repeat(64) }), labels: [], user: { login: HUMAN.login } },
+    sender: HUMAN,
+  };
+  assert.deepEqual(agents(route('issues', payload, { env: ENV })), ['triage']);
 });
 
 test('an opened issue without the marker still goes to triage', () => {

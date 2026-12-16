@@ -12,7 +12,7 @@ function loreRecord(assets) {
   return newRecord({ kind: 'lore', waitingFor: w.waitingFor, whoActs: w.whoActs, assets });
 }
 import { marker, withRound } from './hop.mjs';
-import { renderPackageTable, validatePlan, workPackagesMarker } from './packages.mjs';
+import { defangMarkers, renderPackageTable, validatePlan, workPackagesMarker } from './packages.mjs';
 import { escalationAllowed, reviewerEscalation } from './review-round.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
@@ -426,20 +426,23 @@ function planEffectsRaw(agent, out, ctx) {
     case 'architect': {
       // Sizing (#92): the packages and the hidden block ride in this comment, so the contract pin covers them.
       // Route re-validates from the block, so the notice here is for the human only.
+      // Model prose is defanged before the factory's own block is appended, so no text the model wrote can forge a block (#92).
       const sized = out.execution ? validatePlan(out.execution, out.work_packages) : null;
       let sizing = '';
+      let hidden = '';
       if (out.execution) {
         sizing += `\n\n**Estimate:** ${out.execution.complexity}, ${out.execution.estimated_turns} turns. ${out.execution.rationale}`;
         if (out.work_packages?.length) sizing += `\n\n### Work packages\n\n${renderPackageTable(out.work_packages)}`;
         if (sized && !sized.ok) sizing += `\n\n**Decomposition invalid:**\n\n${sized.failures.map((f) => `- \`${f.rule}\`: ${f.message}`).join('\n')}`;
-        sizing += `\n\n${workPackagesMarker({ execution: out.execution, work_packages: out.work_packages ?? [] })}`;
+        hidden = `\n\n${workPackagesMarker({ execution: out.execution, work_packages: out.work_packages ?? [] })}`;
       }
       const next = sized?.decomposed && sized.ok
         ? `review the brief and this plan. Adding \`${LABELS.specApproved}\` to this issue creates ${sized.order.length} sub-issues, one per work package, in dependency order. Editing the brief or this plan after approval stops the run.`
         : sized && !sized.ok
           ? `this decomposition is invalid, so \`${LABELS.specApproved}\` will be refused. Fix the plan by editing this comment, or re-run the architect, then re-add \`${LABELS.specApproved}\`.`
           : `review the brief and this plan, then add \`${LABELS.specApproved}\` to start cpp-implementer. Editing either after approval stops the run.`;
-      fx.push({ op: 'comment', issue: n, body: say(`## Module plan\n\n${out.module_plan_markdown}\n\n## Test plan\n\n${out.test_plan_markdown}${sizing}`, human(next)) });
+      const prose = defangMarkers(`## Module plan\n\n${out.module_plan_markdown}\n\n## Test plan\n\n${out.test_plan_markdown}${sizing}`);
+      fx.push({ op: 'comment', issue: n, body: say(`${prose}${hidden}`, human(next)) });
       fx.push({ op: 'removeLabel', issue: n, label: LABELS.needsPlan });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.specReady] });
       break;

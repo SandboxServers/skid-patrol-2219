@@ -6,8 +6,16 @@
 import { DECOMPOSITION } from './config.mjs';
 
 export const PACKAGE_ID_RE = /^WP[0-9]+$/;
-const BLOCK_RE = /<!-- skid-factory:work-packages (\{[\s\S]*?\}) -->/;
+const BLOCK_RE = /<!-- skid-factory:work-packages (\{[\s\S]*?\}) -->/g;
 const CHILD_RE = /<!-- skid-factory:package parent=(\d+) id=(WP[0-9]+) plan=([0-9a-f]{64}|none) -->/;
+
+/**
+ * Neutralise HTML comment delimiters in model-written prose before it goes into a factory comment. A model's text
+ * can then never open or close a hidden marker, so only the factory's own marker (appended last) is a real one.
+ */
+export function defangMarkers(text) {
+  return String(text ?? '').replace(/<!--/g, '&lt;!--').replace(/-->/g, '--&gt;');
+}
 
 /**
  * Check a plan's execution data and work packages against the rules in section 2 of the brief.
@@ -126,16 +134,36 @@ export function workPackagesMarker({ execution, work_packages }) {
   return `<!-- skid-factory:work-packages ${json} -->`;
 }
 
-/** Read the hidden block from a plan comment's body. Null when absent or unreadable. */
+/**
+ * Read the hidden block from a plan comment's body. Null when absent, unreadable, or more than one block is present:
+ * a comment with two blocks is ambiguous, so it is refused rather than guessed at.
+ */
 export function parseWorkPackages(text) {
-  const m = BLOCK_RE.exec(String(text ?? ''));
-  if (!m) return null;
+  const blocks = [...String(text ?? '').matchAll(BLOCK_RE)];
+  if (blocks.length !== 1) return null;
   try {
-    const v = JSON.parse(m[1]);
+    const v = JSON.parse(blocks[0][1]);
     return v && typeof v === 'object' ? { execution: v.execution, work_packages: Array.isArray(v.work_packages) ? v.work_packages : [] } : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The work-packages block of a plan comment, with its author checked. Only the factory's bot may write the block.
+ * Returns { block } (block is null when the comment has none), or { error } when the block is forged, ambiguous or unreadable.
+ * @param comment { body, author } of the plan comment
+ * @param bot the factory bot's login
+ */
+export function planBlockOf(comment, bot) {
+  const body = String(comment?.body ?? '');
+  const count = [...body.matchAll(BLOCK_RE)].length;
+  if (count === 0) return { block: null };
+  if (!bot || comment?.author !== bot) return { error: `the plan comment carries a work-packages block but was not written by the factory (author ${comment?.author ?? 'unknown'})` };
+  if (count > 1) return { error: 'the plan comment has more than one work-packages block' };
+  const block = parseWorkPackages(body);
+  if (!block) return { error: 'the work-packages block in the plan comment is unreadable' };
+  return { block };
 }
 
 /** Marker on each created child's body. */
@@ -147,4 +175,13 @@ export function packageMarker({ parent, id, plan }) {
 export function parsePackageMarker(text) {
   const m = CHILD_RE.exec(String(text ?? ''));
   return m ? { parent: Number(m[1]), id: m[2], plan: m[3] } : null;
+}
+
+/**
+ * A child's package marker, read only from an issue the factory's bot created. A human who copies the marker text
+ * into their own issue does not make it a package: null. Used by decompose (existing children), route and approval.
+ */
+export function packageMarkerOf(body, author, bot) {
+  if (!bot || author !== bot) return null;
+  return parsePackageMarker(body);
 }

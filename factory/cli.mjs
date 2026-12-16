@@ -52,7 +52,7 @@ import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended 
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { decompose, blockersOf } from './lib/decompose.mjs';
-import { parsePackageMarker } from './lib/packages.mjs';
+import { packageMarkerOf } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
 import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
@@ -293,7 +293,7 @@ async function cmdRoute(a) {
   const spec = approvalCtx ? findSpec(approvalCtx) : undefined;
   const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
   // A work package from a decomposed plan (#92) is refused while a native blocker is open. Read live, failing closed.
-  const childOfPlan = approvalCtx && parsePackageMarker(approvalCtx.body);
+  const childOfPlan = approvalCtx && packageMarkerOf(approvalCtx.body, approvalCtx.author, factoryBotLogin());
   const blockers = childOfPlan && gh ? await blockersOf(gh, payload.issue.number) : undefined;
   await closeHooks(gh, event, payload);
   if (gh) await settleSweep(gh, event, payload);

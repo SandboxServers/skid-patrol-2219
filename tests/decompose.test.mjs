@@ -222,6 +222,46 @@ test('dry run writes nothing', async () => {
   assert.equal(JSON.stringify({ issues: [...gh.store.issues], comments: [...gh.store.comments] }), before);
 });
 
+test('a human issue that copies a real child marker is not adopted: the bot still creates WP1 fresh', async () => {
+  const plan = sha256(planBody());
+  const gh = fakeGithub(parentSeed());
+  // A forged issue from a human, labelled like a systems child, carrying WP1's real marker (parent 10, the pinned plan sha).
+  gh.store.issues.set(77, {
+    number: 77, id: 1077, title: 'Forged WP1', body: `Copied.\n\n${packageMarker({ parent: 10, id: 'WP1', plan })}`,
+    labels: [{ name: 'kind:systems' }], user: HUMAN, author_association: 'NONE', state: 'open',
+  });
+  const forgedBefore = JSON.stringify(gh.store.issues.get(77));
+
+  const res = await decompose(gh, { issue: 10 });
+  assert.equal(res.ok, true, res.refused);
+  assert.equal(res.children.length, 2);
+  assert.equal(JSON.stringify(gh.store.issues.get(77)), forgedBefore, 'the forged issue is untouched');
+  assert.equal(gh.store.comments.get(77), undefined, 'no comment was written on the forged issue');
+  assert.deepEqual(gh.store.subs.get(10).includes(77), false, 'the forged issue is not linked as a sub-issue');
+  assert.equal(gh.store.writes.filter((w) => w === 'POST /issues').length, 2, 'both children are created fresh');
+});
+
+test('a plan block written by a human is refused: nothing is created', async () => {
+  // findSpec can take a member's ## Module plan; its block is only the factory's to trust.
+  const seed = parentSeed();
+  seed.comments[0].user = HUMAN;
+  const gh = fakeGithub(seed);
+  const res = await decompose(gh, { issue: 10 });
+  assert.equal(res.ok, false);
+  assert.match(res.refused, /not written by the factory/);
+  assert.equal(childrenOf(gh).length, 0);
+});
+
+test('a plan comment with two work-packages blocks is refused as ambiguous', async () => {
+  const twice = `${planBody()}\n${planBody([PACKAGES[0]])}`;
+  const seed = parentSeed({ plan: twice });
+  const gh = fakeGithub(seed);
+  const res = await decompose(gh, { issue: 10 });
+  assert.equal(res.ok, false);
+  assert.match(res.refused, /more than one work-packages block/);
+  assert.equal(childrenOf(gh).length, 0);
+});
+
 test('an edited pinned plan is refused: nothing is created', async () => {
   const seed = parentSeed();
   seed.comments[0].body = seed.comments[0].body.replace('Types compile.', 'Something else.');
