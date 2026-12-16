@@ -12,12 +12,15 @@
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs labels                        sync factory labels to the repository
+//   node factory/cli.mjs --commands                    print the subcommand names, one per line (the finalize step asks the default branch's copy)
 
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, copyFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { diagnosesOf } from './lib/fingerprint.mjs';
+import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
@@ -27,19 +30,20 @@ import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
-import { validateCapture, placeEvidenceComment } from './lib/verify.mjs';
+import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
-import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
+import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
-import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
+import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
+import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
-import { renderReport } from './lib/scorecard.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
@@ -78,7 +82,7 @@ const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wa
 // so build.failed counts as well as review.changes.
 export function dispatchPrNumber(event, payload) {
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -200,6 +204,33 @@ export async function docsFacts(gh, now = new Date()) {
   }
 }
 
+function runUrlOf() {
+  return process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+}
+
+// Live reads for a PR's external dependency and its earlier diagnoses. Only factory-signed comments count.
+async function prDependencyContext(gh, number) {
+  const issue = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+  const bot = factoryBotLogin();
+  const comments = (await gh.paged(`/repos/{repo}/issues/${number}/comments`)).map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, body: c.body ?? '' }));
+  const diagnoses = diagnosesOf(comments, bot);
+  // The newest bot record is read even when the label is gone: a person who removed the label still needs it cleared.
+  const record = latestDependencyRecord(comments, { bot });
+  return { dependency: dependencyState({ labels: issue.labels ?? [], comments, bot }), record, diagnoses, changedShas: await prFileShas(gh, number) };
+}
+
+// One "Same failure" comment per fingerprint, edited in place with the count of repeats.
+async function sameFailureComment(gh, issue, sf) {
+  const bot = factoryBotLogin();
+  const tag = `<!-- skid-factory:same-failure fp=${sf.fingerprint} -->`;
+  const existing = (await gh.paged(`/repos/{repo}/issues/${issue}/comments`)).find((c) => c.user?.login === bot && (c.body ?? '').includes(tag));
+  const seen = existing ? Number((existing.body.match(/seen (\d+) times/) ?? [0, 1])[1]) + 1 : 2;
+  const link = `https://github.com/${process.env.GITHUB_REPOSITORY ?? ''}/issues/${issue}#issuecomment-${sf.diagnosis.commentId}`;
+  const body = `Same failure as [the earlier diagnosis](${link}) (seen ${seen} times, latest at ${String(sf.head ?? '').slice(0, 12)}). No build doctor run: nothing that matters has changed.\n\n${tag}`;
+  summary(`Same failure as diagnosis ${sf.diagnosis.commentId} on #${issue}; no build doctor run.`);
+  await execute(gh, [existing ? { op: 'updateComment', id: existing.id, body } : { op: 'comment', issue, body }]);
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
@@ -219,7 +250,7 @@ async function cmdRoute(a) {
   const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
-  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
+  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
   // verify is skipped for docs-only or story-only changes, and for pull requests that close no pinned issue.
   const pinned = event === 'repository_dispatch' && payload.action === 'verify.requested' && gh && Number.isInteger(payload.client_payload?.pr)
@@ -235,9 +266,30 @@ async function cmdRoute(a) {
   const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
   // The docs batch's facts are read only when a docs decision can follow (see needsDocsFacts); offline, none are read.
   const docs = gh && needsDocsFacts(event, payload) ? await docsFacts(gh) : undefined;
-  const decision = route(event, payload, { files, pr, spec, pinned, amend, nits, docs });
+  // A PR's dependency and earlier diagnoses are read live only where a route can act on them.
+  const depPr = event === 'pull_request' && ['unlabeled', 'closed'].includes(payload.action) ? prNumber
+    : (event === 'repository_dispatch' && ['build.failed', 'dependency.cleared'].includes(payload.action) ? dispatchPr : undefined);
+  const depCtx = depPr && gh ? await prDependencyContext(gh, depPr) : {};
+  const decision = route(event, payload, { files, pr, spec, pinned, amend, nits, docs, ...depCtx });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
+  if (decision.clearDependency && gh) {
+    const d = decision.clearDependency;
+    // The live wait when the label is still on; otherwise the newest bot record (a label removed by a person).
+    const rec = depCtx.record;
+    const state = depCtx.dependency?.set ? depCtx.dependency : { set: false, generic: false, kind: rec?.kind ?? 'lore', waitingFor: rec?.waiting_for ?? '', whoActs: rec?.who_acts ?? '', assets: rec?.assets ?? [], revision: rec?.revision ?? null, commentId: rec?.status === 'waiting' ? rec.commentId : null, head: rec?.head ?? null, setAt: rec?.set_at ?? null };
+    // A person's removal leaves factory/unreal pending until a Factory CI run on this commit reports. A probe clear
+    // needs no re-run: the run that probed it runs the integrated checks and reports them itself.
+    const note = d.pendingDescription
+      ? `Dependency cleared: ${d.reason}. Re-run Factory CI on this commit to run the integrated checks; \`factory/unreal\` stays pending until it does.`
+      : `Dependency cleared: ${d.reason}. The integrated checks ran in the Factory CI run that found it clear.`;
+    await execute(gh, clearDependencyEffects({ issue: d.issue, state, note, headSha: d.headSha, runUrl: runUrlOf(), pendingDescription: d.pendingDescription ?? null }));
+  }
+  if (decision.unrealStatus && gh) {
+    const fx = unrealStatusFor({ ...decision.unrealStatus, runUrl: runUrlOf() });
+    if (fx) await execute(gh, [fx]);
+  }
+  if (decision.sameFailure && gh && threadNumber) await sameFailureComment(gh, threadNumber, decision.sameFailure);
 
   if (decision.gateViolation) {
     summary(`Gate violation: ${decision.gateViolation}`);
@@ -484,7 +536,8 @@ export function telemetry({ agent, w, model, effort, started, stdout, outcome, m
   };
 }
 
-async function cmdRun(a) {
+/** `gh` may be injected (tests); otherwise the job's own client is used. */
+export async function cmdRun(a, { gh: given } = {}) {
   const started = Date.now();
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -498,8 +551,14 @@ async function cmdRun(a) {
   // and is filled in once the contract is resolved.
   writeFileSync(join(outDir, 'wake.json'), JSON.stringify(wakeRecord(w, { agent, round: w.round ?? 0 }), null, 2));
   writeFileSync(join(outDir, 'pins.json'), '{}\n');
+  // How long this job waited for a runner, looked up once now that the job is running. Best effort: null if unknown.
+  const queued = await queuedFor({ runId: a.offline === true ? undefined : process.env.GITHUB_RUN_ID, agent, gh: a.offline === true ? null : (given ?? tryClient()) });
+  // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
+  // apply adds what the change touched.
+  let work = null;
   const record = (outcome, modelCalls, stdout) => {
-    const t = telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) });
+    const t = { ...telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) }), queued_s: queued };
+    if (work) t.work = work;
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
     summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
   };
@@ -522,7 +581,7 @@ async function cmdRun(a) {
   let contextRole = 'subject';
   let gh = null;
   if (a.offline !== true) {
-    gh = client();
+    gh = given ?? client();
     if (w.subject?.type === 'issue') {
       try { context = await issueContext(gh, w.subject.number, { related: agent === 'triage' }); }
       catch (e) {
@@ -554,6 +613,7 @@ async function cmdRun(a) {
     contract = r;
   }
   writeFileSync(join(outDir, 'pins.json'), JSON.stringify(pinsRecord(contract), null, 2));
+  if (IMPLEMENTERS.includes(agent)) work = { criteria: contract?.brief ? parseCriteria(contract.brief.body ?? '').length : null, review_round: w.round ?? 0 };
 
   if (agent === 'verify') {
     // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
@@ -614,7 +674,10 @@ async function cmdRun(a) {
     amendments = { pinned: false, list: found.amendments.map(({ id, author, body }) => ({ id, author, body })) };
     summary(`${found.amendments.length} amendment(s) to fold in; ${found.ignored.length} ignored.`);
   }
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads });
+  // Reviewers and the test-engineer are told a known external wait (and not to report it as a defect).
+  const dependency = (agent === 'code-reviewer' || agent === 'test-engineer') && gh && w.subject?.number
+    ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -770,16 +833,35 @@ async function threadsAfter(gh, subject) {
 
 /** `scorecard --pr N | --issue N` publishes one card's roll-up now (it happens on close anyway); `scorecard report [--limit N] [--json]` adds them up for a retro. */
 async function cmdScorecard(a) {
+  if (a._[1] === 'report') return cmdReport(a);
   const gh = client();
-  if (a._[1] === 'report') {
-    const agg = aggregate(await collect(gh, { limit: a.limit === undefined ? 100 : Number(a.limit) }));
-    console.log(a.json ? JSON.stringify(agg, null, 2) : renderReport(agg));
-    return;
-  }
   const n = Number(a.pr ?? a.issue);
   if (!n) throw new Error('usage: scorecard --pr <n> | --issue <n> | report');
   const body = await finalizeCard(gh, { type: a.pr ? 'pr' : 'issue', number: n });
   console.log(body ?? `#${n} has no scorecard yet`);
+}
+
+/**
+ * `scorecard report`: the roll-up for a retro. With no output flag it prints to stdout (markdown, or JSON with --json).
+ * `--summary` appends the markdown to the workflow summary; `--out <dir>` writes factory-metrics.md and
+ * factory-metrics.json there; `--load <path>` reads the runner's load CSV. A missing input is reported in the
+ * output and never fails the report.
+ */
+async function cmdReport(a) {
+  if (a.out === true) throw new Error('usage: scorecard report --out <dir>');
+  if (a.load === true) throw new Error('usage: scorecard report --load <path>');
+  const gh = client();
+  const items = await collect(gh, { limit: a.limit === undefined ? 100 : Number(a.limit) });
+  const outputs = reportOutputs(items, { load: readLoad(loadPath(a.load)) });
+  const writing = a.out !== undefined || a.summary === true;
+  if (a.out !== undefined) {
+    const written = writeReportFiles(String(a.out), outputs, { root: ROOT, isIgnored: ignoredIn(ROOT) });
+    console.log(`wrote ${written.join(' and ')}`);
+  }
+  if (a.summary === true) {
+    if (!appendSummary(outputs.md)) console.log('GITHUB_STEP_SUMMARY is not set: nothing appended to the workflow summary');
+  }
+  if (!writing) console.log(a.json ? outputs.json : outputs.md);
 }
 
 /**
@@ -806,11 +888,52 @@ function mergeRunJson(outDir, fields) {
   } catch (e) { console.error(`run.json not updated: ${e.message}`); }
 }
 
-/** execute, but a failure part-way records in run.json which writes had already reached GitHub. */
-async function executeRecording(gh, effects, outDir) {
+/**
+ * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
+ * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
+ */
+async function executeRecording(gh, effects, outDir, subject) {
   const landed = [];
-  try { return await execute(gh, effects, { onEffect: (e) => landed.push(e.op) }); }
-  catch (e) { mergeRunJson(outDir, { landed }); throw e; }
+  try {
+    const out = await execute(gh, effects, { onEffect: (e) => landed.push(e.op) });
+    // A pull request opened already awaiting Lore gets its dependency comment now that its number exists.
+    for (const e of effects) {
+      if (e.op !== 'createPr' || !e.dependency || !e.result?.number) continue;
+      const existing = await prDependencyContext(gh, e.result.number);
+      await execute(gh, setDependencyEffects({ issue: e.result.number, record: e.dependency, existingCommentId: existing.dependency.commentId ?? null, headSha: e.result.head?.sha ?? null, runUrl: runUrlOf() }));
+    }
+    mergeRunJson(outDir, appliedFields(effects, landed, false));
+    return out;
+  } catch (e) {
+    mergeRunJson(outDir, { landed, ...appliedFields(effects, landed, true) });
+    await scorecard(gh, subject, outDir);
+    throw e;
+  }
+}
+
+/** A client, or null when no token is set: for best-effort reads that can do without one. */
+const tryClient = () => { try { return client(); } catch { return null; } };
+
+/**
+ * What an implementer's change did, added to its run's work package: the modules and files added (against main),
+ * and whether it finished with no human step (see finishedUnattended: pushed, ready, and no Lore assets for a human to submit). Best effort: a git read
+ * that fails leaves those figures null, and nothing here fails the job.
+ */
+export function recordPackage(outDir, pushedSha, result) {
+  const f = join(outDir, 'run.json');
+  try {
+    if (!existsSync(f)) return;
+    const t = readJson(f);
+    const figures = { unattended: finishedUnattended(pushedSha, result), modules: null, files_added: null };
+    if (!pushedSha) { figures.modules = []; figures.files_added = 0; }
+    else {
+      try {
+        figures.modules = modulesOf(changedVsMain(pushedSha));
+        figures.files_added = git(['diff', '--name-only', '--no-renames', '--diff-filter=A', `refs/remotes/origin/main...${pushedSha}`]).split('\n').filter(Boolean).length;
+      } catch (e) { console.error(`work package files not read: ${e.message}`); }
+    }
+    writeFileSync(f, JSON.stringify({ ...t, work: { ...(t.work ?? {}), ...figures } }, null, 2));
+  } catch (e) { console.error(`work package not recorded: ${e.message}`); }
 }
 
 /** The reviewers whose findings can be non-blocking nits for the bulk-fix issue. */
@@ -828,7 +951,7 @@ function recordFindings(outDir, agent, result) {
   writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
 }
 
-async function cmdApply(a) {
+export async function cmdApply(a, { gh: given } = {}) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
   const resultPath = String(a.result ?? 'result.json');
@@ -841,8 +964,9 @@ async function cmdApply(a) {
   if (!existsSync(resultPath) && existsSync(stopFile)) {
     const effects = useStartComment(stopEffects(agent, readJson(stopFile), ctxBase), w.start, w.subject?.number, agent, runUrl);
     if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-    const gh0 = client();
+    const gh0 = given ?? client();
     await execute(gh0, effects);
+    mergeRunJson(outDir, { disposition: 'none' });   // stopped before a result: nothing was published
     await scorecard(gh0, w.subject, outDir);
     summary(`${agent} was stopped before starting; said why on the thread`);
     return;
@@ -865,11 +989,11 @@ async function cmdApply(a) {
     console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
     return;
   }
-  const gh = client();
+  const gh = given ?? client();
   const stale = await staleReason(gh, w.subject, pushed?.sha);
   if (stale) {
     summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
-    mergeRunJson(outDir, { dropped: stale });
+    mergeRunJson(outDir, droppedFields(stale));
     if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(agent, `result dropped: ${stale}`, runUrl) }]);
     await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
@@ -879,10 +1003,13 @@ async function cmdApply(a) {
   const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
   // The docs batch opens its pull request only when none is open: read that now, unknown means refuse (see planEffects).
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr });
+  // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
+  const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
-  await executeRecording(gh, effects, outDir);
+  await executeRecording(gh, effects, outDir, w.subject);
+  if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
@@ -917,7 +1044,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
     const stale = await staleReason(gh, w.subject);
     if (stale) {
       summary(`Not applying verify's result: ${stale}. The new head gets its own run.`);
-      mergeRunJson(outDir, { dropped: stale });
+      mergeRunJson(outDir, droppedFields(stale));
       if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody('verify', `result dropped: ${stale}`, runUrl) }]);
       await scorecard(gh, w.subject, outDir);
       return;
@@ -939,7 +1066,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
   const existing = dry ? null : await evidenceCommentOf(gh, n);
   const effects = placeEvidenceComment(planned, { startId: w.start, existingId: existing?.id, number: n, agent: 'verify', runUrl });
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-  await executeRecording(gh, effects, outDir);
+  await executeRecording(gh, effects, outDir, w.subject);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
   await scorecard(gh, w.subject, outDir);
 }
@@ -1107,6 +1234,46 @@ function cmdScope(a) {
   const runtime = files.length === 0 || files.some((f) => PERF_PATHS.some((re) => re.test(f)) || /^Content\//.test(f));
   setOutput('runtime', String(runtime));
   console.log(`scope: ${files.length} changed file(s); runtime=${runtime}`);
+}
+
+/**
+ * `dependency-probe --pr N`: the read-only check the unreal job runs before it compiles. It reads the PR's
+ * dependency (labels and bot comments), its changed files, lore-manifest.json and the CI Lore workspace
+ * (SKID_LORE_WORKSPACE). It writes no labels, comments or statuses; the dispatch job records a clear.
+ * Outputs: `waiting` (skip the integrated checks), `cleared` (the wait clears now), `reason`, `waiting_for`.
+ * SKID_LORE_REVISIONS (comma-separated) lists the revisions the workspace reports present. Without it the
+ * revision check fails closed: a Lore wait then clears only by a person removing the label (open question 5, #63).
+ */
+async function cmdDependencyProbe(a) {
+  const number = Number(a.pr ?? process.env.PR_NUMBER);
+  const out = (waiting, cleared, reason, waitingFor = '') => {
+    const clean = (s) => String(s ?? '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+    setOutput('waiting', String(waiting));
+    setOutput('cleared', String(cleared));
+    setOutput('reason', clean(reason));
+    setOutput('waiting_for', clean(waitingFor));
+    console.log(`dependency: ${cleared ? 'cleared' : waiting ? 'waiting' : 'none'}${reason ? `: ${reason}` : ''}`);
+  };
+  if (!Number.isInteger(number)) return out(false, false, 'no pull request');
+  const gh = client();
+  const { dependency: dep, changedShas } = await prDependencyContext(gh, number);
+  if (!dep.set) return out(false, false, 'no dependency is set');
+  const changedPaths = changedShas.map((f) => f.path);
+  const stale = staleNote(dep, changedPaths);
+  if (stale) return out(false, true, stale);
+  if (dep.generic) return out(true, false, 'a label with no dependency record; a person removes it to clear', dep.waitingFor);
+  const manifestPath = join(ROOT, 'lore-manifest.json');
+  const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : null;
+  const workspace = process.env.SKID_LORE_WORKSPACE ? String(process.env.SKID_LORE_WORKSPACE) : '';
+  const present = new Set(String(process.env.SKID_LORE_REVISIONS ?? '').split(',').map((s) => s.trim()).filter(Boolean));
+  const probe = probeLore({
+    manifest,
+    changedPaths,
+    readFile: (p) => (workspace && existsSync(join(workspace, p)) ? readFileSync(join(workspace, p)) : null),
+    sha256: (bytes) => createHash('sha256').update(bytes).digest('hex'),
+    revisionPresent: (r) => present.has(r),
+  });
+  return out(!probe.clear, probe.clear, probe.reason, dep.waitingFor);
 }
 
 async function cmdLabels() {
@@ -1302,10 +1469,11 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
+  if (a.commands === true) { process.stdout.write(`${Object.keys(COMMANDS).join('\n')}\n`); process.exit(0); }
   const cmd = COMMANDS[a._[0]];
   if (!cmd) { console.error(`usage: factory/cli.mjs <${Object.keys(COMMANDS).join('|')}>`); process.exit(64); }
   Promise.resolve(cmd(a)).catch((e) => { console.error(e.message); process.exit(1); });

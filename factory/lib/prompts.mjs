@@ -65,7 +65,7 @@ const TASK = {
   'spec-writer': (s) => `Write the design brief for ${subjectLine(s)}. Read it with \`gh issue view ${s.number} --comments\`.`,
   'architect': (s) => `Plan modules and tests for ${subjectLine(s)}. The approved brief is in its comments: \`gh issue view ${s.number} --comments\`.`,
   'review-fixer': (s, d) => fixReview(s, d),
-  'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push.`),
+  'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push. If a workflow you change calls a \`factory/cli.mjs\` subcommand this PR adds, put the line \`New CLI subcommands: <name>\` in the PR body; Factory CI fails the PR without it.`),
   'content-builder': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Build the content for ${subjectLine(s)}. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'story-writer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Write the scenes for ${subjectLine(s)} with the write-scene skill. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'test-engineer': (s) => `Add Unreal Automation tests for ${subjectLine(s)}. You are on its branch. Commit the tests; do not push.`,
@@ -185,7 +185,7 @@ export function issueBlock(c, { nonce = randomBytes(6).toString('hex'), projectO
  * `threads` is the pull request's review threads, given only for pull request subjects (reviewers and fixers
  * on a PR). Reviewers are told to close their own; fixers to answer.
  */
-export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads }) {
+export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads, dependency }) {
   const task = TASK[agent];
   if (!task) throw new Error(`no prompt for agent ${agent}`);
   const block = context ? issueBlock(context, { projectOnly, nonce, contract, amendments }) : '';
@@ -194,6 +194,10 @@ export function buildPrompt(agent, { subject, hop, event, data, context, contrac
     `Factory event: ${event}. You are step ${hop} of at most 5 before a human must act.`,
     task(subject, data),
     // Pass 4's fifth check, only when the route says the docs hint applies to this pull request (see docsHintApplies).
+    // Known state, not a defect: the integrated checks wait on a dependency; the reviewers still review the diff.
+    (agent === 'code-reviewer' || agent === 'test-engineer') && dependency?.set
+      ? `Known state: integrated checks are waiting on ${dependency.waitingFor}; do not report that as a defect. Review the diff as usual.`
+      : '',
     agent === 'code-reviewer' && data?.docsHint === true
       ? 'The docs hint applies to this pull request: make the fifth check of pass 4. Return at most one comment tagged `docs-hint`, naming a doc this change makes stale. A docs hint never blocks.'
       : '',
