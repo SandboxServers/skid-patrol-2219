@@ -61,14 +61,26 @@ public:
 	virtual void OnPossess(APawn* InPawn) override;
 	virtual void OnUnPossess() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void BeginPlay() override;
 	virtual void PlayerTick(float DeltaTime) override;
 
-	/** Binds the eight skid actions to an input component. Idempotent for the same component. */
+	/** Binds the skid actions and the scene actions to an input component. Idempotent for the same component. */
 	void BindSkidActions(UEnhancedInputComponent* EnhancedInput);
 
 	void OnResetPressed();
 	void OnQuitPressed();
 	void OnToggleSchemePressed();
+
+	/** Advance and Skip. Routed to the game mode's scene flow; a no-op when no scene is active. Ignored while unfocused. */
+	void OnAdvancePressed();
+	void OnSkipPressed();
+
+	/**
+	 * Window focus. Losing focus drops held input at once and ignores scene input until focus returns, so a mashed key
+	 * held through a focus change cannot stick. Called by the activation delegate, and directly by tests.
+	 */
+	void SetWindowFocused(bool bFocused);
+	bool IsWindowFocused() const { return bWindowFocused; }
 
 	/** Binds the game mode's intercept run to the possessed skid, if there is one. Safe to call repeatedly. */
 	void AttachInterceptRun();
@@ -121,6 +133,8 @@ public:
 
 	/** Nine actions: the eight movement, reset, quit and scheme actions, plus fire. */
 	TArray<UInputAction*> GetSkidActions() const;
+	/** The two scene actions, Advance and Skip. Kept apart from GetSkidActions. */
+	TArray<UInputAction*> GetSceneActions() const;
 	UInputAction* GetFireAction() const { return FireAction; }
 	/** The gun on the possessed skid, or null before possession. */
 	USkidCombatComponent* GetCombat() const;
@@ -147,6 +161,11 @@ private:
 	void EnsureCombatRig(ASkidPawn* Skid);
 	/** Registers the game mode's practice drone with the gun. Cheap and repeatable. */
 	void EnsureDroneRegistered();
+	/** Retry: through the game mode when there is a run (it ends any scene first), otherwise the practice reset. */
+	void RetryRun();
+	/** True while the game mode holds the run for a scene. */
+	bool IsRunHeld() const;
+	void HandleActivationChanged(bool bActive);
 
 	float ReadAxis(const UInputAction* Action) const;
 	FVector2D ReadAxis2D(const UInputAction* Action) const;
@@ -170,6 +189,10 @@ private:
 	TObjectPtr<UInputAction> ToggleSchemeAction;
 	UPROPERTY(Transient)
 	TObjectPtr<UInputAction> FireAction;
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> AdvanceAction;
+	UPROPERTY(Transient)
+	TObjectPtr<UInputAction> SkipAction;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UInputMappingContext> ClassicContext;
@@ -194,6 +217,10 @@ private:
 
 	/** Set when the intercept run ends. Input is zeroed until the run restarts. */
 	bool bGameplayInputLocked = false;
+
+	/** False while the window is unfocused. Gameplay input is zeroed and scene input is ignored. */
+	bool bWindowFocused = true;
+	FDelegateHandle ActivationHandle;
 	FScriptedInputSource ScriptedSource;
 	/** Fire was held on the last scripted tick. A rising edge latches one fire tap, as the device action does. */
 	bool bScriptedFirePrev = false;
