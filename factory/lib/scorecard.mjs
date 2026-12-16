@@ -11,6 +11,8 @@ import { runnerHealth } from './infra.mjs';
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
 const REPAIR_EVENT_RE = /(^|\.)factory\.reconcile$/;
+/** The review modes a reviewer run can record (run.json review_mode). Anything else is not recorded. */
+export const REVIEW_MODES = ['full', 'incremental'];
 const MAX_RUNS = 100;
 /** Review threads kept per ledger: a thread is a short record, so this bounds the card well under MAX_BODY. */
 export const MAX_THREADS = 150;
@@ -50,6 +52,14 @@ export function runEntry(t) {
     entry.slot = t.infra?.slot ?? t.slot ?? null;
   }
   if (t.work != null) entry.work = t.work;
+  // A reviewer's review mode (#122): full or incremental, the escalation triggers when the decision ran (else null), and
+  // the files an incremental round covered. Triggers are stored by name; the detail stays in run.json.
+  if (REVIEW_MODES.includes(t.review_mode)) {
+    entry.review_mode = t.review_mode;
+    if (Array.isArray(t.review_triggers)) entry.review_triggers = t.review_triggers.map((x) => (typeof x === 'string' ? x : x?.trigger)).filter(Boolean);
+    else entry.review_triggers = null;
+    if (t.review_mode === 'incremental' && Array.isArray(t.review_changed)) entry.review_files = t.review_changed.length;
+  }
   // A run woken by factory.reconcile is a repair, not first-time work: tagged, so the roll-up can say what repairs cost.
   if (REPAIR_EVENT_RE.test(entry.event ?? '')) entry.repair = true;
   return entry;
@@ -114,7 +124,7 @@ export function addThreadEvents(ledger, events = []) {
   const threads = [...(ledger.threads ?? [])];
   for (const e of events) {
     const i = threads.findIndex((t) => t.id === e.id);
-    if (e.type === 'opened' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: e.round ?? 0, resolved: null, reopened: Boolean(e.reopened) });
+    if (e.type === 'opened' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: e.round ?? 0, resolved: null, reopened: Boolean(e.reopened), path: e.path ?? null, fingerprint: e.fingerprint ?? null, mode: e.mode ?? null });
     else if (e.type === 'resolved' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: null, resolved: e.round ?? 0, reopened: false });
     else if (e.type === 'resolved' && threads[i].resolved == null) threads[i] = { ...threads[i], resolved: e.round ?? 0 };
   }

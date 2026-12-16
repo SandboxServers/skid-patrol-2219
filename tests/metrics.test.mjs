@@ -60,12 +60,12 @@ test('#56 has three code-reviewer reviews; two were followed by a fix round befo
   assert.deepEqual(verdicts.map((v) => v.blocked), [true, true, false]);
 });
 
-test('the fixtures carry no blocking-finding counts, so findings per review has no data, and repeated-finding waits for #50', () => {
+test('the fixtures carry no blocking-finding counts, so findings per review has no data; repeated findings have no thread identity, so they are 0/0 and never a rate', () => {
   const m = lifecycle(ITEMS);
   assert.equal(m.reviews.findings_per_review.d, 0);
   assert.equal(m.reviews.findings_per_review.mean, null);
-  assert.equal(m.repeated_finding.n, null);
-  assert.match(m.repeated_finding.note, /#50/);
+  assert.deepEqual(m.repeated_finding, { n: 0, d: 0, pct: null, by_mode: { full: { n: 0, d: 0, pct: null }, incremental: { n: 0, d: 0, pct: null } } });
+  assert.doesNotMatch(renderMetrics(m), /#50/);
 });
 
 test('the PR has three bot commits and no human interventions; #43 and #56 are the approval and merge gates', () => {

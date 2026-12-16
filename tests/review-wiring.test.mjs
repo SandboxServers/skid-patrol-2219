@@ -288,12 +288,12 @@ const CHECKS_RED = checks([{ context: 'SkidPatrol.Skid tests', state: 'failure' 
 const planOn = (gh, extra = {}) => reviewRoundPlan({ gh, pr: PR, head: HEAD_B, pins: PINS, bot: BOT, enabled: true, nonce: 'abc123def456', ...extra });
 const DOC_CHANGE = [BASE[0], file('docs/factory.md', '+new line', '+another line', '+and one more'), BASE[2]];
 
-test('reviewRoundPlan, switch off: no GitHub call, no package, no review fields', async () => {
+test('reviewRoundPlan, switch off: no GitHub call, no package; the review is recorded as full with no triggers (the decision never ran)', async () => {
   const gh = fakeGh({});
   const p = await reviewRoundPlan({ gh, pr: PR, head: HEAD_B, pins: PINS, bot: BOT, enabled: false });
   assert.equal(gh.calls.length, 0);
   assert.equal(p.incremental, undefined);
-  assert.equal(p.review, null);
+  assert.deepEqual(p.review, { review_mode: 'full', review_triggers: null, review_changed: null, review_audit: null });
 });
 
 test('reviewRoundPlan, switch on and incremental: the package carries the previous review, the changed files, the failing checks and the open threads', async () => {

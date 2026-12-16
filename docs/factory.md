@@ -134,7 +134,7 @@ A finding is a conversation on its line, not a line in the review body. The logi
 
 Issue #122. Later review rounds on a PR should see what changed since the last review, not the whole PR. The rules are in `factory/lib/review-round.mjs`; the thresholds, boundary paths and switches are in `factory/lib/config.mjs`.
 
-**Status: part 2a-ii wired (#122); part 2b pending.** Part 1 defined the record, the digests, the triggers, the escalation cap, the audit sample and the package. Part 2a-ii wires them into the runtime, in two places:
+**Status: part 2a-ii and part 2b wired (#122).** Part 1 defined the record, the digests, the triggers, the escalation cap, the audit sample and the package. Part 2a-ii wires them into the runtime, in two places:
 
 - `cmdRun` plans a code-reviewer round when the switch is on. `INCREMENTAL_REVIEW_ENABLED` is the default, and `--incremental true|false` overrides it per run. With the switch on, the run reads the PR's bot record, its threads, its files, the record's ancestry and the head's failing checks, then decides full or incremental. The failing checks are the commit statuses in `failure` or `error` and the completed check runs whose conclusion is not `success`, `neutral` or `skipped`. A list GitHub truncates at 100 makes the round full. An incremental round's prompt carries the package (below). `run.json` gets `review_mode`, `review_triggers`, `review_changed` (the changed paths) and `review_audit`. A failed plan logs a notice and runs the round in full. With the switch off, `cmdRun` makes no review reads and the prompt is unchanged.
 - `cmdApply` writes the record after each full code-reviewer review: one bot-authored hidden comment, edited in place on later rounds. This write is **not** behind the switch, so with the switch off a full review still adds or edits that one bot comment. Records carry `thread: null`, because thread ids only exist after the threads are created. An incremental round does not rewrite the record; the record stays the last full review's. The write runs after the review's own effects and is **best-effort**: a failed write is logged (`round record not written`) and the apply carries on to its thread events, verify and summary. The cost of a missing record is one full round, because the next round then has no valid record to build on.
@@ -142,11 +142,11 @@ Issue #122. Later review rounds on a PR should see what changed since the last r
 
 `INCREMENTAL_REVIEW_ENABLED` stays `false` in this change, so runtime review rounds are still full until the switch is turned on separately.
 
-Not wired yet (part 2b):
+Part 2b:
 
-- Threads are not closed on an incremental round.
-- The `needs_full_review` hop is not sent; `reviewerEscalation` and `escalationAllowed` exist and are tested only.
-- The scorecard has no incremental rows yet: `review_mode`, escalation by trigger, cost and time-to-acceptance replace the `repeated_finding` placeholder.
+- **Threads.** On an incremental round the reviewer closes only the threads it opened, and only where the thread's file is in the changed set (path level, not line level). Other threads keep their status. Open blocking threads still hold the verdict and the status, and an incremental clean result does not clear unchecked threads. The thread note says how many were left as they were.
+- **`needs_full_review` hop.** A reviewer's `needs_full_review` on an incremental round sends a `review.rerun` dispatch to the same PR at the same head. The dispatch carries the reviewer's hop, so the full review runs at hop + 1 on the same round, within `MAX_HOPS`. The reason (at most 300 characters) is recorded as the `reviewer-request` trigger in `run.json` and named in the start comment. The status is pending while the full review runs and does not dismiss reviews or start a fix round. If the cap is reached the request is refused: the status fails and a person is asked to review in full. A blocking verdict still keeps its fix step. `routes.mjs` ignores the dispatch for a fork, closed PR, or a head that has moved.
+- **Metrics.** The scorecard report (see "Review metrics" under Scorecards) shows the review-mode split, escalation by trigger, review cost by mode, and time to acceptance. The repeated-findings row replaces the old "needs #50" placeholder.
 
 **The record.** Each review round leaves a hidden marker, `<!-- skid-factory:review-round v=1 data=<base64url JSON> -->`, in the factory bot's review comment. Only comments by the factory bot count. Another author's marker (a forged one, or one quoted by a human) is ignored. A bot marker that does not parse, or names another PR, is untrusted if it is newer than the newest valid record, and that forces a full review. A record over 50,000 characters is not written, which also forces a full review. The record holds:
 
@@ -170,11 +170,11 @@ Not wired yet (part 2b):
 | `boundary` | A path changed since the baseline matches `REVIEW_BOUNDARY_PATHS`: `.github/**`, `factory/lib/routes.mjs`, `factory/lib/effects.mjs`, `factory/lib/actions.mjs`, `factory/lib/policy.mjs`, `factory/cli.mjs`, `factory/schemas/**`, `plugins/skid-factory/agents/**`, `plugins/skid-factory/hooks/**`, `.claude/**`, `scripts/setup/**`, `.mcp.json`, `package.json`. |
 | `new-module` | A changed path is in a module or content folder the record's `areas` does not have. |
 | `size` | Since the last full review the change is over 300 lines, over 10 files, or over half the baseline's lines. |
-| `reviewer-request` | An incremental round's reviewer returned `needs_full_review` (at most 300 characters). Part 2 sends this as a hop. |
+| `reviewer-request` | An incremental round's reviewer returned `needs_full_review` (at most 300 characters). It sends a `review.rerun` hop (see Part 2b). |
 
 **Thresholds and switches.** `INCREMENTAL_THRESHOLDS` is `{ lines: 300, files: 10, baselinePercent: 0.5 }`. These are starting values, not tuned; the report will show whether they hold. `INCREMENTAL_REVIEW_ENABLED` is the rollout switch. `INCREMENTAL_AUDIT_RATE` (0 for now) is the share of incremental rounds that also get a shadow full review, so missed findings can be counted. The sample is deterministic per PR and head.
 
-**Escalation.** An escalation costs one hop like any other agent step. `escalationAllowed(incomingHop)` is true only while the next hop fits `MAX_HOPS` (5), so a chain cannot run past five hops because of escalations.
+**Escalation.** An escalation costs one hop like any other agent step. `escalationAllowed(incomingHop)` is true only while the next hop fits `MAX_HOPS` (5), so a chain cannot run past five hops because of escalations. The same cap applies to the `review.rerun` hop.
 
 **The package.** An incremental round's prompt has these sections, each fenced with a random nonce tag, so issue or PR text cannot close one: the previous review (at most 30 comments, each capped at 1,500 characters, with "N more not shown"), the carried contract rules (at most 40), the requirements, the changed files' diffs, the failing test names (at most 40), and the open threads with their ids. The changed-file diffs are not capped, so a very large change is caught by the `size` trigger before it gets here.
 
@@ -352,6 +352,8 @@ Agent checkouts use the head SHA the event named, not whatever the branch points
 
 An implementer that reports `ready` but pushed no commits gets a "Blocked" comment and `blocker`, not an empty pull request. Re-adding `spec:approved` retries the run and clears `blocker`.
 
+**Closing lines.** The pull request body ends with `Closes #n` unless the implementer sets `closes: false` (its brief covers only a part, for example "part 1 only"). Then the body ends with `Refs #n`, any closing keyword for `#n` in the body text is rewritten to `Refs #n` (with a comment on the issue saying so), and merging leaves the issue open. On a fix round that states `closes`, the factory re-reads the live body and, through `updatePrBody`, rewrites only the closing line for that issue if it would change; human text in the body is kept. `updatePrBody` never edits a pull request whose head is not a `factory/` branch.
+
 ## Schema rollout
 
 `apply` and `push` validate with the default branch's schema, which may be older than the agent that ran. Fields the schema doesn't know are stripped, with a warning naming them, before validation, so a new optional field can ship with the agent before every consumer knows it. Ship consumer support first when a field matters to `apply`; required fields still fail validation. Each run records the SHA-256 of the schema it used (`schema_sha` in `run.json`).
@@ -391,6 +393,16 @@ With no output flag the markdown goes to stdout. A missing input (no GitHub acce
 Rates in the report show their sample sizes (`n/d`). The runner-load section is descriptive only: it recommends nothing.
 
 **Load file contract.** One row per sample, with a header line. Headers are matched case-insensitively, and `-` or spaces read as `_`. Required: a time column (`time`, `timestamp`, `datetime`, `date_time`, `ts` or `at`, parsed with JavaScript's `Date.parse`; write an explicit zone such as `Z` or `+00:00`, because a time with no zone is read as the host's local time), active jobs (`active_jobs`, `active`, `jobs`, and a few variants) as a whole number, and free RAM (`free_ram_gb`, `ram_gb`, `free_ram_mb`, `ram_mb`, and variants). A RAM column whose name ends in `_mb` is divided by 1024; a bare `ram` is read as GB. CPU and GPU percentages (`cpu`, `cpu_pct`, `gpu`, `gpu_pct`, and variants) are optional. A row with a fractional or negative job count, an unreadable time, a non-numeric value or the wrong number of cells is skipped and counted in the report. A missing file, an empty file, or a file missing a required column renders as one line in the Runner load section, naming the cause. The factory does not collect this file; it is written by the runner host.
+
+**Review metrics.** Each reviewer run in the ledger records `review_mode` (`full` or `incremental`), the `review_triggers` that decided it (names, or null when the switch is off or the mode was not decided), and for an incremental run the changed files (`review_files`). The report splits by mode:
+
+- **Review cost.** Estimated cost, model calls and wall time per review, by mode, and the review cost per merged PR.
+- **Repeated findings.** A thread opened after the first round, on the same path with the same fingerprint (the digest of the path and normalised body in `threads.mjs`) as an earlier thread on the PR. Counted over threads opened after the first round, split by the mode of the review that opened them.
+- **Escalation by trigger.** Decided reviews that took the full path because a trigger fired, by trigger. The rate is over decided reviews only.
+- **Time to acceptance.** Hours from the first review to the last review that did not block, and from the first commit (a proxy for the first push) to merge. Each is shown with its sample size.
+- **Escaped defects.** Always shown as unknown until a post-merge source exists (#72); it is never shown as zero.
+
+Old ledgers, and entries written before these fields existed, read as `–`, never as zero. A `–` with a count in brackets, such as `– (0/3 merged PR(s))`, means the figure has no data yet and shows how many items it was computed over.
 
 ## Reconcile
 

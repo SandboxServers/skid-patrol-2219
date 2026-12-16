@@ -12,10 +12,12 @@ function loreRecord(assets) {
   return newRecord({ kind: 'lore', waitingFor: w.waitingFor, whoActs: w.whoActs, assets });
 }
 import { marker, withRound } from './hop.mjs';
+import { escalationAllowed, reviewerEscalation } from './review-round.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
 import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
 import { fixedMarker } from './nits.mjs';
+import { closingLine, neutraliseClosing, setClosingLine } from './closing.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -257,14 +259,20 @@ export function planReview(agent, { verdict, items = [], resolutions = [] }, ctx
   const snapshot = ctx.threads ?? [];
   const ops = [];
   const rejected = [];
+  const kept = [];
   const resolvedNow = new Set();
   const seen = new Set();
   let resolved = 0;
+  // An incremental round (#122) saw only the files it was given. A thread on any other file keeps its status:
+  // it is not closed, not answered, and the round says so in `kept`.
+  const incremental = ctx.review?.mode === 'incremental';
+  const changed = new Set(Array.isArray(ctx.review?.changed) ? ctx.review.changed : []);
   for (const r of resolutions) {
     if (seen.has(r.thread_id)) continue;
     seen.add(r.thread_id);
     const t = snapshot.find((x) => x.id === r.thread_id);
     if (!t || !resolvable(t, agent)) { rejected.push(`${agent} cannot close thread ${r.thread_id} on PR #${pr}: it is not an open thread this reviewer opened`); continue; }
+    if (incremental && !changed.has(t.path)) { kept.push(t.id); continue; }
     const evidence = String(r.evidence ?? '').trim().slice(0, 1500);
     if (r.status === 'still_open') { ops.push({ op: 'replyThread', pr, threadId: t.id, body: `**Still open.** ${evidence}`, by: agent }); continue; }
     const label = r.status === 'no_longer_applies' ? 'No longer applies' : 'Fixed';
@@ -290,7 +298,8 @@ export function planReview(agent, { verdict, items = [], resolutions = [] }, ctx
     comments: posted,
     ops,
     rejected,
-    counts: { opened: posted.length, resolved, stillOpen: held.length, duplicates: duplicates.length },
+    kept,
+    counts: { opened: posted.length, resolved, stillOpen: held.length, duplicates: duplicates.length, kept: kept.length },
     // What the fixer must address: every open blocking thread (by id) plus the new blocking findings.
     outstanding: [
       ...held.map((t) => ({ thread_id: t.id, path: t.path, line: t.line, body: threadText(t) })),
@@ -306,6 +315,7 @@ function threadNote({ counts }) {
   if (counts.resolved) bits.push(`${counts.resolved} resolved`);
   if (counts.stillOpen) bits.push(`${counts.stillOpen} blocking still open`);
   if (counts.duplicates) bits.push(`${counts.duplicates} already open`);
+  if (counts.kept) bits.push(`${counts.kept} left as they were (code not changed this round)`);
   return bits.length ? `\n\n<sub>Review threads: ${bits.join(', ')}.</sub>` : '';
 }
 
@@ -353,6 +363,21 @@ function stamp(fx, round) {
   return round > 0 ? fx.map((e) => (typeof e.body === 'string' && e.op !== 'replyThread' ? { ...e, body: withRound(e.body, round) } : e)) : fx;
 }
 
+/**
+ * A fix run whose result states `closes` moves the pull request's closing line only when its live body says otherwise
+ * (#118). Returns the updatePrBody effect and the sentence for the comment, or null when nothing would change.
+ */
+function closingUpdate(out, ctx, pr) {
+  const live = ctx.livePr;
+  if (typeof out.closes !== 'boolean' || !live || !Number.isInteger(live.issue)) return null;
+  const current = String(live.body ?? '');
+  if (setClosingLine(current, live.issue, out.closes) === current) return null;
+  const note = out.closes
+    ? `PR body now says \`Closes #${live.issue}\`: #${live.issue} closes on merge.`
+    : `PR body now says \`Refs #${live.issue}\`: #${live.issue} stays open on merge.`;
+  return { effect: { op: 'updatePrBody', pr, issue: live.issue, closes: out.closes }, note };
+}
+
 function stopEffectsRaw(agent, stop, ctx) {
   const n = ctx.subject?.number;
   if (!Number.isInteger(n)) return [];
@@ -365,8 +390,10 @@ function stopEffectsRaw(agent, stop, ctx) {
 /**
  * @param {string} agent
  * @param {object} out  validated agent output
- * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean }} ctx
- *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent)
+ * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean, livePr?: { body: string, issue: number } }} ctx
+ *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent).
+ *   `livePr` is the pull request's body as GitHub has it now and the issue it links to; apply reads it only for a fix
+ *   run whose result states `closes` (#118). Absent (a dry run) means no closing line is changed.
  */
 export function planEffects(agent, out, ctx) {
   const fx = stamp(planEffectsRaw(agent, out, ctx), ctx.round);
@@ -429,7 +456,9 @@ function planEffectsRaw(agent, out, ctx) {
           fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         } else {
           if (!pushPlan(agent, out, subject)) throw new Error(`branch "${subject.headRef}" is not a factory/ branch`);
-          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}`, auto('reviewers and Factory CI re-run on the new commit.'), /Lore/i.test(loreAssetsNote(out, ctx)) ? human('submit the listed Lore assets from the editor before merging.') : null) });
+          const closing = closingUpdate(out, ctx, n);
+          if (closing) fx.push(closing.effect);
+          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}${closing ? `\n\n${closing.note}` : ''}`, auto('reviewers and Factory CI re-run on the new commit.'), /Lore/i.test(loreAssetsNote(out, ctx)) ? human('submit the listed Lore assets from the editor before merging.') : null) });
           fx.push(...fixerReplies(agent, out, ctx));
         }
         break;
@@ -447,7 +476,11 @@ function planEffectsRaw(agent, out, ctx) {
         break;
       }
       // The PR is awaiting Lore from the start: its dependency comment is written once the PR number exists (cli).
-      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, ...(out.lore_assets?.length ? { dependency: loreRecord(out.lore_assets) } : {}), body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
+      // closes: false means this pull request is only a part of the issue (#118): it refs the issue, and any closing
+      // keyword the implementer wrote for it is rewritten, because GitHub closes on any such keyword in the body.
+      const text = out.closes === false ? neutraliseClosing(out.body_markdown, n) : { text: out.body_markdown, count: 0 };
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, ...(out.lore_assets?.length ? { dependency: loreRecord(out.lore_assets) } : {}), body: signed(`${text.text}${loreAssetsNote(out, ctx)}\n\n${closingLine(n, out.closes)}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
+      if (text.count) fx.push({ op: 'comment', issue: n, body: signed(`The pull request text had ${text.count} closing keyword(s) for #${n}; they now read \`Refs #${n}\`, so merging it leaves #${n} open.`, hop, agent) });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
     }
@@ -485,17 +518,36 @@ function planEffectsRaw(agent, out, ctx) {
         resolutions: out.thread_resolutions ?? [],
         items: blockers.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, code: c.suggestion, blocking: true, lenses: c.lenses ?? [], text: c.body, reason: c.blocking_reason, evidence: c.evidence })),
       }, ctx);
-      const pass = plan.pass;
+      // A reviewer that cannot judge an incremental round asks for a full review of the same head (#122). That is one
+      // hop: it is taken only while the next hop fits MAX_HOPS. Until the full review reports, this verdict is not a pass.
+      const escalation = reviewerEscalation(out, ctx.review?.mode);
+      const requested = escalation !== null && escalationAllowed(ctx.hop);
+      const refused = escalation !== null && !requested;
+      const verdictPass = plan.pass;
+      const pass = verdictPass && escalation === null;
+      const escalationLine = requested
+        ? auto(`a full review of this head runs now (${escalation.detail}). Its verdict replaces this one; blocking comments already open stay open until then.`)
+        : human(`a full review of this head is needed (${escalation?.detail}), but this chain has no hop left. A person reviews it in full.`);
+      // Requested: the full review decides, so no fix step is named. Refused: a person decides; a blocking verdict still names the fix.
+      const reviewNext = requested ? [escalationLine]
+        : escalation ? [escalationLine, ...(verdictPass ? [] : afterReview(false, reviewFix(ctx)))]
+          : afterReview(pass, reviewFix(ctx));
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
-        event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${hint.line}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
+        event: verdictPass ? 'COMMENT' : 'REQUEST_CHANGES',
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${hint.line}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...reviewNext),
         comments: plan.comments.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, suggestion: c.code, side: 'RIGHT', body: c.body })),
       });
       fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })), ...hint.notes.map((message) => ({ op: 'note', message })));
       if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking findings.', holdOnThreads: true });
-      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking findings' : 'Blocking review comments open', targetUrl: ctx.runUrl, holdOnThreads: true });
-      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
+      const description = pass ? 'No blocking findings'
+        : requested ? 'Full review requested by the reviewer'
+          : refused && verdictPass ? 'Full review needed; no hop left'
+            : 'Blocking review comments open';
+      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : requested ? 'pending' : 'failure', description, targetUrl: ctx.runUrl, holdOnThreads: true });
+      // The full review, not a fix round, decides what a requested escalation means: no review.changes until it reports.
+      if (requested) fx.push({ op: 'dispatch', type: 'review.rerun', payload: { pr: n, head_ref: subject.headRef, head_sha: subject.headSha, hop: ctx.hop, round: ctx.round ?? 0, reviewer: agent, reason: escalation.detail } });
+      else if (!verdictPass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
       fx.push(...nitEffect(n, nits.map((c) => nitItem(c, n))));
       break;
     }

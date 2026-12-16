@@ -20,7 +20,7 @@ Workflow:
 Hooks format and compile each edited Source file and refuse completion while tests fail. Fix what they report.
 Never edit `.uasset`/`.umap` files or `Content/Data/Story/**` directly.
 If the brief is wrong or blocked, return `status: blocked` with what a human must decide.
-Return the structured result: branch, PR title, PR body (what changed, how it was tested, anything a reviewer should look at).
+Return the structured result: branch, PR title, PR body (what changed, how it was tested, anything a reviewer should look at). Set `closes: false` when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge; leave it out otherwise. The factory then writes `Refs #n` instead of `Closes #n`, and does not close the issue on merge.
 
 If a workflow you change calls a `factory/cli.mjs` subcommand that this PR adds, the PR body must carry a line `New CLI subcommands: <name>[, <name>…]`. Factory CI fails the PR without it, and until the PR merges the finalize step skips with a notice.
 
