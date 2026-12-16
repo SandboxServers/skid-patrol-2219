@@ -12,6 +12,7 @@
 #include "UObject/WeakInterfacePtr.h"
 #include "SkidCombatComponent.generated.h"
 
+class ASkidPawn;
 class USkidCourierRoute;
 class USkidHoverMovementComponent;
 
@@ -55,6 +56,12 @@ public:
 	void BindToStepSource(USkidHoverMovementComponent* Source);
 	void UnbindFromStepSource();
 
+	/**
+	 * Subscribes to the pawn's reset broadcast so a moved skid drops its trigger and fire latch. Binding again replaces
+	 * the old subscription. Heat is not touched here; ResetCombat clears it.
+	 */
+	void BindToPawnReset(ASkidPawn* Skid);
+
 	/** Clears heat, the overheat lock, the trigger, the shot log and the blocked-cue clock, then resets the drones. */
 	void ResetCombat();
 
@@ -83,6 +90,7 @@ public:
 
 private:
 	void HandleFixedStep(float StepSeconds, int64 StepIndex);
+	void HandlePawnReset();
 	void FireShot(int64 StepIndex);
 	void Raise(ESkidCombatFeedback Event);
 	void RaiseShotBlocked();
@@ -97,6 +105,8 @@ private:
 	int32 ShotBlockedCount = 0;
 	TWeakObjectPtr<USkidHoverMovementComponent> StepSource;
 	FDelegateHandle StepHandle;
+	TWeakObjectPtr<ASkidPawn> ResetSource;
+	FDelegateHandle ResetHandle;
 	TWeakObjectPtr<AActor> LastShotHit;
 	FVector2D AimPoint = FVector2D::ZeroVector;
 	bool bUseAimPoint = false;

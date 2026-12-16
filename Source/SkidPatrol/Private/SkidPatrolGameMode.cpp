@@ -7,10 +7,16 @@
 #include "SkidPracticeDrone.h"
 #include "SkidCombatComponent.h"
 #include "SkidHoverMovementComponent.h"
+#include "SkidInterceptRun.h"
+#include "SkidCourier.h"
+#include "SkidCourierRoute.h"
+#include "SkidGateMarker.h"
 #include "Engine/PlayerStartPIE.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerStart.h"
 #include "Engine/World.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogSkidGameMode, Log, All);
 
 ASkidPatrolGameMode::ASkidPatrolGameMode()
 {
@@ -18,13 +24,74 @@ ASkidPatrolGameMode::ASkidPatrolGameMode()
 	DefaultPawnClass = ASkidPawn::StaticClass();
 	HUDClass = ASkidPatrolHUD::StaticClass();
 	PracticeDroneClass = ASkidPracticeDrone::StaticClass();
+	CourierClass = ASkidCourier::StaticClass();
+	GateMarkerClass = ASkidGateMarker::StaticClass();
 	bStartPlayersAsSpectators = false;
 }
 
 void ASkidPatrolGameMode::StartPlay()
 {
 	Super::StartPlay();
+
+	// A course with a route runs the intercept and has no practice drone. A route that will not load is an authoring
+	// error: it is logged, and the course stays empty rather than quietly becoming practice.
+	if (!CourierRoute.IsNull())
+	{
+		USkidCourierRoute* Route = CourierRoute.LoadSynchronous();
+		if (!StartIntercept(Route))
+		{
+			UE_LOG(LogSkidGameMode, Error, TEXT("CourierRoute is set but the intercept did not start. Check the route asset."));
+		}
+		return;
+	}
 	SpawnPracticeDroneIfMissing();
+}
+
+bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
+{
+	UWorld* World = GetWorld();
+	if (!World || !Route)
+	{
+		return false;
+	}
+
+	// The practice drone is looked up before the run exists, because GetPracticeDrone is null once a run is set.
+	ASkidPracticeDrone* Practice = GetPracticeDrone();
+
+	USkidInterceptRun* NewRun = NewObject<USkidInterceptRun>(this);
+	if (!NewRun->InitRun(Route, World, CourierClass, GateMarkerClass))
+	{
+		return false;
+	}
+	if (InterceptRun)
+	{
+		InterceptRun->UnbindFromSkid();
+	}
+	InterceptRun = NewRun;
+
+	if (Practice)
+	{
+		for (TActorIterator<ASkidPawn> It(World); It; ++It)
+		{
+			if (USkidCombatComponent* Combat = It->FindComponentByClass<USkidCombatComponent>())
+			{
+				Combat->UnregisterTarget(Practice);
+			}
+		}
+		Practice->Destroy();
+	}
+	PracticeDrone.Reset();
+
+	for (TActorIterator<ASkidPatrolPlayerController> It(World); It; ++It)
+	{
+		It->AttachInterceptRun();
+	}
+	return true;
+}
+
+USkidInterceptRun* ASkidPatrolGameMode::GetInterceptRun() const
+{
+	return InterceptRun.Get();
 }
 
 void ASkidPatrolGameMode::SpawnPracticeDroneIfMissing()
@@ -88,6 +155,11 @@ void ASkidPatrolGameMode::SpawnPracticeDroneIfMissing()
 
 ASkidPracticeDrone* ASkidPatrolGameMode::GetPracticeDrone() const
 {
+	// The intercept course has no practice drone; the courier is its only target.
+	if (InterceptRun)
+	{
+		return nullptr;
+	}
 	if (PracticeDrone.IsValid())
 	{
 		return PracticeDrone.Get();

@@ -8,6 +8,8 @@
 #include "SkidCombatComponent.h"
 #include "SkidPracticeDrone.h"
 #include "SkidCombatFeedbackPresenter.h"
+#include "SkidInterceptRun.h"
+#include "InputCoreTypes.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -25,6 +27,41 @@ namespace
 		Item.Scale = FVector2D(Scale, Scale);
 		Item.EnableShadow(FLinearColor::Black);
 		Canvas->DrawItem(Item);
+	}
+
+	const TCHAR* GradeLetter(ESkidMissionGrade Grade)
+	{
+		switch (Grade)
+		{
+			case ESkidMissionGrade::S:
+				return TEXT("S");
+			case ESkidMissionGrade::A:
+				return TEXT("A");
+			case ESkidMissionGrade::B:
+				return TEXT("B");
+			case ESkidMissionGrade::C:
+				return TEXT("C");
+			case ESkidMissionGrade::D:
+				return TEXT("D");
+			default:
+				return TEXT("Failed");
+		}
+	}
+
+	/** The panel's accent: green for a stop, amber for an escape, red for a wreck. */
+	FLinearColor ResultAccent(ESkidInterceptState State)
+	{
+		switch (State)
+		{
+			case ESkidInterceptState::Won:
+				return FLinearColor(0.35f, 0.95f, 0.45f);
+			case ESkidInterceptState::FailedEscaped:
+				return FLinearColor(1.f, 0.7f, 0.2f);
+			case ESkidInterceptState::FailedDestroyed:
+				return FLinearColor(1.f, 0.35f, 0.3f);
+			default:
+				return FLinearColor::White;
+		}
 	}
 
 	/** The game mode in this world, or its class default when there is no world (the HUD default object, tests). */
@@ -74,6 +111,15 @@ void ASkidPatrolHUD::DrawHUD()
 	DrawAimReticle(PC, Scale);
 	DrawWeaponHeat(PC, Scale, Font);
 	DrawDroneBars(PC, Scale, Font);
+
+	// The results panel shows once the run has ended and the short delay has passed.
+	if (const USkidInterceptRun* Run = EffectiveGameMode(this)->GetInterceptRun())
+	{
+		if (Run->IsResultsVisible())
+		{
+			DrawInterceptResults(Run, Font);
+		}
+	}
 }
 
 void ASkidPatrolHUD::DrawWeaponHeat(ASkidPatrolPlayerController* PC, float Scale, UFont* Font)
@@ -300,6 +346,133 @@ FString ASkidPatrolHUD::FormatOverheat(bool bOverheated, float ReadyInSeconds)
 FString ASkidPatrolHUD::DroneStatusText(float WreckSecondsRemaining)
 {
 	return WreckSecondsRemaining > 0.f ? TEXT("DRONE DOWN") : FString();
+}
+
+FString ASkidPatrolHUD::ResultHeadline(ESkidInterceptState State)
+{
+	switch (State)
+	{
+		case ESkidInterceptState::Won:
+			return TEXT("COURIER STOPPED");
+		case ESkidInterceptState::FailedEscaped:
+			return TEXT("COURIER THROUGH THE GATE");
+		case ESkidInterceptState::FailedDestroyed:
+			return TEXT("SKID DESTROYED");
+		default:
+			return FString();
+	}
+}
+
+FString ASkidPatrolHUD::FormatResultTime(double Seconds)
+{
+	return FString::Printf(TEXT("TIME %.1f s"), Seconds);
+}
+
+FString ASkidPatrolHUD::FormatArmourLost(float Fraction)
+{
+	const int32 Percent = FMath::RoundToInt(FMath::Clamp(Fraction, 0.f, 1.f) * 100.f);
+	return FString::Printf(TEXT("ARMOUR LOST %d%%"), Percent);
+}
+
+FString ASkidPatrolHUD::FormatGrade(const FSkidMissionResult& Result)
+{
+	return FString::Printf(TEXT("GRADE %s  %d PTS"), GradeLetter(FSkidMissionScore::Grade(Result)), FSkidMissionScore::Points(Result));
+}
+
+FString ASkidPatrolHUD::FormatPar(float ParSeconds)
+{
+	return FString::Printf(TEXT("PAR %.0f s"), ParSeconds);
+}
+
+FString ASkidPatrolHUD::RetryLine()
+{
+	return FString::Printf(TEXT("Press R or %s to retry"), *EKeys::Gamepad_Special_Left.GetDisplayName().ToString());
+}
+
+void ASkidPatrolHUD::ResultLines(ESkidInterceptState State, const FSkidMissionResult& Result, TArray<FString>& Out)
+{
+	Out.Reset();
+	Out.Add(ResultHeadline(State));
+	Out.Add(FormatResultTime(Result.Seconds));
+	Out.Add(FormatArmourLost(Result.HullLost));
+	Out.Add(FormatGrade(Result));
+	Out.Add(FormatPar(Result.ParSeconds));
+	Out.Add(RetryLine());
+}
+
+float ASkidPatrolHUD::ResultPanelScale(float ViewportHeight)
+{
+	return FMath::Clamp(ViewportHeight / BaseScreenHeight, 0.5f, 2.f);
+}
+
+FVector2D ASkidPatrolHUD::ResultPanelSize(float Scale)
+{
+	return FVector2D(520.f * Scale, 260.f * Scale);
+}
+
+FVector2D ASkidPatrolHUD::ResultPanelTopLeft(FVector2D Viewport, float Scale)
+{
+	const FVector2D Size = ResultPanelSize(Scale);
+	return FVector2D((Viewport.X - Size.X) * 0.5f, BaseMargin * Scale * 3.f);
+}
+
+float ASkidPatrolHUD::ResultHeadlineHeight(float Scale)
+{
+	return 48.f * Scale;
+}
+
+void ASkidPatrolHUD::DrawInterceptResults(const USkidInterceptRun* Run, UFont* Font)
+{
+	const FVector2D Viewport(Canvas->ClipX, Canvas->ClipY);
+	const float S = ResultPanelScale(Canvas->ClipY);
+	const FVector2D Size = ResultPanelSize(S);
+	const FVector2D Origin = ResultPanelTopLeft(Viewport, S);
+	const ESkidInterceptState State = Run->GetState();
+	const FLinearColor Accent = ResultAccent(State);
+
+	DrawRect(FLinearColor(0.02f, 0.03f, 0.05f, 0.85f), Origin.X, Origin.Y, Size.X, Size.Y);
+	DrawResultGlyph(State, FVector2D(Origin.X + 40.f * S, Origin.Y + 40.f * S), S, Accent);
+
+	TArray<FString> Lines;
+	ResultLines(State, Run->GetResult(), Lines);
+	const float TextX = Origin.X + 80.f * S;
+	float Y = Origin.Y + 20.f * S;
+	for (int32 Index = 0; Index < Lines.Num(); ++Index)
+	{
+		const bool bHeadline = Index == 0;
+		const bool bRetry = Index == Lines.Num() - 1;
+		const float LineScale = bHeadline ? S * 1.5f : S;
+		const FLinearColor Color = bHeadline ? Accent : (bRetry ? FLinearColor(0.8f, 0.8f, 0.8f) : FLinearColor::White);
+		DrawShadowed(Canvas, Lines[Index], FVector2D(TextX, Y), Color, Font, LineScale);
+		Y += bHeadline ? ResultHeadlineHeight(S) : 30.f * S;
+	}
+}
+
+void ASkidPatrolHUD::DrawResultGlyph(ESkidInterceptState State, FVector2D Center, float Scale, const FLinearColor& Color)
+{
+	const float R = 16.f * Scale;
+	const float Thickness = 3.f * Scale;
+	switch (State)
+	{
+		case ESkidInterceptState::Won:
+			// A check mark.
+			DrawLine(Center.X - R * 0.6f, Center.Y, Center.X - R * 0.1f, Center.Y + R * 0.5f, Color, Thickness);
+			DrawLine(Center.X - R * 0.1f, Center.Y + R * 0.5f, Center.X + R * 0.7f, Center.Y - R * 0.5f, Color, Thickness);
+			break;
+		case ESkidInterceptState::FailedEscaped:
+			// An arrow out of the frame: the courier got away.
+			DrawLine(Center.X - R, Center.Y, Center.X + R, Center.Y, Color, Thickness);
+			DrawLine(Center.X + R, Center.Y, Center.X + R * 0.5f, Center.Y - R * 0.5f, Color, Thickness);
+			DrawLine(Center.X + R, Center.Y, Center.X + R * 0.5f, Center.Y + R * 0.5f, Color, Thickness);
+			break;
+		case ESkidInterceptState::FailedDestroyed:
+			// A cross.
+			DrawLine(Center.X - R, Center.Y - R, Center.X + R, Center.Y + R, Color, Thickness);
+			DrawLine(Center.X + R, Center.Y - R, Center.X - R, Center.Y + R, Color, Thickness);
+			break;
+		default:
+			break;
+	}
 }
 
 const ASkidPatrolPlayerController* ASkidPatrolHUD::OwnerController() const

@@ -14,6 +14,7 @@ class UInputMappingContext;
 class ASkidPatrolGameMode;
 class ASkidPawn;
 class USkidCombatComponent;
+class USkidInterceptRun;
 
 /**
  * One frame's raw input, plus the cursor ray and camera yaw. PlayerTick builds it from devices; tests build it
@@ -67,6 +68,13 @@ public:
 	void OnQuitPressed();
 	void OnToggleSchemePressed();
 
+	/** Binds the game mode's intercept run to the possessed skid, if there is one. Safe to call repeatedly. */
+	void AttachInterceptRun();
+
+	/** Locks gameplay input (the run's terminal state). Held input clears at once, so the skid coasts and fires nothing. */
+	void SetGameplayInputLocked(bool bLocked);
+	bool IsGameplayInputLocked() const { return bGameplayInputLocked; }
+
 	/** Applies one frame of input: the scheme's intent or throttle, then the aim. Called by PlayerTick. */
 	void ApplyFrameInput(const FSkidFrameInput& In);
 
@@ -117,6 +125,8 @@ private:
 	void ApplyContextFor(ESkidControlScheme Scheme);
 	void OnSettingsSchemeChanged(ESkidControlScheme NewScheme);
 	const ASkidPatrolGameMode* GetSkidGameMode() const;
+	/** The game mode's intercept run, or null on a practice course. */
+	USkidInterceptRun* GetActiveRun() const;
 	FSkidFrameInput SampleFrameInput() const;
 	void OnFirePressed();
 	/** Adds the gun, its feedback presenter and the step binding to the pawn. Safe to call on every possession. */
@@ -167,4 +177,7 @@ private:
 	TOptional<FVector2D> LastCursorScreen;
 	/** True while the mouse is the last device to set aim. The ray is then re-evaluated every frame (the camera moves under it). */
 	bool bMouseAimActive = false;
+
+	/** Set when the intercept run ends. Input is zeroed until the run restarts. */
+	bool bGameplayInputLocked = false;
 };

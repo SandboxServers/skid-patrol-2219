@@ -5,6 +5,7 @@
 #include "SkidCourierRoute.h"
 #include "SkidCourseLanes.h"
 #include "SkidHoverMovementComponent.h"
+#include "SkidPawn.h"
 #include "SkidHitscan.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -105,8 +106,43 @@ void USkidCombatComponent::UnbindFromStepSource()
 	StepSource.Reset();
 }
 
+void USkidCombatComponent::BindToPawnReset(ASkidPawn* Skid)
+{
+	if (ASkidPawn* Old = ResetSource.Get())
+	{
+		if (ResetHandle.IsValid())
+		{
+			Old->OnResetToTransformNative.Remove(ResetHandle);
+		}
+	}
+	ResetHandle.Reset();
+	ResetSource.Reset();
+	if (!Skid)
+	{
+		return;
+	}
+	ResetSource = Skid;
+	ResetHandle = Skid->OnResetToTransformNative.AddUObject(this, &USkidCombatComponent::HandlePawnReset);
+}
+
+void USkidCombatComponent::HandlePawnReset()
+{
+	// A moved skid must not fire on a press that belonged to its old place.
+	Trigger.Reset();
+	bFirstStepPending = false;
+}
+
 void USkidCombatComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (ASkidPawn* Old = ResetSource.Get())
+	{
+		if (ResetHandle.IsValid())
+		{
+			Old->OnResetToTransformNative.Remove(ResetHandle);
+		}
+	}
+	ResetHandle.Reset();
+	ResetSource.Reset();
 	UnbindFromStepSource();
 	Super::EndPlay(EndPlayReason);
 }
