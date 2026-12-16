@@ -111,6 +111,23 @@ export function pointerComment({ runId, artifact, integrity, expires }) {
 
 const isPin = (v) => typeof v === 'string' && v.length > 0;
 
+/**
+ * The restore-decision pin for a pins.json contract record `{brief:{id,sha256}, plan:{id,sha256}|null,
+ * amendments:[{id,sha256}]}`. Each pin becomes `id:sha`. A contract with no plan (plan null) becomes the sentinel
+ * `none`, so "no plan" is an explicit pin and matches only "no plan". A missing key stays missing and refuses.
+ */
+export function pinFromContract(contract) {
+  if (!contract || typeof contract !== 'object') return {};
+  const pair = (p) => (p && typeof p.id === 'string' && typeof p.sha256 === 'string' ? `${p.id}:${p.sha256}` : undefined);
+  let plan;
+  if ('plan' in contract) plan = contract.plan === null ? 'none' : pair(contract.plan);
+  return {
+    brief: pair(contract.brief),
+    plan,
+    amend: (Array.isArray(contract.amendments) ? contract.amendments : []).map(pair).filter(Boolean),
+  };
+}
+
 /** Amendment entries are `id:sha`. Maps each id to its sorted shas, so an edited amendment shows as changed. */
 function amendmentsById(entries) {
   const byId = new Map();
@@ -141,7 +158,8 @@ export function changedAmendmentIds(recorded, current) {
 export function restoreDecision({ manifest, current }) {
   if (!verifyManifest(manifest)) return { action: 'refuse', reason: 'checkpoint integrity check failed' };
   if (!current || current.specApproved !== true) return { action: 'refuse', reason: 'spec:approved is no longer set' };
-  const recorded = manifest.pin;
+  // A manifest written by the capture step carries `contract` (the pins.json record); older or hand-made fixtures carry `pin`.
+  const recorded = manifest.contract !== undefined ? pinFromContract(manifest.contract) : manifest.pin;
   if (!isPin(recorded?.brief) || !isPin(recorded?.plan) || !isPin(current.briefSha) || !isPin(current.planSha)) {
     return { action: 'refuse', reason: 'the brief or plan pin is missing from the checkpoint or the current contract' };
   }
