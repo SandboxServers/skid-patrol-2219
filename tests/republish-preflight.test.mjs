@@ -469,3 +469,21 @@ test('--resume with no claim is ignored, with a note, and the run publishes as a
   assert.match(r.stdout, /--resume ignored: run 123 has no republish claim/);
   assert.equal(posts('/repos/o/r/pulls').length, 1);
 });
+
+test('--resume on a fresh claim does not override it: the run is still refused as in progress, with no write', async () => {
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(5))}` }); dropRemoteBranch();
+  const r = await republish(artifact(), { resume: true });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /republish refused: blocked: .*is being republished/);
+  noWrites();
+  assert.equal(remoteBranch(), '', 'nothing was pushed');
+});
+
+test('--resume on a stale claim posts a comment that is missing exactly once', async () => {
+  const out = artifact({ res: { ...result, closes: false, body_markdown: 'B\n\nCloses #88' } });
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(31))}` }); dropRemoteBranch();
+  const r = await republish(out, { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  const tagged = posts('/repos/o/r/issues/88/comments').filter((p) => /republish-effect run=123 i=\d+/.test(p.body));
+  assert.equal(tagged.length, 1, 'the missing comment is posted once, with its tag');
+});

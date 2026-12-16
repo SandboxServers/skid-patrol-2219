@@ -1,0 +1,13 @@
+{
+  "agent": "test-engineer",
+  "hop": 2,
+  "round": 0,
+  "event": "pull_request.opened",
+  "start": 7773222666,
+  "subject": {
+    "type": "pr",
+    "number": 166,
+    "headRef": "factory/issue-148",
+    "headSha": "82033b745e15c0e60c79a682b9ae0f65de21da1f"
+  }
+}
