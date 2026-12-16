@@ -113,7 +113,22 @@ export async function announceIfReady(gh, number, { env = process.env, execute, 
     const ev = commentObjs.findLast((c) => String(c.body ?? '').includes(evidenceMarker(number, pr.head.sha)));
     const evidence = ev ? { url: ev.html_url, flagged: flaggedLines(ev.body) } : undefined;
     const plan = readyPlan({ pr, statuses: combined.statuses ?? [], files, comments, reviewers: reviewersFrom(env), ci, evidence, threads, verifyOn: verifyEnabled });
-    if (plan.ready) await execute(gh, plan.effects);
+    if (!plan.ready) return plan;
+    // Layer 2: post first, then decide the winner from a fresh read. The lowest comment id
+    // carrying this SHA's marker wins; a loser deletes its own comment and sends no reviewer
+    // request or label, so a bypassed PR lock still yields one ping per SHA.
+    const post = plan.effects.find((e) => e.op === 'comment');
+    const rest = plan.effects.filter((e) => e !== post);
+    await execute(gh, [post]);
+    const mine = post.result?.id;
+    const fresh = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+    const marker = readyMarker(pr.head.sha);
+    const claims = fresh.filter((c) => String(c.body ?? '').includes(marker)).map((c) => c.id).sort((a, b) => a - b);
+    if (mine !== undefined && claims.length && claims[0] !== mine) {
+      await gh.req('DELETE', `/repos/{repo}/issues/comments/${mine}`);
+      return { ready: false, reason: `already announced for ${pr.head.sha.slice(0, 12)}` };
+    }
+    await execute(gh, rest);
     return plan;
   } catch (e) {
     console.error(`ready check for #${number} failed: ${e.message}`);

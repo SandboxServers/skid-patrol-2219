@@ -38,6 +38,7 @@ export function runEntry(t) {
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
   if (t.republished_from != null) entry.republished_from = t.republished_from;
+  if (t.work != null) entry.work = t.work;
   return entry;
 }
 

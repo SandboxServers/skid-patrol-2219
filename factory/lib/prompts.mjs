@@ -65,7 +65,7 @@ const TASK = {
   'spec-writer': (s) => `Write the design brief for ${subjectLine(s)}. Read it with \`gh issue view ${s.number} --comments\`.`,
   'architect': (s) => `Plan modules and tests for ${subjectLine(s)}. The approved brief is in its comments: \`gh issue view ${s.number} --comments\`.`,
   'review-fixer': (s, d) => fixReview(s, d),
-  'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push.`),
+  'cpp-implementer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Implement ${subjectLine(s)}. The approved brief and plan are below, complete; meet every acceptance criterion and stay inside the plan's paths. Create branch \`factory/issue-${s.number}\` from the default branch, commit there, and do not push. If a workflow you change calls a \`factory/cli.mjs\` subcommand this PR adds, put the line \`New CLI subcommands: <name>\` in the PR body; Factory CI fails the PR without it.`),
   'content-builder': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Build the content for ${subjectLine(s)}. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'story-writer': (s, d) => (s.type === 'pr' ? fixReview(s, d) : `Write the scenes for ${subjectLine(s)} with the write-scene skill. Create branch \`factory/issue-${s.number}\`, commit there, and do not push.`),
   'test-engineer': (s) => `Add Unreal Automation tests for ${subjectLine(s)}. You are on its branch. Commit the tests; do not push.`,

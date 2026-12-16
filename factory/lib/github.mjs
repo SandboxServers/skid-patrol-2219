@@ -261,7 +261,7 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
     if (dryRun) { log.push({ ...e, dryRun: true }); continue; }
     switch (e.op) {
       case 'comment':
-        await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
+        e.result = await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: e.body }); break;
       case 'updateComment':
         await gh.req('PATCH', `/repos/{repo}/issues/comments/${e.id}`, { body: e.body }); break;
       case 'deleteComment':
