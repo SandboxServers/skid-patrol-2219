@@ -356,8 +356,8 @@ test('Windows-lane agents: the workflow strict list is exactly LORE_STRICT_AGENT
 
 test('Windows-lane agents: -Require is passed only when LORE_REQUIRE is true, and the script runs from the checkout', () => {
   const { step } = loreStep();
-  assert.equal(step.split('$lore += ').length - 1, 1, 'one place adds -Require');
-  assert.ok(step.includes('if ($env:LORE_REQUIRE -eq \'true\') { $lore += \'-Require\' }'), 'the flag is added only when LORE_REQUIRE is true');
+  assert.equal(step.split('$lore[\'Require\'] = ').length - 1, 1, 'one place adds -Require');
+  assert.ok(step.includes('if ($env:LORE_REQUIRE -eq \'true\') { $lore[\'Require\'] = $true }'), 'the flag is added only when LORE_REQUIRE is true');
   assert.ok(step.includes('& "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore'), 'the script runs from the checkout');
   assert.doesNotMatch(step, /continue-on-error/, 'a failed Lore step is not allowed to pass');
 });
