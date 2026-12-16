@@ -25,7 +25,7 @@
   "shots": [
     { "name": "dock-spawn", "at_frame": 30, "criterion": "The skid sits on the Harborline dock at spawn, with the course ahead in view." },
     { "name": "drift-turn", "at_frame": 150, "criterion": "The skid is turning left and begins its boost-drift." },
-    { "name": "fire-drone", "at_frame": 312, "criterion": "The skid has fired and the shot is visible on the course." },
+    { "name": "fire-drone", "at_frame": 312, "criterion": "The weapon bar shows the skid is firing. The placeholder skid art draws no projectile, so this shot cannot show a bullet until the projectile art lands." },
     { "name": "course-end", "at_frame": 599, "criterion": "The skid has come to rest after the throttle release, with the course behind it." }
   ],
   "clips": [

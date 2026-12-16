@@ -148,7 +148,7 @@ test('compareShots: a PNG that cannot be decoded fails with a reason', () => {
   assert.match(r.reason, /cannot decode/);
 });
 
-test('TOLERANCE is calibrated (#86) and was not widened past the provisional floor', () => {
+test('TOLERANCE is calibrated (#86) and is not wider than the floor (2/255, 0.5%)', () => {
   assert.equal(TOLERANCE.calibrated, true);
   assert.ok(TOLERANCE.mean <= 2 / 255 && TOLERANCE.frac <= 0.005);
 });
@@ -322,8 +322,8 @@ test('calibrate: needs at least two runs', () => {
 
 // ---- the gate stays closed ----------------------------------------------
 
-test('the verify gate stays off while the capture driver is switched on', () => {
-  assert.equal(VERIFY_ENABLED, false);
+test('the verify gate is on while the capture driver is switched on', () => {
+  assert.equal(VERIFY_ENABLED, true);
   const ps1 = readFileSync(join(ROOT, 'scripts', 'unreal', 'capture.ps1'), 'utf8');
   assert.match(ps1, /^\$HookBuilt = \$true$/m);
 });

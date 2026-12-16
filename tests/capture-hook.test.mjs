@@ -139,8 +139,8 @@ test('capture.ps1 does not call the Unreal MCP server', () => {
   assert.ok(!/ModelContextProtocol|ensure-mcp|Get-McpPort/.test(read('scripts/unreal/capture.ps1')));
 });
 
-test('the factory gate stays off until the hook is calibrated', () => {
-  assert.equal(VERIFY_ENABLED, false);
+test('the factory gate is on once the hook is calibrated (#86)', () => {
+  assert.equal(VERIFY_ENABLED, true);
 });
 
 test('the fire-drone shot lands while the fire input is held', () => {
@@ -158,6 +158,3 @@ test('capture.ps1 -Preflight and -Capture no longer exit through a refusal', () 
   assert.ok(!/if \(-not \$HookBuilt\)/.test(ps), 'no HookBuilt gate left');
 });
 
-test('the verify gate stays off while the hook is on', () => {
-  assert.equal(VERIFY_ENABLED, false);
-});
