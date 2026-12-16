@@ -28,6 +28,10 @@
    "maxLength": 20000,
    "description": "For ready: the pull request body. For blocked: a short summary of what was done, what blocks, and what a person must decide."
   },
+  "closes": {
+   "type": "boolean",
+   "description": "Set false when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge. Absent means true."
+  },
   "remaining_criteria": {
    "type": "array",
    "maxItems": 50,

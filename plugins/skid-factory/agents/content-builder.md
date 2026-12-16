@@ -17,7 +17,7 @@ Binary assets (`.uasset`, `.umap`) live in **Lore**, not git; git ignores them. 
 
 Workflow: branch `factory/issue-<n>`, build, save in the editor, run `pwsh -NoProfile -File scripts/unreal/test.ps1` for the affected maps, commit any code, config or data changes, do not push.
 If Unreal MCP is not reachable, return `status: blocked` saying so.
-Return the structured result: branch, PR title, PR body with screenshots described and what to playtest, and `lore_assets`.
+Return the structured result: branch, PR title, PR body with screenshots described and what to playtest, and `lore_assets`. Set `closes: false` when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge; leave it out otherwise. The factory then writes `Refs #n` instead of `Closes #n`, and does not close the issue on merge.
 
 Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.
 

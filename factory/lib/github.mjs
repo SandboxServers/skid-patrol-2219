@@ -4,6 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { factoryBotLogin } from './config.mjs';
 import { blockingOpen, diffIndex, foldSection, inlineComment, normalizeThread, partitionComments, resolvable } from './threads.mjs';
+import { setClosingLine } from './closing.mjs';
+import { isFactoryBranch } from './effects.mjs';
 
 /** A line for the run log and the job summary. Thread and review trouble is logged here, never fatal. */
 export function note(msg) {
@@ -178,10 +180,16 @@ export async function resolveAmendPermissions(gh, comments) {
   return out;
 }
 
-/** The issue a pull request implements: a closing keyword in its body, else a factory/issue-<n> branch. */
+/**
+ * The issue a pull request implements: a closing keyword in its body, else the factory's own `Refs #n` line (a part
+ * of the issue, #118), else a factory/issue-<n> branch. `Refs` must start its line, so prose such as "see #12" never links.
+ */
 export function linkedIssueNumber(body, headRef) {
-  const m = String(body ?? '').match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/i);
+  const text = String(body ?? '');
+  const m = text.match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/i);
   if (m) return Number(m[1]);
+  const refs = text.match(/^[ \t]*Refs #(\d+)\b/im);
+  if (refs) return Number(refs[1]);
   const b = String(headRef ?? '').match(/^factory\/issue-(\d+)$/);
   return b ? Number(b[1]) : undefined;
 }
@@ -294,6 +302,18 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
           break;
         }
         if (e.issue) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
+        break;
+      }
+      case 'updatePrBody': {
+        // A fix run that states closes: the live body is read again here, so an edit made since planning is kept. Only
+        // the factory's closing line moves. A pull request not on a factory/ branch is a human's: it is logged and skipped.
+        const pr = await gh.req('GET', `/repos/{repo}/pulls/${e.pr}`);
+        if (!isFactoryBranch(pr.head?.ref ?? '')) { note(`PR #${e.pr} is not on a factory/ branch: its body was not edited`); e.skipped = 'not a factory branch'; break; }
+        const current = pr.body ?? '';
+        const next = setClosingLine(current, e.issue, e.closes);
+        if (next === current) { e.skipped = 'body already says it'; break; }
+        await gh.req('PATCH', `/repos/{repo}/pulls/${e.pr}`, { body: next });
+        note(`PR #${e.pr} body now says ${e.closes === false ? 'Refs' : 'Closes'} #${e.issue}`);
         break;
       }
       case 'recordNits':

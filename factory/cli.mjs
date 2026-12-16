@@ -35,7 +35,7 @@ import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify
 import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
-import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
+import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, note, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
@@ -229,6 +229,18 @@ export async function docsFacts(gh, now = new Date()) {
 
 function runUrlOf() {
   return process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
+}
+
+/** A pull request's body as GitHub has it now, and the issue it links to (#118). Unreadable means undefined: the closing line is left alone. */
+async function readLivePr(gh, number) {
+  try {
+    const pr = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
+    const issue = linkedIssueNumber(pr.body, pr.head?.ref);
+    return Number.isInteger(issue) ? { body: pr.body ?? '', issue } : undefined;
+  } catch (err) {
+    note(`could not read PR #${number} to check its closing line: ${err.message}`);
+    return undefined;
+  }
 }
 
 // Live reads for a PR's external dependency and its earlier diagnoses. Only factory-signed comments count.
@@ -1162,7 +1174,10 @@ export async function cmdApply(a, { gh: given } = {}) {
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, review: reviewScope(outDir) });
+  // A fix run that states closes reads its pull request's live body: updatePrBody is planned only if the closing line would change (#118).
+  const livePr = IMPLEMENTERS.includes(agent) && w.subject?.type === 'pr' && w.subject.number && typeof result.closes === 'boolean'
+    ? await readLivePr(gh, w.subject.number) : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);

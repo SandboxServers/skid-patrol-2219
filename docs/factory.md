@@ -352,6 +352,8 @@ Agent checkouts use the head SHA the event named, not whatever the branch points
 
 An implementer that reports `ready` but pushed no commits gets a "Blocked" comment and `blocker`, not an empty pull request. Re-adding `spec:approved` retries the run and clears `blocker`.
 
+**Closing lines.** The pull request body ends with `Closes #n` unless the implementer sets `closes: false` (its brief covers only a part, for example "part 1 only"). Then the body ends with `Refs #n`, any closing keyword for `#n` in the body text is rewritten to `Refs #n` (with a comment on the issue saying so), and merging leaves the issue open. On a fix round that states `closes`, the factory re-reads the live body and, through `updatePrBody`, rewrites only the closing line for that issue if it would change; human text in the body is kept. `updatePrBody` never edits a pull request whose head is not a `factory/` branch.
+
 ## Schema rollout
 
 `apply` and `push` validate with the default branch's schema, which may be older than the agent that ran. Fields the schema doesn't know are stripped, with a warning naming them, before validation, so a new optional field can ship with the agent before every consumer knows it. Ship consumer support first when a field matters to `apply`; required fields still fail validation. Each run records the SHA-256 of the schema it used (`schema_sha` in `run.json`).
