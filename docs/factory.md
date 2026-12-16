@@ -887,7 +887,7 @@ node factory/cli.mjs finalize --wake '{"agent":"cpp-implementer","hop":1,"subjec
 node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 ```
 
-Tests: `npm test` covers routing, hops, gates, effects, push targets, schemas, guards, story validation and roster consistency. Lint workflows with `actionlint`.
+Tests: `npm test` covers routing, hops, gates, effects, push targets, schemas, guards, story validation and roster consistency. Lint workflows with `actionlint`; CI installs it from a pinned release binary (#210).
 
 ## The review-fix loop for human branches
 
