@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { closingLine, neutraliseClosing, setClosingLine } from '../factory/lib/closing.mjs';
 import { planEffects } from '../factory/lib/effects.mjs';
 import { execute } from '../factory/lib/github.mjs';
-import { linkedIssueNumber } from '../factory/lib/github.mjs';
+import { issueContext, linkedIssueNumber } from '../factory/lib/github.mjs';
+import { buildPrompt } from '../factory/lib/prompts.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 import { parseMarkers } from '../factory/lib/hop.mjs';
 
@@ -133,4 +134,33 @@ test('updatePrBody refuses a pull request that is not on a factory branch, witho
   const [done] = await execute(gh, [{ op: 'updatePrBody', pr: 8, issue: 5, closes: false }]);
   assert.deepEqual(calls, ['GET /repos/{repo}/pulls/8']);
   assert.equal(done.skipped, 'not a factory branch');
+});
+
+// #118 follow-up: a code-reviewer on a `Refs #n` pull request goes through the same prompt-building path cmdRun uses
+// (linked issue, then issue context, then buildPrompt with the spec role), so the brief and plan reach the prompt.
+test('the code-reviewer prompt for a Refs #n pull request carries that issue\'s brief and plan', async () => {
+  const pr = { body: 'Part 1 of the checkpoints.\n\nRefs #91\n', head: { ref: 'factory/part-1-x' } };
+  const n = linkedIssueNumber(pr.body, pr.head.ref);
+  assert.equal(n, 91);
+  const gh = {
+    async req(method, path) {
+      assert.match(path, /\/issues\/91$/);
+      return { title: 'Checkpoints', user: { login: 'owner' }, author_association: 'OWNER', labels: [{ name: 'kind:systems' }], body: 'Issue body text' };
+    },
+    async paged() {
+      return [
+        { id: 1, user: { login: 'owner', type: 'User' }, author_association: 'OWNER', body: '## Design brief\n\nBRIEF-MARKER resume the checkpoint.', created_at: '2026-01-01T00:00:00Z' },
+        { id: 2, user: { login: 'owner', type: 'User' }, author_association: 'OWNER', body: '## Module plan\n\nPLAN-MARKER checkpoint module.', created_at: '2026-01-02T00:00:00Z' },
+      ];
+    },
+  };
+  const context = await issueContext(gh, n);
+  const prompt = buildPrompt('code-reviewer', {
+    subject: { type: 'pr', number: 99, headRef: pr.head.ref, headSha: 'abcdef1234567' },
+    hop: 2, event: 'pull_request.synchronize', data: {}, context, contextRole: 'spec',
+  });
+  assert.match(prompt, /This pull request implements issue #91\./);
+  assert.match(prompt, /BRIEF-MARKER/);
+  assert.match(prompt, /PLAN-MARKER/);
+  assert.ok(prompt.indexOf('BRIEF-MARKER') < prompt.indexOf('structured result'), 'the spec sits before the closing instruction');
 });
