@@ -75,6 +75,26 @@ test('costly stage: wasted spend at or above 25% over 5+ runs', () => {
   assert.ok(r.candidates.some((c) => c.signal === 'costly-stage' && c.class_key === 'cost/build'));
 });
 
+test('costly stage: share is the stage\'s own spend, not all stages (60% of test spend, 6% of all)', () => {
+  // Stage 'test': 5 runs, cost 10 each, 3 wasted = 30 of 50 (60%). Stage 'impl': one completed run of 500.
+  const prs = base().map((p) => (p.number <= 5
+    ? { ...p, runs: [...p.runs, run(p.number, 9, { stage: 'test', cost: 10, completed: p.number > 3 })] }
+    : p));
+  prs.push({ number: 6, runs: [run(6, 1, { stage: 'impl', cost: 500, completed: true })] });
+  const r = detect({ prs, nits: [], now: NOW });
+  const c = r.candidates.find((x) => x.class_key === 'cost/test');
+  assert.ok(c, 'a stage whose own spend is 60% wasted must be a candidate');
+  assert.equal(c.signal, 'costly-stage');
+});
+
+test('costly stage negative: 20% of the stage\'s own spend wasted, no huge run in the stage', () => {
+  // Stage 'test': 5 runs, cost 10 each, 1 wasted = 10 of 50 (20%): under the 25% line.
+  const prs = base().map((p) => (p.number <= 5
+    ? { ...p, runs: [...p.runs, run(p.number, 9, { stage: 'test', cost: 10, completed: p.number !== 1 })] }
+    : p));
+  assert.equal(detect({ prs, nits: [], now: NOW }).candidates.filter((c) => c.signal === 'costly-stage').length, 0);
+});
+
 test('costly stage negative: wasted share under 25%', () => {
   const prs = [1, 2, 3, 4, 5].map((n) => ({ number: n, runs: [1, 2, 3, 4].map((i) => run(n, i, { stage: 'build', completed: i !== 1, cost: 1 })) }));
   // 5 runs of 20 wasted: share 5/20 = 25% exactly is at threshold, so use a larger clean base
@@ -116,13 +136,26 @@ test('plan limits: at most 3 proposals and 200 changed lines', () => {
 
 test('cooldown blocks classes named in a recent merged or open line-review PR', () => {
   const pulls = [
-    { created_at: at(3), body: prMarker(['nit/a']) },
+    { state: 'open', created_at: at(3), body: prMarker(['nit/a']) },
+    { state: 'closed', merged_at: at(3), created_at: at(5), body: prMarker(['nit/merged']) },
     { merged_at: at(20), body: prMarker(['nit/old']) },
-    { created_at: at(1), body: 'no marker' },
+    { state: 'open', created_at: at(1), body: 'no marker' },
   ];
   const blocked = coolingClasses(pulls, NOW);
   assert.ok(blocked.has('nit/a'));
+  assert.ok(blocked.has('nit/merged'));
   assert.ok(!blocked.has('nit/old'));
+});
+
+test('cooldown: an open line-review PR blocks its class at any age', () => {
+  const pulls = [{ state: 'open', created_at: at(40), body: prMarker(['nit/stale']) }];
+  assert.ok(coolingClasses(pulls, NOW).has('nit/stale'));
+  assert.ok(coolingClasses([{ state: 'open', created_at: '2026-11-20T00:00:00Z', body: prMarker(['nit/x']) }], Date.parse('2026-12-16')).has('nit/x'));
+});
+
+test('cooldown: a PR closed without merging starts no cooldown', () => {
+  const pulls = [{ state: 'closed', created_at: at(2), closed_at: at(1), merged_at: null, body: prMarker(['nit/abandoned']) }];
+  assert.equal(coolingClasses(pulls, NOW).has('nit/abandoned'), false);
 });
 
 test('markers are hidden HTML comments carrying the data', () => {

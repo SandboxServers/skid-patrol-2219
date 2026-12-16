@@ -77,9 +77,9 @@ export function detect({ prs, nits = [], now, days = THRESHOLDS.windowDays }) {
     s.runs += 1; s.total += r.cost ?? 0; if (!r.completed) { s.wasted += r.cost ?? 0; s.keys.push(r.key); }
     stages.set(r.stage, s);
   }
+  // The share is the stage's wasted spend over that stage's own spend (brief §2: "at least 25% of its spend").
   for (const [stage, s] of stages) {
-    const total = [...stages.values()].reduce((a, x) => a + x.total, 0);
-    if (s.runs >= THRESHOLDS.costlyRuns && total > 0 && s.wasted / total >= THRESHOLDS.costlyShare) {
+    if (s.runs >= THRESHOLDS.costlyRuns && s.total > 0 && s.wasted / s.total >= THRESHOLDS.costlyShare) {
       out.candidates.push({ class_key: `cost/${stage}`, signal: 'costly-stage', prs: [], citations: s.keys.slice(0, 5) });
     }
   }
@@ -114,13 +114,16 @@ export function limitPlan(proposals, changedLines) {
   return { kept, extra: proposals.slice(THRESHOLDS.maxProposals), tooLarge: changedLines > THRESHOLDS.maxChangedLines };
 }
 
-// Cooldown: classes named in a merged or open line-review PR (hidden marker in its body) within 14 days.
+// Cooldown: classes named in a line-review PR (hidden marker in its body). An open PR blocks its classes at any age
+// (brief §2: "already has an open one"). A merged PR blocks them for 14 days. A PR closed without merging blocks nothing.
 export const PR_MARKER = /<!-- skid-factory:line-review (\{.*?\}) -->/;
 export function coolingClasses(pulls, now) {
   const blocked = new Set();
   for (const p of pulls) {
-    const at = Date.parse(p.merged_at ?? p.created_at ?? '');
-    if (!Number.isFinite(at) || now - at > THRESHOLDS.cooldownDays * DAY) continue;
+    if (p.state !== 'open') {
+      const at = Date.parse(p.merged_at ?? '');
+      if (!Number.isFinite(at) || now - at > THRESHOLDS.cooldownDays * DAY) continue;
+    }
     const m = PR_MARKER.exec(p.body ?? '');
     if (!m) continue;
     try { for (const c of JSON.parse(m[1]).classes ?? []) blocked.add(c); } catch { /* malformed marker: ignore */ }
