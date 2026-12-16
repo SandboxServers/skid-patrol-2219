@@ -123,7 +123,9 @@ test('dispatch, workflow_run and tag routing', () => {
 });
 
 test('factory.reconcile: an issue repair wakes its agent at the planned hop and round, and nothing else', () => {
-  const rec = (client_payload, over = {}) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload }, { env, ...over });
+  // the live issue: open, approved by a human, unhalted, no pull request yet
+  const live = { open: true, halted: false, approved: true, approvedBy: 'human', openPr: false };
+  const rec = (client_payload, over = {}) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload }, { env, issue: live, ...over });
   const issueRepair = (over = {}) => ({ subject: { type: 'issue', number: 12 }, wake: 'cpp-implementer', hop: 1, round: 0, ...over });
   const ok = rec(issueRepair());
   assert.equal(ok.wake.length, 1);
@@ -142,6 +144,28 @@ test('factory.reconcile: an issue repair wakes its agent at the planned hop and 
   assert.equal(rec(issueRepair({ subject: { type: 'issue' } })).wake.length, 0);
   // a subject type the route does not know is refused
   assert.equal(rec(issueRepair({ subject: { type: 'tag', number: 3 } })).wake.length, 0);
+});
+
+test('factory.reconcile: an issue repair is refused unless the live issue is open, approved by a human, unhalted and without a PR', () => {
+  const rec = (issue) => route('repository_dispatch', {
+    action: 'factory.reconcile', sender: bot,
+    client_payload: { subject: { type: 'issue', number: 12 }, wake: 'cpp-implementer', hop: 1, round: 0 },
+  }, { env, issue });
+  const live = { open: true, halted: false, approved: true, approvedBy: 'human', openPr: false };
+  assert.equal(rec(live).wake.length, 1);
+  // a bot-added spec:approved never wakes an implementer, even when the label is on the issue
+  const botApproved = rec({ ...live, approvedBy: 'skid-factory[bot]' });
+  assert.equal(botApproved.wake.length, 0);
+  assert.match(botApproved.ignore, /was not set by a human/);
+  assert.equal(rec({ ...live, approvedBy: null }).wake.length, 0);
+  // closed, halted, not approved, a PR already open, a pull request, or an issue that could not be read
+  assert.match(rec({ ...live, open: false }).ignore, /is closed/);
+  assert.match(rec({ ...live, halted: true }).ignore, /is halted/);
+  assert.match(rec({ ...live, approved: false }).ignore, /is not approved/);
+  assert.match(rec({ ...live, openPr: true }).ignore, /already has an open pull request/);
+  assert.match(rec({ pull: true }).ignore, /is a pull request/);
+  assert.match(rec(undefined).ignore, /could not be read/);
+  assert.equal(rec({ ...live, open: false }).wake.length, 0);
 });
 
 test('factory.reconcile: a PR repair wakes only for the live head it names', () => {

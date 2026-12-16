@@ -39,6 +39,51 @@ test('check 1: approved issue with no run and no PR is repaired by a factory.rec
   }]);
 });
 
+test('check 1: a spec-writer hop from before the human approval does not block the repair, and the repair is hop 1', () => {
+  // Real threads look like this: the spec-writer (hop 2) posted before the approval, so the approval restarts the chain.
+  const { findings, repairs } = reconcile(load('check1-approved-after-spec-thread.json'), NOW);
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].action, 'repair');
+  assert.deepEqual(repairs, [{
+    key: 'approved:12', check: 1, attempt: 1,
+    effect: { op: 'dispatch', type: 'factory.reconcile', payload: { subject: { type: 'issue', number: 12 }, wake: 'cpp-implementer', hop: 1, round: 0 } },
+  }]);
+});
+
+test('check 1: a factory marker posted after the human approval means the chain is already moving (no repair)', () => {
+  const s = load('check1-approved-after-spec-thread.json');
+  s.issues[0].comments.push({ id: 7003, body: `Implementer picked it up. ${marker(1, 'cpp-implementer', 0)}`, createdAt: '2026-06-01T10:05:00Z', author: 'skid-factory[bot]', authorType: 'Bot', association: 'NONE' });
+  assert.deepEqual(reconcile(s, NOW).findings, []);
+});
+
+test('active run scope: an unrelated active run (not linked from the issue) does not hold a repair back', () => {
+  const s = load('check1-approved-no-run.json');
+  s.runs = [{ id: 777, name: 'Factory agents', path: '.github/workflows/factory.yml', status: 'in_progress', conclusion: null,
+    headSha: 'ffff000111222', createdAt: '2026-06-01T11:55:00Z', updatedAt: '2026-06-01T11:56:00Z', url: 'https://github.com/o/r/actions/runs/777' }];
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.equal(findings[0].action, 'repair');
+  assert.equal(repairs.length, 1);
+});
+
+test('active run scope: a run linked from the item\'s started comment means the item is waiting', () => {
+  const s = load('check1-approved-no-run.json');
+  s.issues[0].comments = [{ id: 8001, body: '⏳ **cpp-implementer** started · [watch the run](https://github.com/o/r/actions/runs/555)', createdAt: '2026-06-01T11:50:00Z', author: 'skid-factory[bot]', authorType: 'Bot', association: 'NONE' }];
+  s.runs = [{ id: 555, name: 'Factory agents', path: '.github/workflows/factory.yml', status: 'in_progress', conclusion: null,
+    headSha: null, createdAt: '2026-06-01T11:50:00Z', updatedAt: '2026-06-01T11:51:00Z', url: 'https://github.com/o/r/actions/runs/555' }];
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.equal(findings[0].action, 'waiting');
+  assert.deepEqual(repairs, []);
+});
+
+test('active run scope: the reconcile scan run itself never holds a repair back', () => {
+  const s = load('check1-approved-no-run.json');
+  s.runs = [{ id: 888, name: 'Factory reconcile', path: '.github/workflows/factory-reconcile.yml', status: 'in_progress', conclusion: null,
+    headSha: 'main0000', createdAt: '2026-06-01T11:59:00Z', updatedAt: '2026-06-01T11:59:00Z', url: 'https://github.com/o/r/actions/runs/888' }];
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.equal(findings[0].action, 'repair');
+  assert.equal(repairs.length, 1);
+});
+
 test('check 2: an orphaned started comment whose run completed is edited in place to its outcome', () => {
   const { findings, repairs } = reconcile(load('check2-orphan-started.json'), NOW);
   assert.equal(findings.length, 1);

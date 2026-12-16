@@ -229,6 +229,10 @@ async function cmdRoute(a) {
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
+  // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
+  const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
+    ? Number(payload.client_payload.subject.number) : undefined;
+  const issue = gh && Number.isInteger(liveIssue) ? await issueInfo(gh, liveIssue) : undefined;
   // verify is skipped for docs-only or story-only changes, and for pull requests that close no pinned issue.
   const pinned = event === 'repository_dispatch' && payload.action === 'verify.requested' && gh && Number.isInteger(payload.client_payload?.pr)
     ? (await specForPr(gh, payload.client_payload.pr).catch((e) => { console.error(`could not read the contract of #${payload.client_payload.pr}: ${e.message}`); return { pinned: false }; })).pinned : undefined;
@@ -243,7 +247,7 @@ async function cmdRoute(a) {
   const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
   // The docs batch's facts are read only when a docs decision can follow (see needsDocsFacts); offline, none are read.
   const docs = gh && needsDocsFacts(event, payload) ? await docsFacts(gh) : undefined;
-  const decision = route(event, payload, { files, pr, spec, pinned, amend, nits, docs });
+  const decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -416,6 +420,29 @@ export async function routeComment(gh, payload, decision) {
   if (note) await execute(gh, [note]);
   const outcome = note ? 'notice posted' : `nothing to post (${accepted ? 'accepted' : ign.reason})`;
   summary(`Amendment ${who} checked (${seen}): ${accepted ? 'accepted' : `ignored: ${ign.reason}`}; ${outcome}.`);
+}
+
+/**
+ * The live state a reconcile repair on an issue is checked against: open, halted, approved, who last set
+ * spec:approved (a human or a bot), and whether an open pull request already closes it. Undefined when it
+ * cannot be read, which refuses the repair.
+ */
+async function issueInfo(gh, number) {
+  try {
+    const i = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+    if (i.pull_request) return { pull: true };
+    const labels = (i.labels ?? []).map((l) => l.name);
+    const events = await gh.paged(`/repos/{repo}/issues/${number}/events`);
+    const approval = events.filter((e) => e.event === 'labeled' && e.label?.name === LABELS.specApproved).pop();
+    const prs = await gh.paged('/repos/{repo}/pulls?state=open');
+    return {
+      open: i.state === 'open',
+      halted: labels.includes(LABELS.halted),
+      approved: labels.includes(LABELS.specApproved),
+      approvedBy: approval ? (classifySender(approval.actor) === 'human' ? 'human' : (approval.actor?.login ?? null)) : null,
+      openPr: prs.some((p) => linkedIssueNumber(p.body, p.head?.ref) === number),
+    };
+  } catch (e) { console.error(`could not read issue #${number}: ${e.message}`); return undefined; }
 }
 
 /** Who opened a PR (the first hop marker in its body names the agent), and its state. */

@@ -27,6 +27,8 @@ export const ATTEMPTS_PER_ITEM = 2;
 export const ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
+/** The scan itself runs in this workflow; its own run must never hold back a repair. */
+const SCAN_WORKFLOW = 'Factory reconcile';
 const STARTED_RE = /^⏳ \*\*([\w-]+)\*\* started(?: · \[watch the run\]\(([^)\s]+)\))?/m;
 const ITEM_RE = /<!-- skid-factory:reconcile item=(\S+) n=(\d+)(?: at=(\S+))? -->/g;
 const SIG_RE = /<!-- skid-factory:reconcile-sig=([0-9a-f]+) -->/;
@@ -38,6 +40,7 @@ const halted = (x) => (x.labels ?? []).includes(LABELS.halted);
 /** Forks never get repairs; bot-authored items by non-members are not the factory's to touch. */
 const ignored = (x) => Boolean(x.fork) || (Boolean(x.bot) && !x.member);
 const runIdOf = (url) => { const m = /\/actions\/runs\/(\d+)/.exec(url ?? ''); return m ? Number(m[1]) : null; };
+const isScanRun = (r) => r.name === SCAN_WORKFLOW || r.path === '.github/workflows/factory-reconcile.yml';
 const short = (sha) => String(sha ?? '').slice(0, 7);
 
 /** Attempts recorded in the tracking comment: item key -> { n, at }. */
@@ -81,10 +84,20 @@ function fix(ctx, { key, check, message, texts = [], build }) {
   return finding;
 }
 
+/**
+ * Whether an agent run is working on this item: a run that one of the item's started comments links to, or,
+ * for a pull request, a run on its head. The reconcile scan never counts, and an unrelated run never holds an
+ * item back (so an issue, which has no head, waits only on its own linked run).
+ */
+function activeFor(runs, item) {
+  const linked = new Set((item.comments ?? []).map((c) => STARTED_RE.exec(c.body ?? '')?.[2]).map(runIdOf).filter((id) => id !== null));
+  return runs.some((r) => ACTIVE.has(r.status) && !isScanRun(r) && (linked.has(r.id) || (Boolean(item.headSha) && r.headSha === item.headSha)));
+}
+
 /** A repair that wakes an agent: only through route (factory.reconcile), with hop = next step of the chain. */
 function wakeRepair(ctx, { key, check, message, item, texts, subject, wake, round }) {
   if (!wake) return fix(ctx, { key, check, message });
-  if (ctx.active(item.headSha)) { const f = fix(ctx, { key, check, message }); f.action = 'waiting'; f.why = 'an agent run is active'; return f; }
+  if (ctx.active(item)) { const f = fix(ctx, { key, check, message }); f.action = 'waiting'; f.why = 'an agent run is active'; return f; }
   const hop = nextHop(latestHop(texts));
   if (hop === null) {
     const f = fix(ctx, { key, check, message }); f.action = 'halted'; f.why = `the chain has used its ${MAX_HOPS} steps`; return f;
@@ -108,7 +121,7 @@ export function reconcile(s, now) {
     findings: [],
     repairs: [],
     attempts: parseAttempts(s.tracking?.body),
-    active: (headSha) => (s.runs ?? []).some((r) => ACTIVE.has(r.status) && (!headSha || r.headSha === headSha)),
+    active: (item) => activeFor(s.runs ?? [], item),
   };
   const issues = s.issues ?? [];
   const prs = s.prs ?? [];
@@ -118,7 +131,11 @@ export function reconcile(s, now) {
   // 1. Approved issue with no run and no PR (approval by a human, brief and plan present).
   for (const i of issues) {
     if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || halted(i) || ignored(i)) continue;
-    if (!older(i.approvedAt, nowMs) || latestHop(i.texts ?? []) > 0) continue;
+    if (!older(i.approvedAt, nowMs)) continue;
+    // Only factory activity after this approval counts: a spec-writer's hop from before it is the chain the
+    // approval restarts. A comment with no timestamp counts as after (the safe side: no repair).
+    const afterApproval = (i.comments ?? []).filter((c) => !c.createdAt || time(c.createdAt) >= time(i.approvedAt)).map((c) => c.body ?? '');
+    if (latestHop(afterApproval) > 0) continue;
     if (prs.some((p) => p.linked === i.number && p.state === 'open')) continue;
     const key = `approved:${i.number}`;
     const kind = kindsOf(i.labels ?? [])[0];
@@ -129,7 +146,8 @@ export function reconcile(s, now) {
       continue;
     }
     wakeRepair(ctx, {
-      key, check: 1, item: i, texts: i.texts ?? [], subject, wake: IMPLEMENTER_FOR[kind],
+      // No factory marker since the approval, so the next step is hop 1: the approval restarts the chain.
+      key, check: 1, item: i, texts: afterApproval, subject, wake: IMPLEMENTER_FOR[kind],
       round: 0, message: `#${i.number} is approved with no run and no PR after ${GRACE_MS / 60000} minutes`,
     });
   }
@@ -180,7 +198,7 @@ export function reconcile(s, now) {
       });
     }
     for (const c of started(p)) {
-      if (ctx.active(p.headSha)) continue;
+      if (ctx.active(p)) continue;
       const m = STARTED_RE.exec(c.body);
       fix(ctx, {
         key: `closed-pr-started:${p.number}:${c.id}`, check: 4,

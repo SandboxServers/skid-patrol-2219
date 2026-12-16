@@ -221,6 +221,25 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
 }
 
 /**
+ * A dispatch that wakes an implementer on an issue is checked against the live issue: it must still be an open,
+ * approved, unhalted issue that a human approved and that has no open pull request yet. A stale or forged
+ * repair (closed issue, bot-added approval, work already in a PR) must not wake an agent.
+ * @param {number} number the issue the repair names
+ * @param {null | undefined | { pull?: boolean, open: boolean, halted: boolean, approved: boolean, approvedBy: 'human' | string | null, openPr: boolean }} info
+ * @returns {string|null} why the dispatch is refused, or null
+ */
+export function liveIssueRefusal(number, info) {
+  if (!info) return `issue #${number} could not be read`;
+  if (info.pull) return `#${number} is a pull request, not an issue`;
+  if (!info.open) return `issue #${number} is closed`;
+  if (info.halted) return `issue #${number} is halted`;
+  if (!info.approved) return `issue #${number} is not approved (${LABELS.specApproved} is not set)`;
+  if (info.approvedBy !== 'human') return `${LABELS.specApproved} on issue #${number} was not set by a human (${info.approvedBy ?? 'unknown'})`;
+  if (info.openPr) return `issue #${number} already has an open pull request`;
+  return null;
+}
+
+/**
  * A `factory.reconcile` repair (factory-reconcile.yml, write job) wakes one agent on an item it found stuck.
  * reconcile.mjs computed the hop and round from the item's own markers; route checks them and passes them on.
  * The round is never incremented: a repair continues the pull request's current fix round.
@@ -235,6 +254,8 @@ function routeReconcile(p, ctx) {
   const number = Number(s.number);
   if (!Number.isInteger(number) || number < 1) return { wake: [], ignore: 'reconcile repair has no subject number' };
   if (s.type === 'issue') {
+    const why = liveIssueRefusal(number, ctx.issue);
+    if (why) return { wake: [], ignore: why };
     return { wake: [{ ...wake(p.wake, { type: 'issue', number }, { data: p }), hop, round }] };
   }
   if (s.type !== 'pr') return { wake: [], ignore: `reconcile repair has subject type ${s.type}` };
