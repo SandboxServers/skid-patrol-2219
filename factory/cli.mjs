@@ -58,7 +58,7 @@ import { packageMarkerOf } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
 import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
-import { resolveForSubject, postPointer, artifactDir, SAFE_ARTIFACT, chosenFromResolution } from './lib/checkpoint-gh.mjs';
+import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
 import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
 import { tmpdir } from 'node:os';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
@@ -1393,25 +1393,6 @@ const briefReason = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 200);
  * sets no label and dispatches nothing. Its git work writes no branch; the bundle is fetched under a scratch ref that
  * is removed before it returns. Any failure is a fresh start, and the file says why.
  */
-/**
- * Fetch one checkpoint artifact by its run id with `gh run download` (#91). The run id and artifact name are checked
- * before they reach the command line, and the download goes under the artifacts directory. Returns the directory
- * when it holds a manifest, else null. Never throws: the resolver treats a missing artifact as a fresh start.
- */
-function downloadCheckpointArtifact(artifactsDir) {
-  return (p) => {
-    const runId = String(p?.runId ?? '');
-    const artifact = String(p?.artifact ?? '');
-    if (!/^\d{1,20}$/.test(runId) || !SAFE_ARTIFACT.test(artifact)) return null;
-    const args = ['run', 'download', runId, '--name', artifact, '--dir', join(artifactsDir, artifact)];
-    const repo = process.env.GITHUB_REPOSITORY ?? '';
-    if (/^[\w.-]+\/[\w.-]+$/.test(repo)) args.push('--repo', repo);
-    const r = spawnSync('gh', args, { cwd: process.cwd(), encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
-    if (r.error || r.status !== 0) return null;
-    return artifactDir(artifactsDir, artifact);
-  };
-}
-
 async function cmdCheckpointResolve(a) {
   const w = parseWake(a);
   const subject = w.subject ?? {};
@@ -1424,7 +1405,7 @@ async function cmdCheckpointResolve(a) {
   const defaultTip = tip.status === 0 ? tip.stdout.trim() : null;
   let r;
   try {
-    r = await resolveForSubject({ gh: client(), subject, artifactsDir, deps: gitDeps(process.cwd()), defaultTip, fetchArtifact: downloadCheckpointArtifact(artifactsDir) });
+    r = await resolveForSubject({ gh: client(), subject, artifactsDir, deps: gitDeps(process.cwd()), defaultTip, download: ghRunDownload });
   } catch (e) {
     r = { chosen: null, skipped: [{ run: null, step: 'resolve', reason: briefReason(e) }] };
   }

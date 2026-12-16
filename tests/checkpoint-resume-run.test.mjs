@@ -83,10 +83,11 @@ function current({ amendments = [], addedByTriagePlus = {}, specApproved = true,
 
 /**
  * Resolve the captured checkpoint against `cur` in `repo` and write the resolution file the way cmdCheckpointResolve
- * does (the artifact is copied under its own name, as a download would be). Returns the resolver's result.
+ * does, with the artifact downloaded to its run's directory (artifacts/<run>/<artifact>), as the workflow does. Returns the
+ * resolver's result.
  */
 function resolveInto(f, repo, cur, outDir, { subject = ISSUE } = {}) {
-  const src = join(f.root, 'artifacts', ARTIFACT);
+  const src = join(f.root, 'artifacts', '123', ARTIFACT);
   rmSync(src, { recursive: true, force: true });
   cpSync(f.out, src, { recursive: true });
   const pointer = { runId: '123', artifact: ARTIFACT, integrity: manifestOf(f.out).integrity, expired: false };
