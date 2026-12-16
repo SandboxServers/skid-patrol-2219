@@ -986,10 +986,6 @@ function mergeRunJson(outDir, fields) {
 }
 
 /**
- * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
- * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
- */
-/**
  * The round record a full code-reviewer review leaves on its PR (#122). An incremental round does not rewrite it: the
  * record stays the last full review's. Returns no effects for other agents, other subjects and an incremental round.
  */
@@ -1006,6 +1002,27 @@ export async function roundRecordEffects({ gh, agent, w, result, outDir }) {
   });
 }
 
+/**
+ * Writes the round record after the review's own effects have landed. Best-effort: a failed write is logged and the
+ * apply carries on, so thread events, verify and the summary still run. The next round then reads the older record,
+ * which at worst asks for a full review. Returns whether a record was written.
+ */
+export async function storeRoundRecord({ gh, agent, w, result, outDir }) {
+  try {
+    const effects = await roundRecordEffects({ gh, agent, w, result, outDir });
+    if (!effects.length) return false;
+    await execute(gh, effects);
+    return true;
+  } catch (e) {
+    console.error(`round record not written: ${e.message}`);
+    return false;
+  }
+}
+
+/**
+ * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
+ * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
+ */
 async function executeRecording(gh, effects, outDir, subject) {
   const landed = [];
   try {
@@ -1120,12 +1137,14 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
   const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency });
-  // The record goes after the review's own effects: it is read back by the next round, never by this one.
-  const effects = [...useStartComment(planned, w.start, w.subject?.number, agent, runUrl), ...await roundRecordEffects({ gh, agent, w, result, outDir })];
+  const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
+  // The round record goes after the review's own effects and is read back by the next round, never by this one.
+  // It is not behind the incremental switch: a full review always leaves one (#122 amendment 7767434209).
+  const recorded = await storeRoundRecord({ gh, agent, w, result, outDir });
   if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
-  summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
+  summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
   const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];

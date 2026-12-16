@@ -5,6 +5,7 @@
 
 import { factoryBotLogin, INCREMENTAL_REVIEW_ENABLED, REVIEW_BOUNDARY_PATHS, INCREMENTAL_THRESHOLDS } from './config.mjs';
 import { readThreads } from './github.mjs';
+import { ownerOf, threadText } from './threads.mjs';
 import {
   buildRecord, decideReviewMode, incrementalPackage, pinHashes, readRecord, recordCommentId, RECORD_MAX_CHARS,
 } from './review-round.mjs';
@@ -32,11 +33,26 @@ export async function prPatches(gh, number) {
 }
 
 const FAILING_STATES = new Set(['failure', 'error']);
+// A completed check run that did not succeed, skip or stay neutral is a failure. In-progress runs are not failures yet.
+const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 
-/** The names of the failing commit statuses on a head SHA (the latest status per context). */
+/**
+ * The names of the failing checks on a head SHA: the legacy commit statuses (the latest per context) and the check
+ * runs (the latest per name). Both are read, because Actions reports as check runs and the legacy endpoint is empty
+ * for them. A list that GitHub truncates throws, so the round is full rather than blind.
+ */
 export async function failingChecks(gh, sha) {
-  const combined = await gh.req('GET', `/repos/{repo}/commits/${sha}/status`);
-  return (combined?.statuses ?? []).filter((s) => FAILING_STATES.has(s.state)).map((s) => String(s.context));
+  const combined = await gh.req('GET', `/repos/{repo}/commits/${sha}/status?per_page=100`);
+  const statuses = combined?.statuses ?? [];
+  if ((combined?.total_count ?? statuses.length) > statuses.length) throw new Error('commit statuses truncated');
+  const runs = await gh.req('GET', `/repos/{repo}/commits/${sha}/check-runs?per_page=100`);
+  const checkRuns = runs?.check_runs ?? [];
+  if ((runs?.total_count ?? checkRuns.length) > checkRuns.length) throw new Error('check runs truncated');
+  const failingStatus = statuses.filter((s) => FAILING_STATES.has(s.state)).map((s) => String(s.context));
+  const failingRun = checkRuns
+    .filter((r) => r.status === 'completed' && !PASSING_CONCLUSIONS.has(r.conclusion))
+    .map((r) => String(r.name));
+  return [...new Set([...failingStatus, ...failingRun])];
 }
 
 /**
@@ -172,13 +188,18 @@ export async function reviewRoundPlan({
   const prev = ctx.record.record;
   const patches = new Map(ctx.files.map((f) => [f.path, f.patch]));
   const changed = decision.changed.map((path) => ({ path, patch: patches.get(path) ?? null }));
+  // The package carries the threads this reviewer opened, as the text it wrote (normalizeThread keeps the first
+  // comment as firstBody). Human threads and other reviewers' threads are not the code-reviewer's to judge.
+  const threads = ctx.threads
+    .filter((t) => t.factory && !t.resolved && ownerOf(t) === 'code-reviewer')
+    .map((t) => ({ id: t.id, path: t.path, line: t.line, body: threadText(t) }));
   const pkg = incrementalPackage({
     previous: prev,
     requirements: REQUIREMENTS,
     contract: prev.contract,
     changed,
     tests,
-    threads: ctx.threads.filter((t) => !t.resolved),
+    threads,
     nonce,
   });
   return { incremental: pkg.text, review: reviewFields('incremental', triggers, decision.changed, decision.audit) };
