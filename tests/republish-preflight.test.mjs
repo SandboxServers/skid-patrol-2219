@@ -68,7 +68,14 @@ before(async () => {
     const bot = { login: BOT, type: 'Bot' };
     if (req.method === 'GET') {
       if (path === '/repos/o/r/issues/88') return send(200, { title: 't', state: api.state ?? 'open', user: { login: 'h' }, labels: (api.labels ?? ['spec:approved']).map((name) => ({ name })), body: '' });
-      if (path === '/repos/o/r/issues/88/comments') return send(200, [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: c.user ?? bot, created_at: '2026-01-01T00:00:00Z' })));
+      if (path === '/repos/o/r/issues/88/comments') {
+        // Paged like GitHub: per_page and page select a slice, oldest first. Without per_page the whole list comes back.
+        const q = new URL(req.url, 'http://stub').searchParams;
+        const all = [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: c.user ?? bot, created_at: '2026-01-01T00:00:00Z' }));
+        const per = Number(q.get('per_page') ?? all.length);
+        const page = Number(q.get('page') ?? 1);
+        return send(200, all.slice((page - 1) * per, page * per));
+      }
       if (path === '/repos/o/r/issues/comments/11') return send(200, { id: 11, body: api.startBody ?? '', user: bot, created_at: '2026-01-01T00:00:00Z' });
       if (path === '/repos/o/r/pulls/97') return send(200, api.pr ?? { state: 'open', body: 'Closes #88', head: { sha: api.liveHead ?? PR_HEAD, ref: 'factory/issue-88' } });
       if (path === '/repos/o/r/pulls') return send(200, api.openPrs ?? []);   // the open-PR lookup a duplicate create falls back to
@@ -459,6 +466,29 @@ test('--resume on a stale claim skips a comment that already landed, by its effe
   assert.match(r.stdout, /--resume: skipped comment \(the comment is already posted\)/);
   const again = posts('/repos/o/r/issues/88/comments').filter((p) => p.body.includes(tag));
   assert.equal(again.length, 0, 'the landed comment is not posted twice');
+  assert.equal(posts('/repos/o/r/pulls').length, 1, 'the pull request, which did not land, is still opened');
+});
+
+test('--resume finds a landed comment past the first 100 comments of a busy thread', async () => {
+  const out = artifact({ res: { ...result, closes: false, body_markdown: 'B\n\nCloses #88' } });
+  reset(); dropRemoteBranch();
+  const plan = JSON.parse((await republish(out, { dry: true })).stdout);
+  const landed = plan.effects.find((e) => e.op === 'comment');
+  assert.ok(landed, 'the plan has a comment effect');
+  const tag = /<!-- skid-factory:republish-effect run=123 i=\d+ -->/.exec(landed.body)[0];
+  // 2 pinned comments + 120 others, then the earlier attempt's post: the tagged comment is the 123rd, on page 2.
+  const filler = Array.from({ length: 120 }, (_, i) => ({ id: 2000 + i, body: `discussion ${i}`, user: { login: 'someone', type: 'User' } }));
+  reset({
+    startBody: `Start text\n\n${claimFor(minutesAgo(31))}`,
+    comments: [...goodComments, ...filler],
+    posted: [{ id: 900, body: `an earlier post\n\n${tag}`, user: { login: BOT, type: 'Bot' } }],
+  });
+  dropRemoteBranch();
+  const r = await republish(out, { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--resume: skipped comment \(the comment is already posted\)/);
+  const again = posts('/repos/o/r/issues/88/comments').filter((p) => p.body.includes(tag));
+  assert.equal(again.length, 0, 'the comment on page 2 is found, so it is not posted again');
   assert.equal(posts('/repos/o/r/pulls').length, 1, 'the pull request, which did not land, is still opened');
 });
 

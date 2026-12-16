@@ -1763,7 +1763,7 @@ async function subjectIssue(gh, subject) {
 async function markLanded(gh, effects, runId, repo) {
   const comments = new Map();
   const commentsOf = async (n) => {
-    if (!comments.has(n)) comments.set(n, await gh.req('GET', `/repos/{repo}/issues/${n}/comments?per_page=100`));
+    if (!comments.has(n)) comments.set(n, await gh.paged(`/repos/{repo}/issues/${n}/comments`));
     return comments.get(n);
   };
   for (const [i, e] of effects.entries()) {
