@@ -429,8 +429,12 @@ test('the tracking issue never wakes an agent (route ignores its events)', () =>
 test('factory.yml dispatches factory.reconcile and never triggers on unlabeled (no loop)', () => {
   const text = readFileSync(join(ROOT, '.github', 'workflows', 'factory.yml'), 'utf8');
   assert.match(text, /factory\.reconcile/);
-  // main's dependency wait clears on a PR unlabel; the reconcile dispatch itself must not.
-  assert.doesNotMatch(text.replace(/^ {4}types: \[opened, synchronize, reopened, ready_for_review, closed, unlabeled\]\r?\n/m, ''), /\bunlabeled\b/);
+  // main's dependency wait clears on a PR unlabel; the reconcile dispatch itself must not. The only other unlabel is
+  // the router's wake for awaiting:lore (#179: the job-level gate mirrors routes.mjs's wake set), which never dispatches.
+  const rest = text
+    .replace(/^ {4}types: \[opened, synchronize, reopened, ready_for_review, closed, unlabeled\]\r?\n/m, '')
+    .replace(/\(github\.event\.action == 'unlabeled' && github\.event\.label\.name == 'awaiting:lore'\)/g, '');
+  assert.doesNotMatch(rest, /\bunlabeled\b/);
 });
 
 test('factory-reconcile.yml: no model call, scan job is read-only, only write job holds write scopes', () => {

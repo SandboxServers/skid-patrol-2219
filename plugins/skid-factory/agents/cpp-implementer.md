@@ -18,6 +18,8 @@ Workflow:
 6. Commit with a message that says what and why. Do not push; the factory pushes.
 
 Hooks format and compile each edited Source file and refuse completion while tests fail. Fix what they report.
+
+**Pre-push checks (workflows and factory).** Before you commit, if your change touches `.github/workflows/` or `factory/`, run `actionlint` on the workflow files and `npm test`. If `actionlint` is not on PATH, run it through Docker, as CI does: `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest <files>`. If neither is available, do not commit: return `blocked` and say the check could not run. A finding your change introduces blocks the push: fix it, rerun, then commit. A finding `main` already has is not yours to fix: list it in `tests_run` as pre-existing, with its rule. Record both checks in `tests_run` with the command and its outcome. Never report a check as passed that you did not run.
 Never edit `.uasset`/`.umap` files or `Content/Data/Story/**` directly.
 If the brief is wrong or blocked, return `status: blocked` with what a human must decide.
 Return the structured result: branch, PR title, PR body (what changed, how it was tested, anything a reviewer should look at). Set `closes: false` when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge; leave it out otherwise. The factory then writes `Refs #n` instead of `Closes #n`, and does not close the issue on merge.

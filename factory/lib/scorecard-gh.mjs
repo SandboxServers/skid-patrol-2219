@@ -3,7 +3,8 @@
 
 import { factoryBotLogin, LABELS } from './config.mjs';
 import { parseLedger, addRun, addThreadEvents, mergeLedgers, runEntry, render, aggregate, ledgerMarker, MAX_BODY, SCORECARD_TAG } from './scorecard.mjs';
-import { readThreads } from './github.mjs';
+import { readThreads, linkedIssueNumber } from './github.mjs';
+import { workflowCostFor } from './workflow-cost-gh.mjs';
 
 /** A commit the factory made: its own bot account, or the identity its jobs commit under. */
 export function isFactoryCommit(c, bot) {
@@ -34,6 +35,9 @@ export async function fetchFacts(gh, subject, bot = factoryBotLogin()) {
       commits: commits.map((c) => ({ author: c.author?.login ?? c.commit?.author?.name, bot: isFactoryCommit(c, bot), at: c.commit?.committer?.date ?? null })),
       reviews: reviews.filter((r) => r.user?.login === bot).length,
       files: pr.changed_files, additions: pr.additions, deletions: pr.deletions,
+      // What the Workflow cost needs (#179): the branch, the commits, the head, and the linked issue (for its window).
+      head_ref: pr.head?.ref ?? null, head_sha: pr.head?.sha ?? null, shas: commits.map((c) => c.sha),
+      issue: linkedIssueNumber(pr.body, pr.head?.ref) ?? null,
     };
     // Human review threads are a count for the retro only. Reading them needs GraphQL; without it the row is left out.
     try {
@@ -104,6 +108,7 @@ export async function finalizeCard(gh, subject) {
   if (!cards.length) return null;
   const facts = await fetchFacts(gh, subject, bot);
   let ledger = mergeLedgers(...cards.map((c) => parseLedger(c.body)));
+  if (subject.type === 'pr') ledger = { ...ledger, workflow: await workflowFor(gh, subject, facts, ledger) };
   let body = rolledUp(ledger, facts, subject);
   await publish(gh, cards, body);
   // A writer that read the card before our PATCH can land its write after it (GitHub has no compare-and-swap on
@@ -120,6 +125,16 @@ export async function finalizeCard(gh, subject) {
     await publish(gh, fresh, body).catch(() => {});
   }
   return body;
+}
+
+/**
+ * The PR's Workflow cost, read now (#179). It never throws: a failed read is kept as its cause, so the card shows –
+ * with the reason instead of failing the job.
+ */
+async function workflowFor(gh, subject, facts, ledger) {
+  const now = new Date().toISOString();
+  try { return await workflowCostFor(gh, { number: subject.number, facts, ledgerRuns: ledger.runs, now }); }
+  catch (e) { return { v: 1, error: `the Actions API could not be read (${String(e.message).slice(0, 120)})`, computed_at: now }; }
 }
 
 async function publish(gh, cards, body) {

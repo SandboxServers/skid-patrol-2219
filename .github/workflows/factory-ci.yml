@@ -14,7 +14,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Hosted checks. Skipped only when scope says the new commits are the factory's and change no checked file (#179).
+  # A skipped job satisfies the required check. If scope itself failed, harness still runs: a failed scope never skips it.
   harness:
+    needs: scope
+    if: always() && !(needs.scope.result == 'success' && needs.scope.outputs.harness == 'false')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,6 +47,7 @@ jobs:
       contents: read
     outputs:
       runtime: ${{ steps.scope.outputs.runtime }}
+      harness: ${{ steps.scope.outputs.harness }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,10 +57,12 @@ jobs:
         with:
           node-version: 22
       - id: scope
-        run: node factory/cli.mjs scope --base "$BASE" --head "$HEAD"
+        run: node factory/cli.mjs scope --base "$BASE" --head "$HEAD" --previous "$PREVIOUS"
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The head before a push to a pull request (synchronize only); empty for any other event.
+          PREVIOUS: ${{ github.event.action == 'synchronize' && github.event.before || '' }}
 
   # A workflow change that calls a cli.mjs subcommand the default branch lacks must name it in the description
   # (`New CLI subcommands: <name>`): apply's finalize skips until the change merges, and the reviewer should know.

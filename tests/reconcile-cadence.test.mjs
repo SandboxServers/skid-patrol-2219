@@ -178,5 +178,7 @@ test('the watchdog is its own job beside route, holds actions: write only, and c
   assert.doesNotMatch(dog, /needs:/, 'routing does not wait on the watchdog');
   assert.match(dog, /node factory\/reconcile-watchdog\.mjs/);
   assert.doesNotMatch(dog, /node factory\/cli\.mjs/, 'it wakes no agent through cli.mjs');
-  assert.match(dog, /if: github\.event_name != 'issue_comment'/);
+  // The watchdog's gate is the router's wake set (#179), not the old blanket "every event but issue_comment".
+  assert.doesNotMatch(dog, /if: github\.event_name != 'issue_comment'/);
+  assert.match(dog, /github\.event_name == 'schedule'/);
 });
