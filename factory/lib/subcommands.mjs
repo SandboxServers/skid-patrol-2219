@@ -104,7 +104,9 @@ export function checkSubcommands({ headSource, baseSource, workflows = [], body 
   const message = [
     `This pull request calls factory/cli.mjs subcommand${added.length > 1 ? 's' : ''} that the default branch's cli.mjs lacks: ${where}.`,
     'Until it merges, apply\'s finalize step skips with a notice, so the run records no outcome. The first runs after the merge are the first real test of that path.',
-    'Add this line to the pull request description, then edit the description again so this check re-runs:',
+    // Factory CI runs on opened, synchronize and reopened only: editing the description does not re-run it, and a
+    // re-run from the UI reuses the old event payload. So the author pushes a commit (an empty one is fine) or reopens.
+    'Add this line to the pull request description, then push a commit (an empty one is fine) or close and reopen the pull request so this check re-runs:',
     '',
     `${SUBCOMMAND_LINE} ${added.join(', ')}`,
   ].join('\n');
