@@ -325,3 +325,12 @@ test('cli bundle docs-keeper: refuses code, story data and binaries, and writes 
     assert.ok(!r.bundled, bad);
   }
 });
+
+test('parseWatermark with CRLF still rejects extra lines, extra CRs and a short SHA', () => {
+  assert.equal(parseWatermark(`${SHA}\r\n`), SHA);
+  assert.equal(parseWatermark(`${SHA}\r\n\r\n`), null);
+  assert.equal(parseWatermark(`${SHA}\r\nextra`), null);
+  assert.equal(parseWatermark(`${SHA}\r\r\n`), null);
+  assert.equal(parseWatermark(`\r\n${SHA}`), null);
+  assert.equal(parseWatermark(`${SHA.slice(0, 39)}\r\n`), null);
+});
