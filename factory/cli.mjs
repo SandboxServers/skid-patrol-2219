@@ -57,7 +57,7 @@ import { finalizeRun } from './lib/finalize.mjs';
 import { decompose, blockersOf } from './lib/decompose.mjs';
 import { packageMarkerOf } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
-import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
+import { captureCheckpoint, committedRunMetadata } from './lib/checkpoint-capture.mjs';
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
 import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
 import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
@@ -1582,6 +1582,8 @@ function cmdBundle(a) {
   writeFileSync(join(dirname(resultPath) || '.', 'base.json'), JSON.stringify(baseRecord(plan.remote, remoteTip(plan.remote)), null, 2));
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  // Run records are never committed, for any agent: a forced `git add` is refused here, before any bundle is written.
+  refuseRunMetadata(`refs/heads/${plan.local}`, 'bundle refused');
   if (agent === 'nit-sweeper') {
     // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
     const touched = changedVsMain(`refs/heads/${plan.local}`);
@@ -1595,6 +1597,15 @@ function cmdBundle(a) {
   }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
+}
+
+/**
+ * Throws when the branch at `ref` changes run metadata (out/, transcript/) against main. The whole branch is refused, never
+ * stripped: a bundle with a record in it is not pushed at all. Used by the bundle step and, on the trusted side, the push.
+ */
+function refuseRunMetadata(ref, verb) {
+  const meta = committedRunMetadata(changedVsMain(ref));
+  if (meta.length) throw new Error(`${verb}: run metadata is committed: ${meta.join(', ')}`);
 }
 
 /**
@@ -1648,6 +1659,8 @@ export async function pushBundle({ bundle, plan, agent, result, subject, gh }) {
   }
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  // The trusted check: the branch is recomputed from the bundle here, so a bundle from an older or hand-made job is refused too.
+  refuseRunMetadata(`refs/factory-incoming/${plan.remote}`, 'push refused');
   if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
   const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);

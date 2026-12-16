@@ -46,10 +46,27 @@ export function normalisePath(path) {
   return { path: clean.join('/'), escapes };
 }
 
+// Run records and raw transcripts at the repository root. Matched on a normalised path, case-insensitively, so
+// `out\pins.json`, `./OUT/pins.json` and `out./pins.json` are the same as `out/pins.json`. `outbound/` is not.
+const RUN_METADATA = /^(out|transcript)(\/|$)/i;
+
+/**
+ * The paths in `files` that are run metadata (under `out/` or `transcript/`, or the folder itself), in order, without
+ * repeats. Empty means none is. Used by the bundle step (agent job), the push step (apply job) and checkpoint refusals.
+ */
+export function runMetadataPaths(files) {
+  const bad = [];
+  for (const f of Array.isArray(files) ? files : []) {
+    if (RUN_METADATA.test(normalisePath(f).path)) bad.push(String(f));
+  }
+  return [...new Set(bad)];
+}
+
 /** Why a path may not travel in a checkpoint patch, or null when it may. Story CSVs are refused for everyone but story-writer. */
 export function refusePath(path, agent = '') {
   const { path: p, escapes } = normalisePath(path);
   if (escapes) return `path leaves the repository: ${String(path)}`;
+  if (RUN_METADATA.test(p)) return `run metadata is committed: ${p}`;
   if (WORKFLOW.test(p)) return `workflow files are never carried in a checkpoint: ${p}`;
   if (RUNNER_CONFIG.some((re) => re.test(p))) return `runner setup is never carried in a checkpoint: ${p}`;
   if (BINARY.test(p)) return `binary assets are edited only in the editor: ${p}`;
