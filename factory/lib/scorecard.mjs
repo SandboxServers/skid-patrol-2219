@@ -48,6 +48,7 @@ export function runEntry(t) {
     entry.runner = runner;
     entry.slot = t.infra?.slot ?? t.slot ?? null;
   }
+  if (t.work != null) entry.work = t.work;
   return entry;
 }
 
