@@ -986,6 +986,16 @@ function mergeRunJson(outDir, fields) {
 }
 
 /**
+ * The scope of this round's review as the run wrote it (#122 part 2b): an incremental round may close only the threads
+ * on the files it was given. A full round, or a run with no run.json, has no scope and closes as before.
+ */
+export function reviewScope(outDir) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental') return undefined;
+  return { mode: 'incremental', changed: Array.isArray(run.review_changed) ? run.review_changed : [] };
+}
+
+/**
  * The round record a full code-reviewer review leaves on its PR (#122). An incremental round does not rewrite it: the
  * record stays the last full review's. Returns no effects for other agents, other subjects and an incremental round.
  */
@@ -1136,7 +1146,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency });
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, review: reviewScope(outDir) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);

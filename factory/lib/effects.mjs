@@ -257,14 +257,20 @@ export function planReview(agent, { verdict, items = [], resolutions = [] }, ctx
   const snapshot = ctx.threads ?? [];
   const ops = [];
   const rejected = [];
+  const kept = [];
   const resolvedNow = new Set();
   const seen = new Set();
   let resolved = 0;
+  // An incremental round (#122) saw only the files it was given. A thread on any other file keeps its status:
+  // it is not closed, not answered, and the round says so in `kept`.
+  const incremental = ctx.review?.mode === 'incremental';
+  const changed = new Set(Array.isArray(ctx.review?.changed) ? ctx.review.changed : []);
   for (const r of resolutions) {
     if (seen.has(r.thread_id)) continue;
     seen.add(r.thread_id);
     const t = snapshot.find((x) => x.id === r.thread_id);
     if (!t || !resolvable(t, agent)) { rejected.push(`${agent} cannot close thread ${r.thread_id} on PR #${pr}: it is not an open thread this reviewer opened`); continue; }
+    if (incremental && !changed.has(t.path)) { kept.push(t.id); continue; }
     const evidence = String(r.evidence ?? '').trim().slice(0, 1500);
     if (r.status === 'still_open') { ops.push({ op: 'replyThread', pr, threadId: t.id, body: `**Still open.** ${evidence}`, by: agent }); continue; }
     const label = r.status === 'no_longer_applies' ? 'No longer applies' : 'Fixed';
@@ -290,7 +296,8 @@ export function planReview(agent, { verdict, items = [], resolutions = [] }, ctx
     comments: posted,
     ops,
     rejected,
-    counts: { opened: posted.length, resolved, stillOpen: held.length, duplicates: duplicates.length },
+    kept,
+    counts: { opened: posted.length, resolved, stillOpen: held.length, duplicates: duplicates.length, kept: kept.length },
     // What the fixer must address: every open blocking thread (by id) plus the new blocking findings.
     outstanding: [
       ...held.map((t) => ({ thread_id: t.id, path: t.path, line: t.line, body: threadText(t) })),
@@ -306,6 +313,7 @@ function threadNote({ counts }) {
   if (counts.resolved) bits.push(`${counts.resolved} resolved`);
   if (counts.stillOpen) bits.push(`${counts.stillOpen} blocking still open`);
   if (counts.duplicates) bits.push(`${counts.duplicates} already open`);
+  if (counts.kept) bits.push(`${counts.kept} left as they were (code not changed this round)`);
   return bits.length ? `\n\n<sub>Review threads: ${bits.join(', ')}.</sub>` : '';
 }
 
