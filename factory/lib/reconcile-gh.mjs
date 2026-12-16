@@ -4,12 +4,12 @@
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { linkedIssueNumber, prFiles } from './github.mjs';
+import { linkedIssueNumber, prFiles, note } from './github.mjs';
 import { factoryBotLogin, autofixOn, LABELS } from './config.mjs';
 import { parseMarkers } from './hop.mjs';
 import { findSpec } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
-import { windowFor, parseWatermark } from './reconcile.mjs';
+import { windowFor, parseWatermark, atWakePoint, deliveredPr, MERGED_LOOKUP_CAP } from './reconcile.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Apply artifacts are kept 14 days; failed apply runs older than this are not worth a report. */
@@ -80,6 +80,7 @@ async function readPrs(gh, env) {
       agent: parseMarkers(p.body ?? '')[0]?.agent ?? null,
       autofix: autofixOn({ labels: labelsOf(p), author: p.user?.login }, env),
       factoryBranch: isFactoryBranch(p.head?.ref ?? ''),
+      merged: Boolean(p.merged_at), mergedAt: p.merged_at ?? null,
       headRef: p.head?.ref, headSha: p.head?.sha,
       // updated_at is at or after the head commit's push, so grace measured from it is never too short.
       headAt: p.updated_at ?? null, closedAt: p.closed_at ?? null,
@@ -97,6 +98,45 @@ async function readPrs(gh, env) {
     out.push(item);
   }
   return out;
+}
+
+/**
+ * Merged pull requests that GitHub links to an issue, found through its timeline's cross-references. The closed
+ * pull request list holds only the 30 most recent, so an older merge is found here. A pull request counts only when
+ * it merged and links this issue (by its body or its factory/issue-<n> head branch).
+ */
+async function mergedLinkedPrs(gh, n) {
+  const events = await gh.paged(`/repos/{repo}/issues/${n}/timeline`);
+  const numbers = [...new Set(events
+    .filter((e) => e.event === 'cross-referenced' && e.source?.issue?.pull_request)
+    .map((e) => e.source.issue.number))];
+  const out = [];
+  for (const num of numbers) {
+    const p = await gh.req('GET', `/repos/{repo}/pulls/${num}`);
+    if (!p.merged_at || linkedIssueNumber(p.body, p.head?.ref) !== n) continue;
+    out.push({ number: p.number, merged: true, mergedAt: p.merged_at, linked: n });
+  }
+  return out;
+}
+
+/**
+ * Sets `mergedPrs` on the approved issues at the wake point, for the planner's delivered check. At most
+ * MERGED_LOOKUP_CAP are read, lowest number first; a failed read leaves `mergedPrs` null and is noted, and the
+ * planner then wakes the issue as before.
+ */
+async function readMergedPrs(gh, issues, prs, now) {
+  const candidates = issues
+    .filter((i) => atWakePoint(i, prs, now) && deliveredPr(i, prs) === null)
+    .sort((a, b) => a.number - b.number)
+    .slice(0, MERGED_LOOKUP_CAP);
+  for (const i of candidates) {
+    try {
+      i.mergedPrs = await mergedLinkedPrs(gh, i.number);
+    } catch (e) {
+      i.mergedPrs = null;
+      note(`reconcile: could not read the merged pull requests of #${i.number}: ${e.message}`);
+    }
+  }
 }
 
 /** One page of runs created in [from, to] (epoch ms). */
@@ -228,6 +268,7 @@ export async function readSnapshot(gh, { env = process.env, root = process.cwd()
   const window = windowFor({ watermark: stored, now, tracked: Boolean(tracking) });
   const issues = await readIssues(gh, env, tracking);
   const prs = await readPrs(gh, env);
+  await readMergedPrs(gh, issues, prs, now);
   const runs = await readRuns(gh, [...issues, ...prs], { since: window.since, until: now });
   const applyFailures = await readApplyFailures(gh, runs, now);
   const milestone = await readMilestone(gh, root);

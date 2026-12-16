@@ -6,10 +6,13 @@
 //   trackingIssue: number|null          the issue that carries the summary (repo variable FACTORY_RECONCILE_ISSUE)
 //   tracking: { id, body }|null         its hidden-marker comment
 //   issues:  [{ number, state, labels[], bot, member, fork:false, texts[] (body+comments, oldest first),
-//              comments:[{ id, body, createdAt }], approvedAt, approvedBot, hasBrief, hasPlan }]
-//   prs:     [{ number, state, draft, fork, bot, member, labels[], linked, agent, autofix, factoryBranch,
-//              headRef, headSha, headAt, closedAt, texts[], comments[], reviews:[{ state, commitId, submittedAt }],
-//              files[], statuses:[{ context, state }] }]
+//              comments:[{ id, body, createdAt }], approvedAt, approvedBot, hasBrief, hasPlan,
+//              mergedPrs:[{ number, merged:true, mergedAt, linked }]|null }]
+//            mergedPrs: merged pull requests GitHub links to the issue, read only for approved issues at the
+//            wake point (see MERGED_LOOKUP_CAP); null when that lookup failed or was not made.
+//   prs:     [{ number, state, merged, mergedAt, draft, fork, bot, member, labels[], linked, agent, autofix,
+//              factoryBranch, headRef, headSha, headAt, closedAt, texts[], comments[],
+//              reviews:[{ state, commitId, submittedAt }], files[], statuses:[{ context, state }] }]
 //   runs:    [{ id, runAttempt, name, status, conclusion, headSha, createdAt, updatedAt, url }]
 //            every attempt of every run created in runWindow (plus runs a started comment links to)
 //   runWindow: { since, until, mode:'window'|'full', note, watermark }|null  what the reader was asked to read
@@ -38,6 +41,11 @@ export const LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 export const WATERMARK_EVERY_MS = 24 * 60 * 60 * 1000;
 /** Repair dispatches are counted over this window. */
 export const DISPATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
+/**
+ * At most this many approved issues per sweep have their timeline read for merged pull requests (one timeline and
+ * one pull request GET per cross-reference). Candidates past the cap are not looked up.
+ */
+export const MERGED_LOOKUP_CAP = 5;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
 /** Why a repair is report-only when there is no tracking comment: the attempt guard lives only in that comment. */
@@ -190,6 +198,38 @@ function endedBody(agent, outcome, texts) {
   return `**${agent}** run ended: ${outcome} ${marker(latestHop(texts), 'reconcile', latestRound(texts))}`;
 }
 
+/**
+ * The comments on an approved issue since its approval, as bodies. A comment with no timestamp counts as after
+ * (the safe side: no repair).
+ */
+export function afterApproval(i) {
+  return (i.comments ?? []).filter((c) => !c.createdAt || time(c.createdAt) >= time(i.approvedAt)).map((c) => c.body ?? '');
+}
+
+/**
+ * Whether check 1 looks at this issue as one that may need a wake: open, approved, not halted or ignored, past the
+ * grace period, no factory step since the approval, and no open pull request linked to it. Shared by the planner
+ * and the reader, which reads merged pull requests only for these issues.
+ */
+export function atWakePoint(i, prs, now) {
+  if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || halted(i) || ignored(i)) return false;
+  if (!older(i.approvedAt, now)) return false;
+  if (latestHop(afterApproval(i)) > 0) return false;
+  return !prs.some((p) => p.linked === i.number && p.state === 'open');
+}
+
+/**
+ * The number of a pull request that merged after this issue was approved and is linked to it, or null. Looks at the
+ * closed pull requests the snapshot holds, then at the merged pull requests the reader found for the issue.
+ */
+export function deliveredPr(i, prs) {
+  const at = time(i.approvedAt);
+  const listed = prs.find((p) => p.linked === i.number && p.merged && time(p.mergedAt) >= at);
+  if (listed) return listed.number;
+  const found = (i.mergedPrs ?? []).find((p) => time(p.mergedAt) >= at);
+  return found ? found.number : null;
+}
+
 /** Plan every check over a snapshot. Returns { findings, repairs }, both sorted by key. */
 export function reconcile(s, now) {
   const nowMs = typeof now === 'number' ? now : Date.parse(now);
@@ -209,13 +249,10 @@ export function reconcile(s, now) {
 
   // 1. Approved issue with no run and no PR (approval by a human, brief and plan present).
   for (const i of issues) {
-    if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || halted(i) || ignored(i)) continue;
-    if (!older(i.approvedAt, nowMs)) continue;
+    if (!atWakePoint(i, prs, nowMs)) continue;
     // Only factory activity after this approval counts: a spec-writer's hop from before it is the chain the
-    // approval restarts. A comment with no timestamp counts as after (the safe side: no repair).
-    const afterApproval = (i.comments ?? []).filter((c) => !c.createdAt || time(c.createdAt) >= time(i.approvedAt)).map((c) => c.body ?? '');
-    if (latestHop(afterApproval) > 0) continue;
-    if (prs.some((p) => p.linked === i.number && p.state === 'open')) continue;
+    // approval restarts.
+    const texts = afterApproval(i);
     const key = `approved:${i.number}`;
     const kind = kindsOf(i.labels ?? [])[0];
     const subject = { type: 'issue', number: i.number };
@@ -224,9 +261,15 @@ export function reconcile(s, now) {
       fix(ctx, { key, check: 1, message: `#${i.number} is approved but has no brief${kind === 'systems' ? ' or plan' : ''}` });
       continue;
     }
+    // The work already merged after approval and only human acceptance remains: report it, never wake.
+    const merged = deliveredPr(i, prs);
+    if (merged !== null) {
+      ctx.findings.push({ key: `delivered:${i.number}`, check: 1, message: `#${i.number} is approved, its work merged in #${merged}, and it awaits human acceptance; no wake`, action: 'report' });
+      continue;
+    }
     wakeRepair(ctx, {
       // No factory marker since the approval, so the next step is hop 1: the approval restarts the chain.
-      key, check: 1, item: i, texts: afterApproval, subject, wake: IMPLEMENTER_FOR[kind],
+      key, check: 1, item: i, texts, subject, wake: IMPLEMENTER_FOR[kind],
       round: 0, message: `#${i.number} is approved with no run and no PR after ${GRACE_MS / 60000} minutes`,
     });
   }
