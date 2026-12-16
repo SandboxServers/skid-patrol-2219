@@ -323,6 +323,33 @@ export function readRecord({ comments = [], bot, pr } = {}) {
   return { status: 'none' };
 }
 
+/**
+ * The pins as the record stores them, from the run's pins record ({brief, plan, amendments} with {id, sha256} each,
+ * as recorded.mjs's pinsRecord writes them). Keeps only the hashes: a pin is compared by its hash, and the
+ * amendments by [id, hash] pairs, the shape normalizePins expects.
+ */
+export function pinHashes(pinsRecord = {}) {
+  const hash = (p) => (p?.sha256 ? String(p.sha256) : null);
+  return {
+    brief: hash(pinsRecord?.brief),
+    plan: hash(pinsRecord?.plan),
+    amendments: (pinsRecord?.amendments ?? []).filter((a) => a?.sha256).map((a) => [String(a.id), String(a.sha256)]),
+  };
+}
+
+/**
+ * The id of the bot's newest comment that carries a review-round marker (valid or not), or null. The apply side
+ * edits that comment in place, so a PR never gets a second record. Other authors' markers are ignored, as in readRecord.
+ */
+export function recordCommentId({ comments = [], bot } = {}) {
+  let id = null;
+  comments.forEach((c) => {
+    if (!isFactoryLogin(c.author, bot)) return;
+    if (ANY_RECORD_MARKER_RE.test(String(c.body ?? ''))) id = c.id ?? null;
+  });
+  return id;
+}
+
 // ---------- the decision ----------
 
 /**

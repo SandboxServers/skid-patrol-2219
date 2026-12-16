@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   areaOf, areasOf, auditSampleOf, buildRecord, changeLines, changedPaths, contractChanges, decideReviewMode, digestsOf,
   encodeRecord, escalationAllowed, globToRegExp, incrementalPackage, matchesBoundary, normalizePins, parseRecord,
-  readRecord, reviewerEscalation, RECORD_MARKER_RE, RECORD_MAX_CHARS, RECORD_SCHEMA,
+  pinHashes, readRecord, recordCommentId, reviewerEscalation, RECORD_MARKER_RE, RECORD_MAX_CHARS, RECORD_SCHEMA,
 } from '../factory/lib/review-round.mjs';
 import { INCREMENTAL_LIMITS, INCREMENTAL_REVIEW_ENABLED, INCREMENTAL_THRESHOLDS, MAX_HOPS, REVIEW_BOUNDARY_PATHS } from '../factory/lib/config.mjs';
 import { validate } from '../factory/lib/validate.mjs';
@@ -432,4 +432,62 @@ test('the package with no previous review and no changes says so, without throwi
   assert.equal(counts.previousComments, 0);
   assert.equal(INCREMENTAL_LIMITS.previousComments, 30);
   assert.equal(INCREMENTAL_THRESHOLDS.lines, 300);
+});
+
+// ---------- part 2a-i: pinHashes and recordCommentId ----------
+
+const PINS_RECORD = {
+  brief: { id: 7765074512, sha256: 'a8d70e9160af' },
+  plan: null,
+  amendments: [{ id: 7767172861, sha256: '0f180576900f' }, { id: 7766407486, sha256: '25d7e244d8d4' }],
+};
+
+test('pinHashes turns the pins record into the shape normalizePins expects', () => {
+  const hashes = pinHashes(PINS_RECORD);
+  assert.deepEqual(hashes, {
+    brief: 'a8d70e9160af',
+    plan: null,
+    amendments: [['7767172861', '0f180576900f'], ['7766407486', '25d7e244d8d4']],
+  });
+  // The stored record normalizes the amendments by id, so the same pins in any order compare equal.
+  assert.deepEqual(normalizePins(hashes), normalizePins(pinHashes({ ...PINS_RECORD, amendments: [...PINS_RECORD.amendments].reverse() })));
+});
+
+test('pinHashes: no pins, or amendments without a hash, give empty pins', () => {
+  assert.deepEqual(pinHashes(undefined), { brief: null, plan: null, amendments: [] });
+  assert.deepEqual(pinHashes({}), { brief: null, plan: null, amendments: [] });
+  assert.deepEqual(pinHashes({ brief: null, plan: null, amendments: [{ id: 1 }] }), { brief: null, plan: null, amendments: [] });
+});
+
+test('pinHashes: a changed brief hash, or a withdrawn amendment, is a contract change', () => {
+  const before = normalizePins(pinHashes(PINS_RECORD));
+  const briefChanged = normalizePins(pinHashes({ ...PINS_RECORD, brief: { id: 7765074512, sha256: 'ffffffffffff' } }));
+  const withdrawn = normalizePins(pinHashes({ ...PINS_RECORD, amendments: [PINS_RECORD.amendments[0]] }));
+  assert.ok(contractChanges(before, briefChanged).length > 0);
+  assert.ok(contractChanges(before, withdrawn).length > 0);
+});
+
+const BOT_LOGIN = 'skid-factory[bot]';
+const recordMarker = (head) => buildRecord({
+  pr: PR, head, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS_RECORD), at: AT,
+}).marker;
+
+test('recordCommentId returns the bot\'s newest record comment, and ignores other authors', () => {
+  const comments = [
+    { id: 10, author: BOT_LOGIN, body: recordMarker(HEAD_A) },
+    { id: 11, author: 'someone', body: recordMarker(HEAD_B) },
+    { id: 12, author: BOT_LOGIN, body: 'Verdict: pass, no record here' },
+  ];
+  assert.equal(recordCommentId({ comments, bot: BOT_LOGIN }), 10);
+  assert.equal(recordCommentId({ comments: [...comments, { id: 13, author: BOT_LOGIN, body: recordMarker(HEAD_B) }], bot: BOT_LOGIN }), 13);
+});
+
+test('recordCommentId counts a bot record comment that does not parse, so it is replaced, not duplicated', () => {
+  const comments = [{ id: 20, author: BOT_LOGIN, body: '<!-- skid-factory:review-round v=1 data= -->' }];
+  assert.equal(recordCommentId({ comments, bot: BOT_LOGIN }), 20);
+});
+
+test('recordCommentId is null with no bot record comment, and a forged record does not count', () => {
+  assert.equal(recordCommentId({ comments: [], bot: BOT_LOGIN }), null);
+  assert.equal(recordCommentId({ comments: [{ id: 30, author: 'someone', body: recordMarker(HEAD_A) }], bot: BOT_LOGIN }), null);
 });
