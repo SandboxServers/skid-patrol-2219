@@ -154,6 +154,20 @@ test('a PR checkpoint is based on the PR head it was started from', () => {
   assert.equal(validateCheckpoint({ pointer: f.pointer, dir: f.dir, subject: pr, current: live(CONTRACT, { prHead: f.base }), deps: f.deps }).ok, true);
 });
 
+test('a PR whose head moved starts fresh: no checkpoint is chosen and the skip records the reason', () => {
+  const f = fixture();
+  const pr = { ...ISSUE, type: 'pr', number: 140 };
+  const r = resolveCheckpoint({
+    pointers: [f.pointer], load: () => f.dir, subject: pr, defaultTip: f.base,
+    current: live(CONTRACT, { prHead: 'f'.repeat(40) }), deps: f.deps, now: new Date('2026-12-16T00:00:00Z'),
+  });
+  assert.equal(r.chosen, null);
+  assert.equal(r.skipped.length, 1);
+  assert.equal(r.skipped[0].run, f.pointer.runId);
+  assert.equal(r.skipped[0].step, 'base');
+  assert.match(r.skipped[0].reason, /starting fresh/);
+});
+
 test('an edited brief refuses; an unpermitted changed amendment refuses; a permitted one restores as a starting point', () => {
   const f = fixture({ contract: { ...CONTRACT, amendments: [{ id: 20, sha256: 'b'.repeat(64) }] } });
   const edited = live({ ...CONTRACT, brief: { id: 10, sha256: 'e'.repeat(64) }, amendments: [{ id: 20, sha256: 'b'.repeat(64) }] });

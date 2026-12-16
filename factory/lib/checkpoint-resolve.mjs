@@ -8,8 +8,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, openSync, readSync, closeSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-// checkpoint.mjs is reached through checkpoint-capture.mjs, the one module allowed to import it (see tests/docs-checkpoints-section).
-import { CHECKPOINT_MARKER, KEEP_POINTERS, LIMITS, refusePath, restoreDecision, scanSecrets, verifyManifest } from './checkpoint-capture.mjs';
+import { CHECKPOINT_MARKER, KEEP_POINTERS, LIMITS, refusePath, restoreDecision, scanSecrets, verifyManifest } from './checkpoint.mjs';
 import { isBotComment } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
 
@@ -138,7 +137,7 @@ export function validateCheckpoint({ pointer, dir, subject = {}, defaultTip, cur
   const isPr = subject.type === 'pr';
   const drift = [];
   if (isPr) {
-    if (current.prHead !== manifest.base_sha) return fail('base', 'the PR head is no longer the checkpoint base');
+    if (current.prHead !== manifest.base_sha) return fail('base', 'the PR head moved since the checkpoint: starting fresh from the PR head');
   } else {
     if (!deps.isAncestor(manifest.base_sha, deps.defaultRef)) return fail('base', 'the checkpoint base is not an ancestor of the default branch');
     if (manifest.base_sha !== defaultTip) drift.push({ base: manifest.base_sha, default: defaultTip });
