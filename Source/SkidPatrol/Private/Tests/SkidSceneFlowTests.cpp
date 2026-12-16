@@ -507,4 +507,47 @@ bool FSkidSceneFlowGameModeGatesRun::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidSceneFlowNewRunHeldDuringScene, "SkidPatrol.Game.SceneFlow.NewRunHeldDuringScene", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidSceneFlowNewRunHeldDuringScene::RunTest(const FString& Parameters)
+{
+	using namespace SkidSceneFlowTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	if (!TestNotNull(TEXT("run starts"), StartRun(Mode, Handle.Route)) || !TestTrue(TEXT("the pre-scene starts"), Mode->StartMissionScenes()))
+	{
+		return false;
+	}
+	USkidInterceptRun* Second = StartRun(Mode, Handle.Route);
+	if (!TestNotNull(TEXT("a second run starts"), Second))
+	{
+		return false;
+	}
+	TestTrue(TEXT("the new run is held while the scene is active"), Second->IsHeld());
+	TestTrue(TEXT("skip ends the scene"), Mode->SkipScene());
+	TestFalse(TEXT("the skip releases the new run"), Second->IsHeld());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidSceneFlowScriptedInputSkipsBriefing, "SkidPatrol.Game.SceneFlow.ScriptedInputSkipsBriefing", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidSceneFlowScriptedInputSkipsBriefing::RunTest(const FString& Parameters)
+{
+	using namespace SkidSceneFlowTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	if (!TestNotNull(TEXT("run starts"), Run) || !TestTrue(TEXT("the pre-scene starts"), Mode->StartMissionScenes()))
+	{
+		return false;
+	}
+	TestTrue(TEXT("the briefing holds the run"), Run->IsHeld());
+	W.Controller->SetScriptedInputSource([](FSkidFrameInput&)
+		{ return false; });
+	TestFalse(TEXT("scripting the controller ends the briefing"), Mode->IsSceneActive());
+	TestFalse(TEXT("the run is released"), Run->IsHeld());
+	W.Controller->ClearScriptedInputSource();
+	return true;
+}
+
 #endif

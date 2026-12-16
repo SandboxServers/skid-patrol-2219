@@ -114,6 +114,11 @@ bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
 	}
 	InterceptRun = NewRun;
 	bRunEndHandled = false;
+	// A scene still on screen keeps holding the new run: its end releases whatever run is current.
+	if (IsSceneActive())
+	{
+		NewRun->SetHeld(true);
+	}
 
 	if (Practice)
 	{
@@ -201,6 +206,8 @@ bool ASkidPatrolGameMode::BeginSceneFor(ESkidScenePhase Phase)
 	{
 		SceneLines.Add({Row->Speaker, Row->Line, Row->Mood});
 	}
+
+	UE_LOG(LogSkidGameMode, Log, TEXT("Scene %s: %d lines (mature %s)"), *Flow->GetSceneName(Phase).ToString(), SceneLines.Num(), bMature ? TEXT("on") : TEXT("off"));
 
 	// The hold goes on before the scene begins: an empty scene ends inside BeginScene, and its end releases the hold.
 	InterceptRun->SetHeld(true);

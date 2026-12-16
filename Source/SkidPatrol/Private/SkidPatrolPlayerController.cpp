@@ -563,6 +563,14 @@ void ASkidPatrolPlayerController::SetScriptedInputSource(FScriptedInputSource So
 {
 	ScriptedSource = MoveTemp(Source);
 	bScriptedFirePrev = false;
+	// Scripted input ignores the advance and skip keys, so a briefing already on screen would hold the run for good.
+	if (ScriptedSource)
+	{
+		if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+		{
+			Mode->SkipScene();
+		}
+	}
 }
 
 void ASkidPatrolPlayerController::ClearScriptedInputSource()
