@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
   dependencyState, dependencyBody, newRecord, whoActsFor, waitingText, setDependencyEffects,
-  clearDependencyEffects, staleNote, probeLore, latestDependencyRecord,
+  clearDependencyEffects, staleNote, probeLore, latestDependencyRecord, unrealStatusFor,
 } from '../factory/lib/dependency.mjs';
 import { diagnosesOf, failureMarker, fingerprint, dependencyKey } from '../factory/lib/fingerprint.mjs';
 import { route } from '../factory/lib/routes.mjs';
@@ -78,13 +78,36 @@ test('setDependencyEffects edits the existing comment in place', () => {
   assert.equal(fx[1].id, 9);
 });
 
-test('clearDependencyEffects removes the label, edits the comment and sets success', () => {
+test('clearDependencyEffects removes the label and edits the comment, and never sets success', () => {
   const state = { kind: 'lore', waitingFor: 'w', whoActs: 'a', assets: [ASSET], head: 'h', setAt: null, revision: null, commentId: 9 };
   const fx = clearDependencyEffects({ issue: 55, state, note: 'done', headSha: 'c'.repeat(40), runUrl: 'u' });
   assert.equal(fx[0].op, 'removeLabel');
   assert.equal(fx[0].label, 'awaiting:lore');
   assert.ok(fx.some((e) => e.op === 'updateComment' && e.id === 9 && /Dependency cleared/.test(e.body)));
-  assert.ok(fx.some((e) => e.op === 'status' && e.state === 'success'));
+  assert.equal(fx.some((e) => e.op === 'status'), false, 'a probe clear sets no status: the run that probed reports its own result');
+});
+
+test('clearDependencyEffects after a person removed the label leaves factory/unreal pending until a re-run', () => {
+  const state = { kind: 'lore', waitingFor: 'w', whoActs: 'a', assets: [ASSET], head: 'h', setAt: null, revision: null, commentId: 9 };
+  const fx = clearDependencyEffects({ issue: 55, state, note: 'done', headSha: 'c'.repeat(40), runUrl: 'u', pendingDescription: 'Wait removed by a person (#55); re-run Factory CI on this commit for the integrated checks' });
+  const st = fx.filter((e) => e.op === 'status');
+  assert.equal(st.length, 1);
+  assert.equal(st[0].state, 'pending');
+  assert.equal(st[0].sha, 'c'.repeat(40));
+  assert.match(st[0].description, /re-run Factory CI/);
+});
+
+test('unrealStatusFor: waiting is pending, passed is success, failed is failure, none sets nothing', () => {
+  const sha = 'd'.repeat(40);
+  const waiting = unrealStatusFor({ outcome: 'waiting', issue: 55, waitingFor: 'Lore: the map', headSha: sha, runUrl: 'u' });
+  assert.equal(waiting.state, 'pending');
+  assert.equal(waiting.context, 'factory/unreal');
+  assert.equal(waiting.sha, sha);
+  assert.match(waiting.description, /Waiting on Lore/);
+  assert.equal(unrealStatusFor({ outcome: 'passed', issue: 55, headSha: sha }).state, 'success');
+  assert.equal(unrealStatusFor({ outcome: 'failed', issue: 55, headSha: sha }).state, 'failure');
+  assert.equal(unrealStatusFor({ outcome: 'none', issue: 55, headSha: sha }), null);
+  assert.equal(unrealStatusFor({ outcome: 'passed', issue: 55, headSha: null }), null);
 });
 
 test('staleNote: a wait with no binary asset left is stale; one with an asset is not', () => {
@@ -165,6 +188,52 @@ test('build.failed on the unreal stage with a wait set is ignored as waiting', (
   const r = route('repository_dispatch', dispatch('build.failed', { pr: 55, stage: 'unreal', head_sha: 'h', head_ref: 'factory/issue-55', log_tail: '' }), { pr: prInfo(), dependency: depSet });
   assert.deepEqual(r.wake, []);
   assert.match(r.ignore, /waiting on/);
+});
+
+test('removing the label by hand sets the pending description that asks for a re-run', () => {
+  const r = route('pull_request', { action: 'unlabeled', label: { name: 'awaiting:lore' }, pull_request: { number: 55, state: 'open', head: { ref: 'factory/issue-55', sha: 'h' }, labels: [] } }, {});
+  assert.match(r.clearDependency.pendingDescription, /re-run Factory CI/);
+});
+
+test('the factory\'s own label removal (record already cleared) is ignored, not cleared twice', () => {
+  const r = route('pull_request', { action: 'unlabeled', label: { name: 'awaiting:lore' }, pull_request: { number: 55, state: 'open', head: { ref: 'factory/issue-55', sha: 'h' }, labels: [] } }, { record: { status: 'cleared' } });
+  assert.equal(r.clearDependency, undefined);
+  assert.match(r.ignore, /own clear/);
+});
+
+test('build.failed on the unreal stage after a probe clear (dependency_cleared) reaches build-doctor', () => {
+  const r = route('repository_dispatch', dispatch('build.failed', { pr: 55, stage: 'unreal', head_sha: 'h', head_ref: 'factory/issue-55', log_tail: 'error C2065', dependency_cleared: true }), { pr: prInfo(), dependency: depSet, changedShas: [], diagnoses: [] });
+  assert.ok(r.wake.some((w) => w.agent === 'build-doctor'), JSON.stringify(r));
+});
+
+test('unreal.reported waiting on a new head sets pending on that head (a push while waiting)', () => {
+  const r = route('repository_dispatch', dispatch('unreal.reported', { pr: 55, head_sha: 'new', head_ref: 'factory/issue-55', outcome: 'waiting', waiting_for: 'Lore: the map' }), { pr: prInfo('new') });
+  assert.deepEqual(r.wake, []);
+  assert.equal(r.unrealStatus.outcome, 'waiting');
+  assert.equal(r.unrealStatus.headSha, 'new');
+  const fx = unrealStatusFor({ ...r.unrealStatus, runUrl: 'u' });
+  assert.equal(fx.sha, 'new');
+  assert.equal(fx.state, 'pending');
+});
+
+test('unreal.reported passed and failed set the run\'s own result on the head', () => {
+  for (const outcome of ['passed', 'failed']) {
+    const r = route('repository_dispatch', dispatch('unreal.reported', { pr: 55, head_sha: 'h', head_ref: 'factory/issue-55', outcome }), { pr: prInfo() });
+    assert.equal(r.unrealStatus.outcome, outcome);
+    assert.equal(r.unrealStatus.headSha, 'h');
+  }
+});
+
+test('unreal.reported refuses a head that has moved on, sets nothing for none, and needs a pull request', () => {
+  const stale = route('repository_dispatch', dispatch('unreal.reported', { pr: 55, head_sha: 'old', head_ref: 'factory/issue-55', outcome: 'passed' }), { pr: prInfo('new') });
+  assert.equal(stale.unrealStatus, undefined);
+  assert.ok(stale.ignore, JSON.stringify(stale));
+  const none = route('repository_dispatch', dispatch('unreal.reported', { pr: 55, head_sha: 'h', head_ref: 'factory/issue-55', outcome: 'none' }), { pr: prInfo() });
+  assert.equal(none.unrealStatus, undefined);
+  assert.match(none.ignore, /sets no status/);
+  const noPr = route('repository_dispatch', dispatch('unreal.reported', { head_sha: 'h', outcome: 'passed' }), {});
+  assert.equal(noPr.unrealStatus, undefined);
+  assert.ok(noPr.ignore);
 });
 
 test('build.failed on the harness stage with a wait set still reaches build-doctor', () => {

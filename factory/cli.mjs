@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { diagnosesOf } from './lib/fingerprint.mjs';
-import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote } from './lib/dependency.mjs';
+import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
@@ -82,7 +82,7 @@ const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wa
 // so build.failed counts as well as review.changes.
 export function dispatchPrNumber(event, payload) {
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -250,7 +250,7 @@ async function cmdRoute(a) {
   const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
-  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
+  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
     ? await prInfo(gh, payload.client_payload.pr) : undefined;
   // verify is skipped for docs-only or story-only changes, and for pull requests that close no pinned issue.
   const pinned = event === 'repository_dispatch' && payload.action === 'verify.requested' && gh && Number.isInteger(payload.client_payload?.pr)
@@ -278,7 +278,16 @@ async function cmdRoute(a) {
     // The live wait when the label is still on; otherwise the newest bot record (a label removed by a person).
     const rec = depCtx.record;
     const state = depCtx.dependency?.set ? depCtx.dependency : { set: false, generic: false, kind: rec?.kind ?? 'lore', waitingFor: rec?.waiting_for ?? '', whoActs: rec?.who_acts ?? '', assets: rec?.assets ?? [], revision: rec?.revision ?? null, commentId: rec?.status === 'waiting' ? rec.commentId : null, head: rec?.head ?? null, setAt: rec?.set_at ?? null };
-    await execute(gh, clearDependencyEffects({ issue: d.issue, state, note: `Dependency cleared: ${d.reason}. The integrated checks run on the next Factory CI run (re-run it to run them now).`, headSha: d.headSha, runUrl: runUrlOf() }));
+    // A person's removal leaves factory/unreal pending until a Factory CI run on this commit reports. A probe clear
+    // needs no re-run: the run that probed it runs the integrated checks and reports them itself.
+    const note = d.pendingDescription
+      ? `Dependency cleared: ${d.reason}. Re-run Factory CI on this commit to run the integrated checks; \`factory/unreal\` stays pending until it does.`
+      : `Dependency cleared: ${d.reason}. The integrated checks ran in the Factory CI run that found it clear.`;
+    await execute(gh, clearDependencyEffects({ issue: d.issue, state, note, headSha: d.headSha, runUrl: runUrlOf(), pendingDescription: d.pendingDescription ?? null }));
+  }
+  if (decision.unrealStatus && gh) {
+    const fx = unrealStatusFor({ ...decision.unrealStatus, runUrl: runUrlOf() });
+    if (fx) await execute(gh, [fx]);
   }
   if (decision.sameFailure && gh && threadNumber) await sameFailureComment(gh, threadNumber, decision.sameFailure);
 

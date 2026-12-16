@@ -115,18 +115,35 @@ export function setDependencyEffects({ issue, record, existingCommentId = null, 
 }
 
 /**
- * Effects that clear a wait: the record is edited to `cleared` with a note, and the `factory/unreal` status
- * moves to success so the ready check can count the Unreal run on the commit (the CI conclusion still gates).
+ * Effects that clear a wait: the label is removed and the record is edited to `cleared` with a note.
+ * The `factory/unreal` status is never set to success here. Only a real integrated run sets it (see
+ * `unreal.reported`). When a person removed the label, no run has happened yet, so `pendingDescription`
+ * keeps the status pending and says a re-run is needed. A probe clear passes none: the run that probed it
+ * reports its own result.
  */
-export function clearDependencyEffects({ issue, state, note, headSha = null, runUrl }) {
+export function clearDependencyEffects({ issue, state, note, headSha = null, runUrl, pendingDescription = null }) {
   // The label goes too: removing it is the switch the factory reads live; the unlabeled event then finds no wait.
   const fx = [{ op: 'removeLabel', issue, label: LABELS.awaitingLore }];
   if (state.commentId) {
     const record = { kind: state.kind, waiting_for: state.waitingFor, who_acts: state.whoActs, assets: state.assets, head: state.head, set_at: state.setAt, status: 'cleared', revision: state.revision, cleared_note: String(note ?? '').slice(0, 300) };
     fx.push({ op: 'updateComment', id: state.commentId, body: `## Dependency cleared\n\n${note}\n\n${dependencyMarker(record)}` });
   }
-  if (headSha) fx.push({ op: 'status', sha: headSha, context: STATUS.unreal, state: 'success', description: `Dependency cleared (#${issue}); the Unreal run on this commit decides`.slice(0, 140), targetUrl: runUrl });
+  if (headSha && pendingDescription) fx.push({ op: 'status', sha: headSha, context: STATUS.unreal, state: 'pending', description: String(pendingDescription).slice(0, 140), targetUrl: runUrl });
   return fx;
+}
+
+/**
+ * The `factory/unreal` status a reported integrated stage sets on its head commit. `waiting` is pending with
+ * the wait's text; `passed` and `failed` are the real run's result. `none` (skipped, cancelled) sets nothing.
+ */
+export function unrealStatusFor({ outcome, issue, waitingFor = '', headSha, runUrl }) {
+  const pick = {
+    waiting: { state: 'pending', description: waitingText({ kind: 'lore', waitingFor }, issue) },
+    passed: { state: 'success', description: 'Integrated Unreal checks passed on this commit' },
+    failed: { state: 'failure', description: 'Integrated Unreal checks failed; the build doctor may diagnose it' },
+  }[outcome];
+  if (!pick || !headSha) return null;
+  return { op: 'status', sha: headSha, context: STATUS.unreal, state: pick.state, description: pick.description.slice(0, 140), targetUrl: runUrl };
 }
 
 /** Binary assets (.uasset/.umap) among changed paths. */

@@ -297,8 +297,11 @@ export function route(event, payload, ctx = {}) {
     const pr = payload.pull_request;
     // A merged code change to the default branch may start the docs batch. Forks count: their code merges too.
     // A human clears an external dependency by removing its label; the next unreal run then proceeds.
+    // The factory's own label removal (clearDependencyEffects) comes back as this event: its record is already
+    // `cleared`, so it is ignored, and the status and comment are not written twice.
     if (payload.action === 'unlabeled' && payload.label?.name === LABELS.awaitingLore) {
-      return { wake: [], clearDependency: { issue: pr.number, headSha: pr.head?.sha, reason: 'label removed by a human' } };
+      if (ctx.record?.status === 'cleared') return { wake: [], ignore: 'label removal is the factory\'s own clear; the wait is already cleared' };
+      return { wake: [], clearDependency: { issue: pr.number, headSha: pr.head?.sha, reason: 'label removed by a human', pendingDescription: `Wait removed by a person (#${pr.number}); re-run Factory CI on this commit for the integrated checks` } };
     }
     // A closed PR, or one no longer touching a binary asset, drops its dependency with a note (see staleNote).
     if (payload.action === 'closed' && !pr.merged && ctx.dependency?.set) {
@@ -345,8 +348,9 @@ export function route(event, payload, ctx = {}) {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      // A PR waiting on a binary asset: the integrated Unreal stage is not run and not diagnosed.
-      const dep = ctx.dependency;
+      // The probe cleared the wait in the run that failed (`dependency_cleared`): the stage did run, so its failure
+      // is diagnosed. The label may still be on until dependency.cleared is applied, so the wait is not read.
+      const dep = p.dependency_cleared === true ? undefined : ctx.dependency;
       if (p.stage === 'unreal' && dep?.set) {
         return { wake: [], ignore: `waiting on ${waitingText(dep, p.pr)}` };
       }
@@ -355,6 +359,15 @@ export function route(event, payload, ctx = {}) {
       const seen = (ctx.diagnoses ?? []).find((d) => d.fingerprint === fp);
       if (seen) return { wake: [], ignore: `same failure as diagnosis ${seen.commentId}`, sameFailure: { fingerprint: fp, diagnosis: seen, head: p.head_sha } };
       return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: { ...p, fingerprint: fp }, ...hostedLane(ctx.files ?? []) })] };
+    }
+    // The integrated Unreal stage reported its result for the head commit (report-unreal in factory-ci.yml). It
+    // sets the factory/unreal status: pending while a wait holds it, otherwise the run's own pass or failure.
+    if (payload.action === 'unreal.reported') {
+      if (!p.pr) return { wake: [], ignore: 'unreal.reported without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
+      if (!['waiting', 'passed', 'failed'].includes(p.outcome)) return { wake: [], ignore: `unreal outcome ${String(p.outcome)} sets no status` };
+      return { wake: [], unrealStatus: { outcome: p.outcome, issue: p.pr, waitingFor: String(p.waiting_for ?? '').slice(0, 200), headSha: p.head_sha } };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the
