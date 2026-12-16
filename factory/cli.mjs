@@ -11,7 +11,7 @@
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
 //   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
 //   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
-//   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
+//   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--resume] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs decompose --issue N [--dry-run]   create and link the sub-issues of an approved decomposed plan (apply lane)
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
@@ -65,7 +65,7 @@ import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
-import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
+import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry, REPUBLISH_STALE_MS, republishState, parseRepublishing, claimedBody, republishEffectTag, resumeRefusal } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1757,6 +1757,41 @@ async function subjectIssue(gh, subject) {
 }
 
 /**
+ * A --resume skips what already landed: an open pull request for the head (the one GitHub would refuse to open again)
+ * and a comment already carrying its republish-effect tag. Marks each such effect `landed` and keeps its result.
+ */
+async function markLanded(gh, effects, runId, repo) {
+  const comments = new Map();
+  const commentsOf = async (n) => {
+    if (!comments.has(n)) comments.set(n, await gh.req('GET', `/repos/{repo}/issues/${n}/comments?per_page=100`));
+    return comments.get(n);
+  };
+  for (const [i, e] of effects.entries()) {
+    if (e.op === 'createPr') {
+      const owner = String(repo ?? gh.repo).split('/')[0];
+      const [open] = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
+      if (open) { e.result = open; e.landed = 'an open pull request for the head already exists'; }
+    } else if (e.op === 'comment') {
+      const tag = republishEffectTag(runId, i);
+      if ((await commentsOf(e.issue)).some((c) => String(c.body ?? '').includes(tag))) e.landed = 'the comment is already posted';
+    }
+  }
+  for (const e of effects) if (e.landed) console.log(`--resume: skipped ${e.op} (${e.landed})`);
+}
+
+/** The final start-comment write, retried: the claim stays behind if it never lands. */
+async function writeFinalMarker(gh, id, body, { attempts = 3, pauseMs = 500 } = {}) {
+  for (let i = 1; i <= attempts; i++) {
+    try { await execute(gh, [{ op: 'updateComment', id, body }]); return true; }
+    catch (e) {
+      console.error(`start comment not updated (attempt ${i} of ${attempts}): ${e.message}`);
+      if (i < attempts) await new Promise((r) => setTimeout(r, pauseMs * i));
+    }
+  }
+  return false;
+}
+
+/**
  * `republish --run N`: a person re-runs the publish of a run whose push or apply failed, from the bundle, result
  * and pins its artifact kept. Every check runs before anything reaches GitHub, and a refusal names the outcome it
  * lands on. Never adds spec:approved, never merges. `--dry-run` reads and prints the plan only.
@@ -1792,10 +1827,30 @@ async function cmdRepublish(a) {
   const pins = readIfExists(join(outDir, 'pins.json')) ?? {};
 
   const gh = client();
-  // A second republish of the same run would publish again: the start comment says whether one already went out.
+  // A second republish of the same run would publish again: the start comment says whether one already went out, and
+  // whether another republish is still working on it (a claim). A dry run reports the claim state and refuses nothing.
+  const resume = Boolean(a.resume);
+  const dryRun = Boolean(a['dry-run']);
+  let startBody = null;
+  let claim = null;
+  let markerState = 'none';
   if (wake.start) {
     const start = await gh.req('GET', `/repos/{repo}/issues/comments/${wake.start}`);
-    if (alreadyRepublished(start.body, runId)) throw new Refused('completed', `run ${runId} was already republished`);
+    startBody = String(start.body ?? '');
+    if (alreadyRepublished(startBody, runId)) throw new Refused('completed', `run ${runId} was already republished`);
+    markerState = republishState(startBody, runId, new Date());
+    claim = parseRepublishing(startBody, runId);
+  }
+  if (!dryRun && markerState === 'in_progress') {
+    throw new Refused('blocked', `run ${runId} is being republished by ${claim.by ?? 'someone'} (job ${claim.job ?? 'unknown'}, started ${claim.at}); `
+      + `try again after ${new Date(Date.parse(claim.at) + REPUBLISH_STALE_MS).toISOString()}. Nothing was written.`);
+  }
+  if (!dryRun && markerState === 'stale' && !resume) {
+    throw new Refused('blocked', `an earlier republish of run ${runId} did not finish, so some of its effects may have landed. `
+      + 'Re-run with `republish_resume=true` (or --resume) to apply only what is missing. Nothing was written.');
+  }
+  if (resume && markerState !== 'stale') {
+    console.log(`--resume ignored: run ${runId} has ${markerState === 'none' ? 'no republish claim' : `a republish claim that is not stale (${markerState})`}; only a stale claim is resumed.`);
   }
   // The bundle's own head counts as current: a push that landed before the failure is not stale.
   const stale = await staleReason(gh, wake.subject, head);
@@ -1821,6 +1876,14 @@ async function cmdRepublish(a) {
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : null;
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   const effects = planEffects(agent, result, { hop: wake.hop, round: wake.round ?? 0, subject: wake.subject, data: wake.data, runUrl, defaultBranch: 'main', pushed: true, threads, openDocsPr });
+  // Each comment this republish posts carries a tag naming the run and the effect, so a --resume can see it landed.
+  effects.forEach((e, i) => { if (e.op === 'comment') e.body = `${e.body}\n\n${republishEffectTag(runId, i)}`; });
+  if (resume && markerState === 'stale') {
+    const refused = resumeRefusal(effects);
+    if (refused) throw new Refused(refused.outcome, refused.reason);
+    await markLanded(gh, effects, runId, process.env.GITHUB_REPOSITORY);
+  }
+  const toRun = effects.filter((e) => !e.landed);
   if (live !== head) {
     // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
     // Fetched locally only; the push itself is still pushBundle's.
@@ -1833,9 +1896,18 @@ async function cmdRepublish(a) {
     const wf = workflowRefusal(changed, { allowed: workflowsAllowed(process.env) });
     if (wf) throw new Refused(wf.outcome, wf.reason);
   }
-  if (a['dry-run']) {
-    console.log(JSON.stringify({ dry_run: true, agent, branch: plan.remote, head, live, effects }, null, 2));
+  if (dryRun) {
+    console.log(JSON.stringify({ dry_run: true, agent, branch: plan.remote, head, live, marker_state: markerState, effects: toRun }, null, 2));
     return;
+  }
+
+  // The claim goes in before anything is pushed or posted. If it cannot be written, nothing has landed and the run stops.
+  if (wake.start) {
+    const by = /^[A-Za-z0-9-]+$/.test(process.env.GITHUB_ACTOR ?? '') ? process.env.GITHUB_ACTOR : 'unknown';
+    const job = /^\d+$/.test(process.env.GITHUB_RUN_ID ?? '') ? process.env.GITHUB_RUN_ID : 'local';
+    const body = claimedBody(startBody, runId, { by, at: new Date().toISOString(), job });
+    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body }]); }
+    catch (e) { throw new Refused('publication_failed', `the republish claim could not be written, so nothing was published: ${sanitize(e.message)}`); }
   }
 
   if (live !== head) {
@@ -1849,14 +1921,14 @@ async function cmdRepublish(a) {
     }
   }
 
-  await execute(gh, effects, {});
+  await execute(gh, toRun, {});
   const pr = effects.find((e) => e.op === 'createPr')?.result?.number ?? null;
   const login = process.env.GITHUB_ACTOR ?? '';
   const actor = /^[A-Za-z0-9-]+$/.test(login) ? '`' + login + '`' : 'a person';
   if (wake.start) {
     const note = finishedBody(agent, `republished by ${actor} as run ${runId}${pr ? ` (PR #${pr})` : ''}`, runUrl);
-    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body: `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}\n${republishedMarker(runId)}` }]); }
-    catch (e) { console.error(`start comment not updated: ${e.message}`); }
+    const finished = `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}\n${republishedMarker(runId)}`;
+    if (!await writeFinalMarker(gh, wake.start, finished)) console.error(`the claim stays on the start comment: a later republish of run ${runId} sees it as stale`);
   }
   // The republish's own record. The original run.json (publication_failed) is left as it was.
   const telemetry = republishedTelemetry({
