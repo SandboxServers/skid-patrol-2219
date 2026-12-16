@@ -117,7 +117,7 @@ The check runs after each of those agents applies its result (`factory/lib/ready
 
 A blocking result never just sits on a pull request:
 
-- **Factory PRs** (`factory/` head branch). When code-reviewer blocks, originality-reviewer finds a beat too close, or perf-sentinel measures a regression, `apply` posts the review and status and then sends a `review.changes` dispatch carrying the blocking points, each with its thread id. `route` reads the PR's first hop marker to find which implementer opened it, and wakes that agent on the PR's branch. It fixes the points, commits, and the factory pushes to the same PR (fast-forward only). The push wakes the reviewers again. Each fix round restarts the hop count at 1 (see Fix rounds below), so the PR halts for a human after `MAX_FIX_ROUNDS` (7) rounds, not after five steps in all. A perf capture that could not run is an infrastructure error and does not wake anyone.
+- **Factory PRs** (`factory/` head branch). When code-reviewer blocks, originality-reviewer finds a beat too close, or perf-sentinel measures a regression, `apply` posts the review and status and then sends a `review.changes` dispatch carrying the blocking points, each with its thread id. `route` reads the PR's first hop marker to find which implementer opened it, and wakes that agent on the PR's branch. It fixes the points, commits, and the factory pushes to the same PR (fast-forward only). The push wakes the reviewers again. Each fix round restarts the hop count at 1 (see Fix rounds below), so the PR halts for a human after `MAX_FIX_ROUNDS` (7) rounds, not after five steps in all. A perf capture that could not run is an `infrastructure_failed` run (see Preflight and infrastructure failures below) and does not wake anyone.
 - **Human PRs**. The factory never pushes a human's branch. When test-engineer adds tests or build-doctor commits a fix, the factory pushes it to `factory/pr-<n>-tests` or `factory/pr-<n>-fix` and opens a pull request into the human's branch; merge it to take the commits. Review comments on a human PR are for the human.
 
 ## Perf truth
@@ -210,6 +210,7 @@ Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcom
 | `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped. | None; the new head gets its own run. |
 | `cancelled` | The Actions run was cancelled. | Re-trigger the event, or re-add the label. |
 | `agent_failed` | The model run failed: non-zero exit, timeout, or no structured output. | Re-run the step. This is the only outcome where a fresh model call is the recovery. |
+| `infrastructure_failed` | The runner failed its preflight, or a step failed on a known infrastructure signature (a corrupt checkout, a stale editor, a taken port, a full disk, a missing tool, a Lore workspace behind). No model call was made (`model_calls: 0`). | Recoverable classes get one automatic retry on another runner (below). Everything else waits for a human, and the start comment names the fix. Not counted as an agent failure in the scorecard. |
 | `validation_failed` | The saved result or bundle failed validation, or a republish pre-flight check refused. | A maintainer reads the run log. Do not republish. |
 | `publication_failed` | The work is finished and saved, but GitHub refused a write. | A maintainer runs `republish` (below). No new model call. |
 | `permission_denied` | GitHub refused the write because the token lacks the `workflows` permission (or another 403). | A maintainer grants the permission, then runs `republish`. No new model call. |
@@ -277,6 +278,34 @@ This repository is public, so hosted runner minutes are free; what the factory s
 - **A model is woken for perf only on a regression.**
 - **No loop can run away.** Comments and commit statuses don't trigger workflows. Label and PR events from the factory carry the hop count (cap 5 per chain, restarting each fix round) and the round (cap 7), so a PR is bounded at 7 × 5 = 35 agent steps. The only repository dispatch comes from CI's failure report. The ready-for-review ping carries a per-commit marker, so it posts once per commit.
 - **Runs queue, they don't cancel**: concurrency is per thread and agent on the agent and apply jobs.
+
+## Preflight and infrastructure failures
+
+Before any model call or compile, an agent job on a Windows runner runs `scripts/setup/preflight.ps1`. It is read-only: it never starts or stops an editor and writes only a temporary probe file in the work root. Its checks, in order, print one `CHECK <id> ok|fail|warn <detail>` line each, then one JSON summary:
+
+| Check | Fails when | Class (`factory/lib/infra.mjs`) |
+|---|---|---|
+| `workspace` | the work root is not writable | `workspace_corrupt` |
+| `git` | the checkout has no readable HEAD | `workspace_corrupt` |
+| `clock` | the UTC year is before 2025 | `workspace_corrupt` |
+| `disk` | free space on the root is below 40 GB (workspace) | `disk_low` |
+| `unreal_install` | a `.uproject` exists and no engine is found (only then) | `tooling_missing` |
+| `tools` | `node` or `git` is not on PATH | `tooling_missing` |
+| `stale_editor` | `UnrealEditor`, `UnrealBuildTool` or `ShaderCompileWorker` is running | `stale_process` |
+| `mcp_port` | the runner's MCP port is already listening | `port_conflict` |
+| `lore` | `SKID_LORE_WORKSPACE` is set and missing | `lore_behind` |
+
+Warnings do not block. A failed check exits 2; the classifier (`node factory/cli.mjs infra --text <file> --out out`) writes `out/infra.json`, and finalize records the outcome `infrastructure_failed`. A preflight that crashes without a summary is `unknown`. Steps also classify a known signature in their own error text (`classifyText`); a match is recorded by check id only, never the raw text.
+
+**Recovery.** Each class has a recovery: `clean` (a guarded repair first), `retry` (one automatic retry), or `human`. Only `workspace_corrupt` has `clean`; `scripts/setup/clean-workspace.ps1` runs then, on a checkout whose `workspace` or `git` check failed. It removes `.git/index.lock`, runs `git reset --hard` and `git clean -ffd`, and never uses `-x`, so ignored Lore-managed binaries survive. It refuses a work root with no `.git`, a drive root, or a path overlapping `SKID_LORE_WORKSPACE`. `disk_low`, `tooling_missing` and `unknown` never retry: a person must fix them.
+
+**One retry, another runner.** A recoverable failure produces exactly one `infra.retry` repository dispatch, carrying `infra_attempt: 2` and `exclude_runner`. `routes.mjs` wakes the same agent with the same hop and fix round, and the agent job on the excluded runner refuses the job (it writes an `unknown` infrastructure outcome, so it never retries again). A second infrastructure failure, or any failure on attempt 2, is final: `MAX_INFRA_ATTEMPTS` is 2. The retry never counts as a hop, so it cannot push a chain past `MAX_HOPS`.
+
+**Open for a human.** The pool has no per-runner label yet, so the exclusion works by refusal, and a pool with only one runner for that role will end the retry as `infrastructure_failed` rather than find another machine. Adding a per-runner label to `register-runner.ps1` would let the retry route to another runner directly. The finalizer cannot see the pool, so it does not check for another runner before dispatching.
+
+**CI.** The `unreal` CI job runs the same preflight and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. Its job summary says so. A release (`release.yml`) fails on a failed preflight, and a human re-runs it.
+
+**Not checked before checkout.** The preflight script lives in the repository, so it runs after checkout. A checkout that fails before the script exists is not classified; that is the `checkout` step's own failure. A pre-checkout check would need an inline script in the workflow, which this change does not add.
 
 ## Runner pools
 

@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed]
   repository_dispatch:
-    types: [build.failed, playtest.reported, review.changes, session.summary, verify.requested]
+    types: [build.failed, infra.retry, playtest.reported, review.changes, session.summary, verify.requested]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]
@@ -194,6 +194,34 @@ jobs:
         run: git switch -C "$env:HEAD_REF"
         env:
           HEAD_REF: ${{ matrix.wake.subject.headRef }}
+      # The retry after an infrastructure failure never lands on the runner that failed (#93). The pool has no
+      # per-runner label yet, so this runner refuses the job and the failure goes to a human (see docs/factory.md).
+      - name: Refuse an excluded runner
+        if: matrix.wake.exclude_runner != '' && matrix.wake.exclude_runner == runner.name
+        run: |
+          Set-Content -Path "$env:RUNNER_TEMP\excluded.txt" -Value 'CHECK runner_excluded fail this runner was excluded for the automatic retry'
+          node factory/cli.mjs infra --text "$env:RUNNER_TEMP\excluded.txt" --out out --attempt $env:INFRA_ATTEMPT
+          exit 2
+        env:
+          INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
+      # Runner health before any model call or compile: read-only, never starts or stops an editor (#93).
+      - name: Preflight (runner health)
+        id: preflight
+        continue-on-error: true
+        run: |
+          pwsh -NoProfile -File scripts/setup/preflight.ps1 -WorkRoot "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath "$env:RUNNER_TEMP\preflight.txt"
+          exit $LASTEXITCODE
+      # Best effort, on a corrupt checkout only (the script checks the preflight text itself). It never fails the job.
+      - name: Clean a corrupt checkout
+        if: steps.preflight.outcome == 'failure'
+        continue-on-error: true
+        run: pwsh -NoProfile -File scripts/setup/clean-workspace.ps1 -WorkRoot "$env:GITHUB_WORKSPACE" -PreflightText "$env:RUNNER_TEMP\preflight.txt"
+      # A failed preflight becomes out/infra.json and fails the job here, so the agent never runs. Finalize reads it.
+      - name: Classify a failed preflight
+        if: steps.preflight.outcome == 'failure'
+        run: node factory/cli.mjs infra --text "$env:RUNNER_TEMP\preflight.txt" --out out --attempt $env:INFRA_ATTEMPT
+        env:
+          INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
       - name: Mark start
@@ -330,7 +358,10 @@ jobs:
         id: has
         run: |
           # stop.json: the factory stopped the run before any model call (apply says why on the thread).
-          if [ -f out/result.json ] || [ -f out/stop.json ]; then echo "result=true" >> "$GITHUB_OUTPUT"; else echo "::warning::${AGENT} produced no result"; fi
+          # infra.json: the runner failed its preflight, so there is no result to apply. Finalize reads it (#93).
+          if [ -f out/result.json ] || [ -f out/stop.json ]; then echo "result=true" >> "$GITHUB_OUTPUT";
+          elif [ -f out/infra.json ]; then echo "::notice::${AGENT} stopped at the runner preflight (infrastructure); finalize decides the retry";
+          else echo "::warning::${AGENT} produced no result"; fi
         env:
           AGENT: ${{ matrix.wake.agent }}
       - id: app

@@ -124,3 +124,14 @@ export const DOCS_PR_THRESHOLD = 5;
 export const DOCS_MAX_AGE_DAYS = 7;
 /** A first run (no usable watermark) diffs from the newest merged pull request within this many days. */
 export const DOCS_FIRST_RUN_DAYS = 14;
+
+// Preflight floors and budgets (#93). Read by factory/lib/infra.mjs and scripts/setup/preflight.ps1 (the PowerShell
+// copy is the one the runner reads; keep both in step). Gigabytes of free space on the workspace drive (Unreal
+// compile and derived data) and on any other drive the checks touch.
+export const DISK_FLOOR_WORKSPACE_GB = 40;
+export const DISK_FLOOR_OTHER_GB = 10;
+/** Port probe timeout, seconds: the same as ensure-mcp.ps1. */
+export const PROBE_TIMEOUT_S = 5;
+/** Stage 0 (before checkout) budget and whole-preflight budget, seconds. A preflight over the kill limit is workspace_corrupt. */
+export const PREFLIGHT_BUDGET_S = 30;
+export const PREFLIGHT_KILL_S = 60;

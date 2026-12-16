@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
@@ -258,7 +258,19 @@ export function route(event, payload, ctx = {}) {
   if (event === 'repository_dispatch') {
     const p = payload.client_payload ?? {};
     const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
+    if (payload.action === 'infra.retry') {
+      // The one automatic retry of an infrastructure failure (finalize.mjs): the same agent, the same hop and round,
+      // on another runner. It spends no hop and no fix round; cli.mjs keeps the hop and round it finds here.
+      const orig = p.wake && typeof p.wake === 'object' ? p.wake : {};
+      if (Number(p.infra_attempt) !== 2) return { wake: [], ignore: 'infra.retry must carry infra_attempt 2' };
+      if (!ROSTER[orig.agent]) return { wake: [], ignore: 'infra.retry names no known agent' };
+      if (!Number.isInteger(orig.hop) || orig.hop < 1 || orig.hop > MAX_HOPS) return { wake: [], ignore: 'infra.retry carries no valid hop' };
+      if (!Number.isInteger(orig.round ?? 0) || (orig.round ?? 0) < 0) return { wake: [], ignore: 'infra.retry carries no valid round' };
+      const exclude = typeof p.exclude_runner === 'string' && p.exclude_runner.length <= 60 ? p.exclude_runner : null;
+      return { wake: [{ ...orig, agent: orig.agent, ...ROSTER[orig.agent], infra_attempt: 2, exclude_runner: exclude, event: 'infra.retry' }] };
+    }
     if (payload.action === 'build.failed') {
+      if (p.infra) return { wake: [], ignore: 'build.failed for an infrastructure failure: the runner is at fault, not the build' };
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };

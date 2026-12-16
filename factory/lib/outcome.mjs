@@ -4,9 +4,13 @@
 // asks decideOutcome for the answer; the start comment, run.json and the scorecard all take the same string.
 // Nothing else in the factory may invent outcome strings: import them from here.
 
-/** The nine outcomes, in the order the table in docs/factory.md lists them. */
+/**
+ * The ten outcomes, in the order the table in docs/factory.md lists them. `infrastructure_failed` (#93) is a runner
+ * that failed its preflight before any model call or build: never agent_failed, never blocked.
+ */
 export const OUTCOMES = Object.freeze([
   'completed', 'blocked', 'rejected', 'stale', 'cancelled', 'agent_failed', 'validation_failed', 'publication_failed', 'permission_denied',
+  'infrastructure_failed',
 ]);
 
 /** Work that is finished and saved but did not reach GitHub: its bundle is kept for `republish`. */
@@ -39,6 +43,7 @@ export function permissionDenied(text) {
  * and the rules below say what each case gives.
  *
  *   cancelled      the Actions run was cancelled
+ *   infra          truthy when a preflight or a mid-run infrastructure signature (see infra.mjs) named a broken runner
  *   rejected       the factory refused the request itself (non-human approval, an issue with no single kind)
  *   stopped        stop.json: the factory stopped before the model call (pin edited, MCP down, prerequisites missing)
  *   agent          'failed' when the model run exited non-zero, timed out or gave no structured output; 'ok' otherwise
@@ -57,6 +62,7 @@ export function decideOutcome(state = {}) {
   const s = state ?? {};
   if (s.cancelled) return 'cancelled';
   if (s.rejected) return 'rejected';
+  if (s.infra) return 'infrastructure_failed';
   if (s.stopped) return 'blocked';
   if (s.agent === 'failed') return 'agent_failed';
   if (s.agentReport === 'blocked') return 'blocked';
@@ -94,6 +100,10 @@ const COPY = {
   publication_failed: {
     icon: '❌', reason: 'the work is finished and saved, but GitHub refused a write.',
     next: 'a maintainer runs `node factory/cli.mjs republish --run <run-id>`. No new model call is needed.',
+  },
+  infrastructure_failed: {
+    icon: '🛠', reason: 'the runner failed a check before any model call or build, so the work was not attempted.',
+    next: 'the factory retries once on another runner. If that fails too, a human fixes the named runner.',
   },
   permission_denied: {
     icon: '🔒', reason: 'GitHub refused the write because the token lacks the `workflows` permission.',

@@ -25,6 +25,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # Runner health before packaging (#93). A failure stops the release on this runner; a human re-runs it.
+      - name: Preflight (runner health)
+        run: pwsh -NoProfile -File scripts/setup/preflight.ps1 -WorkRoot "$env:GITHUB_WORKSPACE"
       - name: Lore content
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1 -Require
       - name: Package ${{ matrix.platform }}

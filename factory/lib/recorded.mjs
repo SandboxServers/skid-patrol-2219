@@ -3,6 +3,7 @@
 // bundled against, and why a push or apply step failed (a class, never the tool's raw output).
 
 import { permissionDenied } from './outcome.mjs';
+import { classifyText } from './infra.mjs';
 
 /** wake.json: what the run was woken for. Written before any model call. */
 export function wakeRecord(w = {}, { agent, round = 0 } = {}) {
@@ -53,5 +54,9 @@ export function errorClass(e) {
 /** failure.json: which step failed, its exit code and its error class. */
 export function failureRecord(step, e) {
   const code = Number.isInteger(e?.status) && e.status > 0 ? e.status : 1;
-  return { step, exit_code: code, error_class: errorClass(e), at: new Date().toISOString() };
+  const rec = { step, exit_code: code, error_class: errorClass(e), at: new Date().toISOString() };
+  // The matched infrastructure check id (a fixed word from infra.mjs, never the text): a mid-run infra failure.
+  const infra = classifyText(e?.message);
+  if (infra) rec.infra_check = infra.check;
+  return rec;
 }

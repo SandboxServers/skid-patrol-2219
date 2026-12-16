@@ -42,6 +42,7 @@ import { renderReport } from './lib/scorecard.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
+import { classifyPreflight } from './lib/infra.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -172,8 +173,11 @@ async function cmdRoute(a) {
   // A malformed round (NaN, negative, fractional) counts as 0 rather than poisoning the cap.
   const dispatchRound = rawRound === undefined ? undefined : Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : 0;
   const inRound = senderIsHuman ? 0 : dispatchRound ?? (threadNumber && gh ? latestRound(texts.length ? texts : await threadTexts(gh, threadNumber)) : 0);
-  const round = isFix ? inRound + 1 : inRound;
-  const hop = isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
+  // An infra.retry keeps the hop and round of the run it retries (routes.mjs validated them): it spends neither.
+  const isInfraRetry = event === 'repository_dispatch' && payload.action === 'infra.retry';
+  const retryWake = isInfraRetry ? payload.client_payload?.wake ?? {} : null;
+  const round = isFix ? inRound + 1 : isInfraRetry ? Number(retryWake.round ?? 0) : inRound;
+  const hop = isFix ? 1 : isInfraRetry ? Number(retryWake.hop) : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
 
   if (hop === null) {
     const msg = `Factory halted: this chain has run ${MAX_HOPS} agent steps without a human. Remove \`${LABELS.halted}\` and act to restart it.`;
@@ -1182,7 +1186,25 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+/**
+ * `infra`: classify a preflight output file into out/infra.json (the class, check, runner, slot, attempt and the
+ * retry decision). Exit 0 when healthy (no infra.json is written), 2 when a check failed, so the workflow can stop.
+ * Usage: cli.mjs infra --text out/preflight.txt [--runner NAME] [--slot ID] [--attempt 1] [--out out]
+ */
+async function cmdInfra(a) {
+  const textFile = String(a.text ?? '');
+  const text = textFile && existsSync(textFile) ? readFileSync(textFile, 'utf8') : '';
+  const outDir = String(a.out ?? 'out');
+  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: a.slot ? String(a.slot) : null, infraAttempt: Number(a.attempt ?? 1) || 1 };
+  const cls = classifyPreflight(text, ctx);
+  if (!cls) { console.log('infra: preflight healthy'); return; }
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, 'infra.json'), JSON.stringify(cls, null, 2));
+  console.log(`infra: ${cls.class} (${cls.check ?? 'no check'}), recovery ${cls.recovery}`);
+  process.exitCode = 2;
+}
+
+const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
