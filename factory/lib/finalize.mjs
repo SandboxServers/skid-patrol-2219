@@ -229,7 +229,9 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
     try { writeFileSync(join(outDir, 'run.json'), `${JSON.stringify(telemetry, null, 2)}\n`); note('run.json'); }
     catch (e) { note('run.json', e); }
 
-    if (!isCompleted(outcome) && gh) {
+    // A quiet wake (the shadow audit, #165) is read-only toward the PR: whatever its outcome, nothing is posted, patched or
+    // statused. run.json and the ledger below still record it, so the audit's failure is measured, not hidden.
+    if (!isCompleted(outcome) && gh && w.quiet !== true) {
       const subject = w.subject;
       // The start comment: replaced when it is still the placeholder, otherwise kept under the outcome.
       if (w.start) {
