@@ -24,6 +24,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { candidates } from './lib/escape.mjs';
 import { diagnosesOf } from './lib/fingerprint.mjs';
 import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
@@ -1920,7 +1921,25 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-export const COMMANDS = { route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+/** escape candidates --paths <a,b> [...] [--since <ref>] [--limit 5]: read-only attribution for a defect. No model, no writes. */
+async function cmdEscape(a) {
+  const [sub] = a._.slice(1);
+  if (sub !== 'candidates' || a.paths === undefined && a._.length < 3) throw new Error('usage: escape candidates --paths <p,...> [--since <ref>] [--limit 5]');
+  const paths = [...(typeof a.paths === 'string' ? a.paths.split(',') : []), ...a._.slice(2)].map((p) => p.trim()).filter(Boolean);
+  const limit = Math.min(Number(a.limit ?? 5) || 5, 5);
+  const issuePr = a.issue_pr === undefined || a.issue_pr === true ? null : Number(a.issue_pr);
+  const result = candidates({
+    repoDir: resolve(a.repo ?? '.'),
+    ref: typeof a.since === 'string' ? a.since : 'origin/main',
+    paths,
+    issuePr,
+    defectIsSource: paths.some((p) => p.startsWith('Source/')),
+    limit,
+  });
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+}
+
+export const COMMANDS = { escape: cmdEscape, route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
