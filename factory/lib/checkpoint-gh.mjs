@@ -27,7 +27,7 @@ export function normaliseComment(c) {
   };
 }
 // An artifact name is one directory name: no separators, no parent references, nothing a path could escape with.
-const SAFE_ARTIFACT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const SAFE_ARTIFACT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** The artifact directory a pointer names, inside `dir`, or null when the name is unsafe or nothing was downloaded there. */
 export function artifactDir(dir, artifact) {
@@ -98,7 +98,7 @@ export async function liveCurrent(gh, subject) {
  * Resolve the checkpoint for a subject: its bot-posted pointers (newest first), the live state, and the artifacts
  * already downloaded under `artifactsDir`. Never throws: any failure is a fresh start, recorded as the reason.
  */
-export async function resolveForSubject({ gh, subject, artifactsDir, deps, defaultTip = null, bot = factoryBotLogin(), now = new Date() }) {
+export async function resolveForSubject({ gh, subject, artifactsDir, deps, defaultTip = null, bot = factoryBotLogin(), now = new Date(), fetchArtifact = null }) {
   try {
     const comments = (await gh.paged(`/repos/{repo}/issues/${subject.number}/comments`)).map(normaliseComment);
     const pointers = parsePointers(comments, { bot, now });
@@ -106,7 +106,7 @@ export async function resolveForSubject({ gh, subject, artifactsDir, deps, defau
     const current = await liveCurrent(gh, subject);
     return resolveCheckpoint({
       pointers,
-      load: (p) => artifactDir(artifactsDir, p.artifact),
+      load: (p) => artifactDir(artifactsDir, p.artifact) ?? (fetchArtifact ? fetchArtifact(p) : null),
       subject,
       defaultTip,
       current,
