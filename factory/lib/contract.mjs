@@ -314,6 +314,25 @@ export function latestPin(context, opts = {}) {
 }
 
 /**
+ * The fields a pin records, as one string: brief, plan and amendments by id and hash, in order. Built from parsed
+ * fields, so the marker's whitespace or field order in the text does not matter.
+ */
+const pinKey = (p) => [
+  `brief=${Number(p.brief.id)}:${p.brief.sha256}`,
+  `plan=${p.plan ? `${Number(p.plan.id)}:${p.plan.sha256}` : 'none'}`,
+  `amend=${p.amendments.length ? p.amendments.map((a) => `${Number(a.id)}:${a.sha256}`).join(',') : 'none'}`,
+].join(' ');
+
+/**
+ * Whether two parsed pins record the same contract (#149). A missing pin is never the same as another.
+ * Used to skip a re-approval's pin when the newest pin already has the same hashes.
+ */
+export function samePin(a, b) {
+  if (!a?.brief || !b?.brief) return false;
+  return pinKey(a) === pinKey(b);
+}
+
+/**
  * The comment that pins a contract at approval: says what was approved, lists the amendments, and carries
  * the marker. Quoted text is defanged to one line, so it cannot forge a second marker or ping anyone.
  * @param opts.amendments accepted amendments (findAmendments), withdrawn/ignored as findAmendments returns them
