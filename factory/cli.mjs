@@ -5,6 +5,7 @@
 //   node factory/cli.mjs run   --agent A --wake JSON   run the agent headless, write result.json
 //   node factory/cli.mjs apply --agent A --wake JSON --result result.json [--dry-run]
 //   node factory/cli.mjs bundle --wake JSON --result result.json --out branch.bundle   (agent job)
+//   node factory/cli.mjs checkpoint --wake JSON --result result.json --out out/checkpoint --ended OUTCOME   (agent job, #91: best effort)
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
 //   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
 //   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
@@ -24,7 +25,7 @@ import { diagnosesOf } from './lib/fingerprint.mjs';
 import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
-import { validate, stripUnknown } from './lib/validate.mjs';
+import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
 import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
 import { findingCounts, judgeFindings } from './lib/policy.mjs';
@@ -45,10 +46,12 @@ import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { gatherMergeOnly, ORIGINALITY_TOUCHED } from './lib/merge-only-gh.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
+import { REVIEW_MODES } from './lib/scorecard.mjs';
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
-import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
+import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
+import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
@@ -92,7 +95,7 @@ export function dispatchPrNumber(event, payload) {
     return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
   }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -284,7 +287,7 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
-    : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
   const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
@@ -779,7 +782,9 @@ export async function cmdRun(a, { gh: given } = {}) {
   if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
     const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
     try {
-      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn });
+      // A review.rerun dispatch (needs_full_review, #122) asks for the full review of this head; its reason goes in run.json.
+      const requested = w.data?.full_review === true ? { trigger: 'reviewer-request', detail: String(w.data.reason ?? 'the reviewer asked for a full review').slice(0, 300) } : null;
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn, requested });
       incremental = plan.incremental;
       roundFields = plan.review;
     } catch (e) {
@@ -793,8 +798,13 @@ export async function cmdRun(a, { gh: given } = {}) {
   // Windows command line (~32 K characters).
   const r = spawnSync(process.env.CLAUDE_BIN ?? 'claude', claudeArgs, { cwd: ROOT, env, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
   if (r.error) { record('failed', 0); throw r.error; }
-  try { finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') }); }
-  catch (e) { record('failed', 1, r.stdout); throw e; }
+  try { finishRun(r, { schema: readJson(schemaPath), agent, outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') }); }
+  catch (e) {
+    // How the run ended, for a checkpoint (#91): the subtype (turns or budget) and the exit code, never the transcript.
+    writeFileSync(join(outDir, 'run-end.json'), JSON.stringify(runEndRecord(r.stdout, r.status), null, 2));
+    record('failed', 1, r.stdout);
+    throw e;
+  }
   record('result', 1, r.stdout);
 }
 
@@ -836,7 +846,7 @@ export function runArgs(agent, w, a, schema) {
  * which the workflow uploads as its own artifact kept for 3 days. Permission denials go there too,
  * and their tool names to the log, so a denied tool is easy to spot.
  */
-export function finishRun(r, { schema, outFile, transcriptDir }) {
+export function finishRun(r, { schema, agent, outFile, transcriptDir }) {
   const keep = (extra = {}) => {
     mkdirSync(transcriptDir, { recursive: true });
     writeFileSync(join(transcriptDir, 'claude-output.json'), r.stdout ?? '');
@@ -860,7 +870,7 @@ export function finishRun(r, { schema, outFile, transcriptDir }) {
     if (output === undefined) throw new Error('claude printed no JSON');
     result = extractStructured(output);
   } catch (e) { keep(extra); throw e; }
-  const errors = validate(schema, result);
+  const errors = [...validate(schema, result), ...readyErrors(agent, result)];
   if (errors.length) { keep(extra); throw new Error(`agent output failed its schema:\n${errors.join('\n')}`); }
   if (denials.length) keep(extra);
   mkdirSync(dirname(outFile) || '.', { recursive: true });
@@ -892,7 +902,7 @@ function acceptResult(agent, result, verb) {
   const schema = readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`));
   const { value, stripped } = stripUnknown(schema, result);
   if (stripped.length) console.error(`::warning::${agent} emitted fields this schema does not know; ignored: ${stripped.join(', ')}`);
-  const errors = validate(schema, value);
+  const errors = [...validate(schema, value), ...readyErrors(agent, value)];
   if (errors.length) throw new Error(`refusing to ${verb} invalid output:\n${errors.join('\n')}`);
   return value;
 }
@@ -995,6 +1005,22 @@ function mergeRunJson(outDir, fields) {
     const f = join(outDir, 'run.json');
     if (existsSync(f)) writeFileSync(f, JSON.stringify({ ...readJson(f), ...fields }, null, 2));
   } catch (e) { console.error(`run.json not updated: ${e.message}`); }
+}
+
+/**
+ * The scope of this round's review as the run wrote it (#122 part 2b): an incremental round may close only the threads
+ * on the files it was given. A full round, or a run with no run.json, has no scope and closes as before.
+ */
+export function reviewScope(outDir) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental') return undefined;
+  return { mode: 'incremental', changed: Array.isArray(run.review_changed) ? run.review_changed : [] };
+}
+
+/** The review mode this run recorded in run.json ('full' or 'incremental'), or null when it recorded none. */
+export function runReviewMode(outDir) {
+  const mode = (readIfExists(join(outDir, 'run.json')) ?? {}).review_mode;
+  return REVIEW_MODES.includes(mode) ? mode : null;
 }
 
 /**
@@ -1151,7 +1177,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A fix run that states closes reads its pull request's live body: updatePrBody is planned only if the closing line would change (#118).
   const livePr = IMPLEMENTERS.includes(agent) && w.subject?.type === 'pr' && w.subject.number && typeof result.closes === 'boolean'
     ? await readLivePr(gh, w.subject.number) : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr });
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
@@ -1162,7 +1188,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
-  const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
+  const events = after ? threadEvents(threads, after, { round: ctxBase.round, mode: runReviewMode(outDir) }) : [];
   await scorecard(gh, w.subject, outDir, events);
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
   if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
@@ -1256,6 +1282,43 @@ const changedVsMain = (ref) => git(['diff', '--name-only', '--no-renames', `refs
 
 /** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
 const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
+
+/**
+ * Agent job (#91, part 2a): after the agent exits, keep what an unfinished run left: commits ahead of origin and any
+ * uncommitted changes, as out/checkpoint/ (bundle, patch, manifest). Best effort: it never fails the job. A ready
+ * result writes nothing. Nothing is posted and nothing wakes an agent; the trusted side validates a checkpoint before use.
+ */
+function cmdCheckpoint(a) {
+  const w = parseWake(a);
+  const agent = a.agent ?? w.agent;
+  const resultPath = String(a.result ?? 'result.json');
+  const runDir = dirname(resultPath) || '.';
+  const out = String(a.out ?? join('out', 'checkpoint'));
+  const subject = w.subject ?? {};
+  // The branch comes from the wake, never from the agent's result: a run with no result, or a hostile one, has the same branch.
+  const branch = subject.type === 'pr' ? subject.headRef : `factory/issue-${subject.number}`;
+  let result = null;
+  try {
+    const parsed = existsSync(resultPath) ? readJson(resultPath) : null;
+    // Only a result that passes the schema is read at all; anything else counts as no result.
+    if (parsed && validate(readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`)), parsed).length === 0) result = parsed;
+  } catch { result = null; }
+  // A missing or unreadable run-end.json only drops the telemetry fields; it never stops the capture.
+  let runEnd = {};
+  try { if (existsSync(join(runDir, 'run-end.json'))) runEnd = readJson(join(runDir, 'run-end.json')) ?? {}; } catch { runEnd = {}; }
+  const ended = { ...runEnd, outcome: a.ended ? String(a.ended) : null };
+  try {
+    const r = captureCheckpoint({
+      repo: String(a.repo ?? ROOT), out, agent, runId: process.env.GITHUB_RUN_ID ?? null, hop: Number.isInteger(w.hop) ? w.hop : null,
+      round: Number.isInteger(w.round) ? w.round : 0, subject, branch, result, ended,
+      pins: readIfExists(join(runDir, 'pins.json')) ?? {},
+    });
+    summary(r.written ? `${agent}: checkpoint kept (${r.status}): ${r.commits} of ${r.commitsTotal} commit(s), ${r.uncommitted ? 'uncommitted changes' : 'no uncommitted changes'}${r.truncated ? ', truncated' : ''}` : `${agent}: no checkpoint: ${r.reason}`);
+  } catch (e) {
+    // Capture must never fail the job: it would recreate the loss it exists to prevent.
+    console.error(`checkpoint not captured: ${String(e?.message ?? e).split('\n')[0].slice(0, 200)}`);
+  }
+}
 
 /** Agent job: package the agent's commits (only what origin lacks) for the trusted apply job. */
 function cmdBundle(a) {
@@ -1725,7 +1788,7 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

@@ -162,3 +162,94 @@ export function restoreDecision({ manifest, current }) {
     changed,
   };
 }
+
+/** Claude's run subtypes that mean the run used up its turns or its budget. */
+export const BUDGET_SUBTYPES = Object.freeze(['error_max_turns', 'error_max_budget_usd']);
+
+/** Caps on the agent-written lists a checkpoint carries: they are data, length-capped, never instructions. */
+export const LIST_CAPS = Object.freeze({ items: 50, itemChars: 500, subjectChars: 200 });
+
+/**
+ * Why a run ended, as a manifest status, or null when there is no checkpoint to keep. A `ready` result is not a
+ * checkpoint: it is published, or its push fails and the #88 preserved artifact covers it. `ended` is what the
+ * workflow knows: `outcome` (cancelled, failure, success), `subtype` and `exit` from out/run-end.json.
+ */
+export function checkpointStatus({ result = null, ended = {} } = {}) {
+  if (result) return result.status === 'ready' ? null : 'blocked';
+  if (BUDGET_SUBTYPES.includes(ended?.subtype)) return 'budget_exhausted';
+  if (ended?.outcome === 'cancelled') return 'timed_out';
+  if (ended?.outcome === 'failure' || (Number.isInteger(ended?.exit) && ended.exit !== 0)) return 'agent_failed';
+  return 'no_result';
+}
+
+/** Strings from an agent or a commit, filtered and capped. Anything that is not a string is dropped. */
+export function capList(items, { count = LIST_CAPS.items, chars = LIST_CAPS.itemChars } = {}) {
+  return (Array.isArray(items) ? items : []).filter((x) => typeof x === 'string').slice(0, count).map((x) => x.slice(0, chars));
+}
+
+/**
+ * The progress fields of a checkpoint. With a result they come from the agent (capped). Without one they are a
+ * mechanical summary of facts the factory can check: commit subjects, the diffstat and uncommitted paths. The
+ * factory never asks a model to write them, and the summary says plainly that the agent gave no summary.
+ */
+export function progressFrom({ agent, status, result = null, facts = {} } = {}) {
+  if (result) {
+    return {
+      progress: { summary: String(result.body_markdown ?? '').slice(0, LIMITS.progressChars), agent_gave_result: true },
+      remaining_criteria: capList(result.remaining_criteria),
+      tests_run: capList(result.tests_run),
+      open_decisions: capList(result.open_decisions),
+    };
+  }
+  const lines = [mechanicalSummary(agent, status)];
+  const subjects = capList(facts.subjects, { chars: LIST_CAPS.subjectChars });
+  if (subjects.length) lines.push('Commits (newest first):', ...subjects.map((s) => `- ${s}`));
+  if (facts.diffstat) lines.push(`Diffstat: ${String(facts.diffstat).slice(0, 300)}`);
+  if (facts.uncommitted > 0) lines.push(`Uncommitted: ${facts.uncommitted} path(s) in the working tree.`);
+  lines.push('No acceptance criteria were checked against these commits: the factory does not read them at capture.');
+  return {
+    progress: { summary: lines.join('\n').slice(0, LIMITS.progressChars), agent_gave_result: false },
+    remaining_criteria: [],
+    tests_run: [],
+    open_decisions: [],
+  };
+}
+
+/**
+ * The sealed manifest (brief §2). The caller supplies facts it has checked: shas, the file lists, the two file
+ * hashes and `progress`, which is the whole progressFrom result. `contract` is the pins.json record: brief, plan and
+ * amendments, each `{ id, sha256 }`. The branch is the wake's, never the agent's result.
+ */
+export function buildManifest({
+  runId = null, agent, hop = null, round = 0, subject = {}, baseSha, prerequisiteSha, tipSha, branch,
+  commits = [], commitsTotal = commits.length, files = [], contract = {}, status, progress,
+  bundleSha256 = null, patchSha256 = null,
+  truncated = false, truncation = null, createdAt = new Date().toISOString(),
+}) {
+  return sealManifest({
+    v: 1,
+    run_id: runId === null ? null : String(runId),
+    agent,
+    hop: Number.isInteger(hop) ? hop : null,
+    round: Number.isInteger(round) ? round : 0,
+    subject: { type: subject.type ?? null, number: Number.isInteger(subject.number) ? subject.number : null },
+    base_sha: baseSha,
+    prerequisite_sha: prerequisiteSha,
+    tip_sha: tipSha,
+    branch,
+    commits: commits.map((c) => ({ sha: c.sha, subject: String(c.subject ?? '').slice(0, LIST_CAPS.subjectChars) })),
+    commits_total: commitsTotal,
+    files: files.map((f) => ({ path: String(f.path), status: String(f.status) })),
+    contract: contract ?? {},
+    status,
+    progress: progress.progress,
+    remaining_criteria: progress.remaining_criteria,
+    tests_run: progress.tests_run,
+    open_decisions: progress.open_decisions,
+    bundle_sha256: bundleSha256,
+    patch_sha256: patchSha256,
+    truncated: truncated === true,
+    truncation,
+    created_at: createdAt,
+  });
+}
