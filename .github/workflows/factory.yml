@@ -619,6 +619,25 @@ jobs:
           WAKE: ${{ toJSON(matrix.wake) }}
           BASE: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+      # The agent's checkpoint (#91), if its job kept one. Best effort: a missing artifact is the normal case.
+      - id: checkpoint-download
+        name: Download the checkpoint
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-${{ matrix.wake.agent }}-checkpoint
+          path: out/checkpoint
+      # Posts the bot's pointer comment for the kept checkpoint and supersedes older pointers (#91, part 2b-i).
+      # It never fails the job: a checkpoint that is not offered for resume only costs the next run a fresh start.
+      - id: checkpoint-pointer
+        name: Post the checkpoint pointer
+        if: always() && hashFiles('out/checkpoint/manifest.json') != ''
+        continue-on-error: true
+        run: node factory/cli.mjs checkpoint-pointer --wake "$WAKE" --out out/checkpoint
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
       # Always last: decides the run's outcome (a missing result, a failed push or apply included) and publishes it.
       # It never fails the job. The step outcomes are facts it reads, not guesses.
       - id: finalize

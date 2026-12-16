@@ -6,6 +6,8 @@
 //   node factory/cli.mjs apply --agent A --wake JSON --result result.json [--dry-run]
 //   node factory/cli.mjs bundle --wake JSON --result result.json --out branch.bundle   (agent job)
 //   node factory/cli.mjs checkpoint --wake JSON --result result.json --out out/checkpoint --ended OUTCOME   (agent job, #91: best effort)
+//   node factory/cli.mjs checkpoint-resolve --wake JSON [--artifacts DIR] [--out out]   (apply job, #91: GET only; writes out/checkpoint-resolution.json)
+//   node factory/cli.mjs checkpoint-pointer --wake JSON [--out out/checkpoint]          (apply job, #91: posts the bot pointer; best effort)
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
 //   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
 //   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
@@ -55,6 +57,8 @@ import { decompose, blockersOf } from './lib/decompose.mjs';
 import { packageMarkerOf } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
 import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
+import { gitDeps } from './lib/checkpoint-resolve.mjs';
+import { resolveForSubject, postPointer } from './lib/checkpoint-gh.mjs';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
@@ -1341,6 +1345,60 @@ function cmdCheckpoint(a) {
   }
 }
 
+/** The short reason a checkpoint step gives in its log line: the first line of the message, capped. */
+const briefReason = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 200);
+
+/**
+ * `checkpoint-resolve --wake JSON [--artifacts DIR] [--out out]` (#91, trusted side): find the newest checkpoint
+ * that validates for this subject and write out/checkpoint-resolution.json. GET requests only: it posts no comment,
+ * sets no label and dispatches nothing. Its git work writes no branch; the bundle is fetched under a scratch ref that
+ * is removed before it returns. Any failure is a fresh start, and the file says why.
+ */
+async function cmdCheckpointResolve(a) {
+  const w = parseWake(a);
+  const subject = w.subject ?? {};
+  const out = String(a.out ?? 'out');
+  const artifactsDir = String(a.artifacts ?? join(out, 'checkpoint-artifacts'));
+  const tip = spawnSync('git', ['rev-parse', '--verify', '-q', 'origin/main'], { cwd: ROOT, encoding: 'utf8' });
+  const defaultTip = tip.status === 0 ? tip.stdout.trim() : null;
+  let r;
+  try {
+    r = await resolveForSubject({ gh: client(), subject, artifactsDir, deps: gitDeps(ROOT), defaultTip });
+  } catch (e) {
+    r = { chosen: null, skipped: [{ run: null, step: 'resolve', reason: briefReason(e) }] };
+  }
+  const chosen = r.chosen
+    ? { run: r.chosen.pointer.runId, artifact: r.chosen.pointer.artifact, action: r.chosen.action, changed: r.chosen.changed, drift: r.chosen.drift, reason: r.chosen.reason }
+    : null;
+  mkdirSync(out, { recursive: true });
+  const body = { v: 1, subject: { type: subject.type ?? null, number: subject.number ?? null }, chosen, skipped: r.skipped };
+  writeFileSync(join(out, 'checkpoint-resolution.json'), `${JSON.stringify(body, null, 2)}\n`);
+  summary(chosen ? `checkpoint ${chosen.run}: ${chosen.action}` : `no checkpoint used: ${r.skipped.map((s) => `${s.run ?? '-'} ${s.step}`).join('; ') || 'none on this subject'}`);
+}
+
+/**
+ * `checkpoint-pointer --wake JSON [--out out/checkpoint]` (apply job, #91): post the bot pointer for a kept
+ * checkpoint, and edit the pointers beyond the newest few to superseded. Best effort: it never fails the job. It
+ * writes nothing else: no label, no dispatch, no hop.
+ */
+async function cmdCheckpointPointer(a) {
+  const w = parseWake(a);
+  const dir = String(a.out ?? join('out', 'checkpoint'));
+  try {
+    const agent = String(w.agent ?? '');
+    if (!agent) throw new Error('the wake names no agent');
+    const r = await postPointer({
+      gh: client(), subject: w.subject ?? {}, agent, artifact: `factory-${agent}-checkpoint`,
+      manifest: readIfExists(join(dir, 'manifest.json')), notKept: existsSync(join(dir, 'not-kept.json')),
+      runId: process.env.GITHUB_RUN_ID || null, bot: factoryBotLogin(),
+    });
+    summary(r.posted ? `${agent}: checkpoint pointer posted${r.superseded.length ? `; superseded ${r.superseded.join(', ')}` : ''}` : `${agent}: no checkpoint pointer: ${r.reason}`);
+  } catch (e) {
+    // A pointer that fails to post leaves the run's outcome unchanged: the checkpoint is simply not offered for resume.
+    console.error(`checkpoint pointer not posted: ${briefReason(e)}`);
+  }
+}
+
 /** Agent job: package the agent's commits (only what origin lacks) for the trusted apply job. */
 function cmdBundle(a) {
   const w = parseWake(a);
@@ -1809,7 +1867,7 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-export const COMMANDS = { route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+export const COMMANDS = { route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
