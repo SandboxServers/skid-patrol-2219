@@ -273,7 +273,7 @@ The dashed lines are the feedback loops: a failed build goes back to the impleme
 | build-doctor | `build.failed` | Windows box | Sonnet | Diagnosis and a fix commit on the same PR |
 | playtest-analyst | `playtest.reported` | GitHub-hosted | Sonnet | One issue per finding, linked to the build |
 | release-captain | tag `v*` | macOS and Windows runners | Sonnet | Packages, changelog, store text drafts |
-| docs-keeper | weekly cloud scheduled task | Anthropic cloud | Sonnet | PR updating this design doc's repo copy |
+| docs-keeper | hosted batch: weekly schedule, manual dispatch, or merged code PRs past a threshold or age ([docs batch](factory.md#docs-batch)) | GitHub-hosted | Sonnet | PR on `factory/docs` updating `docs/` and CLAUDE.md to the merged code |
 
 Models are starting points: subagents accept `sonnet`, `opus`, `haiku`, `fable` or a full model ID ([subagents][cc-sub]). Tune by cost and quality once runs pile up; `--output-format json` reports each run's estimated cost ([headless][cc-headless]).
 

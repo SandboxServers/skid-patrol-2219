@@ -7,6 +7,7 @@
 //   node factory/cli.mjs bundle --wake JSON --result result.json --out branch.bundle   (agent job)
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
 //   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
+//   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
 //   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
@@ -32,8 +33,8 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK } from './lib/config.mjs';
-import { docsPathViolations, watermarkProblem } from './lib/docs.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
+import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -91,6 +92,115 @@ export async function closeHooks(gh, event, payload) {
   await cleanupOnClose(gh, event, payload).catch((e) => console.error(`evidence cleanup: ${e.message}`));
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const notFound = (e) => / -> 404:/.test(e.message);
+
+/** Does routing need the docs batch's facts: a schedule, a dispatch that is not a republish, or a pull request merged to the default branch. */
+function needsDocsFacts(event, payload) {
+  if (event === 'schedule') return true;
+  if (event === 'workflow_dispatch') return !payload?.inputs?.republish_run;
+  if (event === 'pull_request') {
+    const pr = payload.pull_request;
+    return payload.action === 'closed' && pr?.merged === true && pr?.base?.ref === (payload.repository?.default_branch ?? 'main');
+  }
+  return false;
+}
+
+/** A small text file's content at a ref (the watermark, the milestone), or null when the file is not there at that ref. */
+async function fileAt(gh, path, ref) {
+  try {
+    const f = await gh.req('GET', `/repos/{repo}/contents/${path}?ref=${ref}`);
+    if (f?.encoding !== 'base64' || typeof f.content !== 'string') throw new Error(`${path} at ${ref.slice(0, 12)} has no readable content`);
+    return Buffer.from(f.content, 'base64').toString('utf8');
+  } catch (e) {
+    if (notFound(e)) return null;
+    throw e;
+  }
+}
+
+/** The milestone id recorded at a ref, or null. */
+async function milestoneAt(gh, ref) {
+  const text = await fileAt(gh, 'factory/milestone.json', ref);
+  if (text == null) return null;
+  const id = JSON.parse(text).id;
+  return typeof id === 'string' && id ? id : null;
+}
+
+/** The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read. */
+async function openDocsPrNumber(gh) {
+  const owner = (process.env.GITHUB_REPOSITORY ?? '').split('/')[0];
+  if (!owner) return undefined;
+  try {
+    const open = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${owner}:${DOCS_BRANCH}`);
+    return open[0]?.number ?? null;
+  } catch (e) {
+    console.error(`docs pull request not read: ${e.message}`);
+    return undefined;
+  }
+}
+
+/** A dry run's `--open-docs-pr`: a number, `none` for no open docs pull request, or undefined (the plan then refuses). */
+function dryOpenDocsPr(v) {
+  if (v === 'none') return null;
+  const n = Number(v);
+  return typeof v === 'string' && Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * The facts the docs batch decides on (`ctx.docs`, see docsDecision in routes.mjs), read from GitHub and never written:
+ * the main SHA; the watermark, and whether main contains it; the code and docs pull requests merged to main since it;
+ * the milestone at each end; any open factory/docs pull request. With no reachable watermark the window is the first
+ * run's 14 days, and the milestone at the watermark is unknown. A read that fails returns `{ unreadable }`, which wakes nothing.
+ */
+export async function docsFacts(gh, now = new Date()) {
+  try {
+    const head = (await gh.req('GET', '/repos/{repo}/commits/main')).sha;
+    const watermarkText = await fileAt(gh, DOCS_WATERMARK, 'main');
+    const sha = parseWatermark(watermarkText);
+    let reachable = false;
+    let wmDate = null;
+    let watermarkSetAt = null;
+    let milestoneAtWatermark;
+    if (sha) {
+      const cmp = await gh.req('GET', `/repos/{repo}/compare/${sha}...${head}`).catch((e) => { if (notFound(e)) return null; throw e; });
+      reachable = cmp != null && (cmp.status === 'ahead' || cmp.status === 'identical');
+      const last = await gh.req('GET', `/repos/{repo}/commits?sha=main&path=${DOCS_WATERMARK}&per_page=1`);
+      watermarkSetAt = last[0]?.commit?.committer?.date ?? null;
+      if (reachable) {
+        wmDate = (await gh.req('GET', `/repos/{repo}/commits/${sha}`)).commit?.committer?.date ?? null;
+        if (!wmDate) throw new Error('the watermark commit has no date');
+        milestoneAtWatermark = await milestoneAt(gh, sha);
+      }
+    }
+    // Pull requests come newest-updated first: once one was last updated before the window opens, the rest were too.
+    const cutoff = reachable ? Date.parse(wmDate) : now.getTime() - DOCS_FIRST_RUN_DAYS * DAY_MS;
+    const mergedPrs = [];
+    for (let page = 1; page <= 10; page++) {
+      const batch = await gh.req('GET', `/repos/{repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=${page}`);
+      let pastWindow = false;
+      for (const p of batch) {
+        if (Date.parse(p.updated_at) < cutoff) { pastWindow = true; break; }
+        const t = Date.parse(p.merged_at);
+        if (Number.isFinite(t) && t > cutoff) mergedPrs.push({ number: p.number, mergedAt: p.merged_at, mergeCommitSha: p.merge_commit_sha, files: await prFiles(gh, p.number) });
+      }
+      if (pastWindow || batch.length < 100) break;
+    }
+    return {
+      head,
+      watermarkText,
+      reachable,
+      watermarkSetAt,
+      milestoneAtWatermark,
+      milestoneAtHead: await milestoneAt(gh, 'main'),
+      mergedPrs,
+      openDocsPr: await openDocsPrNumber(gh),
+      now,
+    };
+  } catch (e) {
+    return { unreadable: e.message };
+  }
+}
+
 async function cmdRoute(a) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
@@ -124,7 +234,9 @@ async function cmdRoute(a) {
   if (gh) await settleSweep(gh, event, payload);
   // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
   const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
-  const decision = route(event, payload, { files, pr, spec, pinned, amend, nits });
+  // The docs batch's facts are read only when a docs decision can follow (see needsDocsFacts); offline, none are read.
+  const docs = gh && needsDocsFacts(event, payload) ? await docsFacts(gh) : undefined;
+  const decision = route(event, payload, { files, pr, spec, pinned, amend, nits, docs });
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
 
@@ -751,7 +863,9 @@ async function cmdApply(a) {
   if (dry) {
     // A dry run plans against the threads in --threads (a JSON array of threads as threads.mjs normalises them), or none.
     const threads = a.threads ? readJson(String(a.threads)) : [];
-    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads });
+    // A dry docs-keeper plan takes the open docs pull request as `--open-docs-pr N` (or `none`); it is not read from GitHub here.
+    const openDocsPr = agent === 'docs-keeper' ? dryOpenDocsPr(a['open-docs-pr']) : undefined;
+    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads, openDocsPr });
     console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
     return;
   }
@@ -767,7 +881,9 @@ async function cmdApply(a) {
   const threads = await snapshotThreads(gh, w.subject, agent);
   // A review says where its nits went: the bulk-fix issue's number, when it exists yet.
   const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads });
+  // The docs batch opens its pull request only when none is open: read that now, unknown means refuse (see planEffects).
+  const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir);
@@ -776,11 +892,6 @@ async function cmdApply(a) {
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
   const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
   await scorecard(gh, w.subject, outDir, events);
-  // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
-  if (w.subject?.type === 'pr' && ['code-reviewer', 'originality-reviewer', 'perf-sentinel'].includes(agent)) {
-    const ready = await announceIfReady(gh, w.subject.number, { execute });
-    summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
-  }
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
   if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
 }
@@ -835,8 +946,16 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
   await executeRecording(gh, effects, outDir);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
   await scorecard(gh, w.subject, outDir);
-  const ready = await announceIfReady(gh, n, { execute });
-  summary(ready.ready ? `#${n} is ready for review; reviewers notified` : `#${n} not announced: ${ready.reason}`);
+}
+
+// The ready ping runs in its own workflow job (`ready`), serialized per PR, after apply. Apply
+// never runs it, so a burst of applies on one PR cannot race the ping.
+const READY_AGENTS = new Set(['code-reviewer', 'originality-reviewer', 'perf-sentinel', 'verify']);
+export async function cmdReady(a) {
+  const w = parseWake(a) ?? {};
+  if (w.subject?.type !== 'pr' || !READY_AGENTS.has(w.agent)) { summary(`ready: no check for ${w.agent ?? 'unknown agent'}`); return; }
+  const ready = await announceIfReady(client(), w.subject.number, { execute });
+  summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
 }
 
 const git = (args, opts = {}) => {
@@ -1134,7 +1253,8 @@ async function cmdRepublish(a) {
 
   const threads = await snapshotThreads(gh, wake.subject, agent);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : null;
-  const effects = planEffects(agent, result, { hop: wake.hop, round: wake.round ?? 0, subject: wake.subject, data: wake.data, runUrl, defaultBranch: 'main', pushed: true, threads });
+  const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
+  const effects = planEffects(agent, result, { hop: wake.hop, round: wake.round ?? 0, subject: wake.subject, data: wake.data, runUrl, defaultBranch: 'main', pushed: true, threads, openDocsPr });
   if (live !== head) {
     // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
     // Fetched locally only; the push itself is still pushBundle's.
@@ -1204,7 +1324,7 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, infra: cmdInfra };
+const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

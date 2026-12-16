@@ -5,6 +5,7 @@ import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLO
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
+import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -22,7 +23,8 @@ export const ROSTER = {
   'build-doctor':         { lane: 'windows', model: 'sonnet', effort: 'high' },
   'playtest-analyst':     { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
   'release-captain':      { lane: 'windows', model: 'sonnet', effort: 'low' },
-  'docs-keeper':          { lane: 'cloud',   model: 'sonnet', effort: 'medium' },
+  // Runs as a batch: on the weekly schedule, by hand, or when a code change merges (docsDecision decides if it runs).
+  'docs-keeper':          { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
   'verify':               { lane: 'windows', model: 'sonnet', effort: 'medium' },
   // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
   'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
@@ -53,6 +55,59 @@ export function routeNits(ctx = {}) {
       { type: 'nits', number: nits.number, area, items: items.map((i) => i.key) },
       { data: { items: items.map((i) => ({ key: i.key, path: i.path, line: i.line ?? null, rule: i.rule, text: i.text })) }, ...(items.some((i) => /^Source\//.test(i.path)) ? { lane: 'windows' } : {}) })),
     ...(groups.length > picked.length ? { notice: `${groups.length - picked.length} more area(s) wait for the next sweep` } : {}),
+  };
+}
+
+const knownSha = (s) => typeof s === 'string' && /^[0-9a-f]{40}$/.test(s);
+const knownText = (s) => typeof s === 'string' && s.length > 0;
+
+/**
+ * The docs batch's decision, from the facts the CLI read into `ctx.docs` (see docsFacts in cli.mjs). Pure. A fact
+ * that is missing or unreadable wakes nothing, and the reason says which. The wake carries the base the docs diff
+ * starts from, so docs-keeper never picks its own.
+ * @returns {{ wake: object[], ignore?: string }}
+ */
+export function docsDecision(ctx = {}) {
+  const d = ctx.docs;
+  if (!d) return { wake: [], ignore: 'docs facts were not read' };
+  if (d.unreadable) return { wake: [], ignore: `docs facts could not be read (${d.unreadable}); nothing woken` };
+  if (!knownSha(d.head)) return { wake: [], ignore: 'the main SHA could not be read; nothing woken' };
+  if (d.openDocsPr === undefined) return { wake: [], ignore: 'the open factory/docs pull request state could not be read; nothing woken' };
+  const now = d.now ?? new Date();
+  const mergedPrs = d.mergedPrs ?? [];
+  const base = resolveDocsBase({ watermarkText: d.watermarkText, reachable: d.reachable === true, mergedPrs, now });
+  if (base.mode === 'none') return { wake: [], ignore: base.reason };
+  const milestoneChanged = knownText(d.milestoneAtWatermark) && knownText(d.milestoneAtHead) && d.milestoneAtWatermark !== d.milestoneAtHead;
+  const trig = docsTrigger({
+    mergedSince: mergedPrs,
+    milestoneChanged,
+    openDocsPr: d.openDocsPr,
+    ageDays: watermarkAgeDays(d.watermarkSetAt, now),
+    watermarkValid: base.mode === 'watermark',
+  });
+  if (!trig.wake) return { wake: [], ignore: trig.reason };
+  const merged = mergedPrs.filter((p) => isCodePr(p.files)).map((p) => ({ number: p.number, mergedAt: p.mergedAt, mergeCommitSha: p.mergeCommitSha }));
+  const data = {
+    base: { mode: base.mode, sha: base.base, reason: base.reason, firstRunFrom: base.firstRunFrom ?? null },
+    head: d.head,
+    reason: trig.reason,
+    mergedPrs: merged,
+  };
+  return { wake: [wake('docs-keeper', { type: 'docs' }, { data })] };
+}
+
+/**
+ * What the weekly schedule and a hand-started sweep wake: the nit-sweeper first, then the docs-keeper. Each decides
+ * on its own, so neither suppresses the other.
+ */
+function routeSweeps(ctx) {
+  const nit = routeNits(ctx);
+  const docs = docsDecision(ctx);
+  const wakes = [...nit.wake, ...docs.wake];
+  return {
+    wake: wakes,
+    ...(wakes.length ? {} : { ignore: [nit.ignore, docs.ignore].filter(Boolean).join('; ') }),
+    ...(nit.notice ? { notice: nit.notice } : {}),
   };
 }
 
@@ -188,9 +243,10 @@ function routeComment(payload, sender) {
  * Route one event.
  * @param {string} event  GitHub event name (issues, issue_comment, pull_request, repository_dispatch, workflow_run, push)
  * @param {object} payload GitHub event payload
- * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null }, amend?: object }} ctx
+ * @param {{ files?: string[], env?: object, repo?: string, pr?: { agent: string|null, open: boolean, halted: boolean, headRef: string, headSha: string, fork: boolean }, spec?: { brief: object|null, plan: object|null }, amend?: object, nits?: object, docs?: object }} ctx
  *   extra facts the workflow fetched: `pr` is the pull request a dispatch names, `spec` the brief and
- *   plan found on an issue being approved (contract.mjs findSpec), `amend` the findAmendments result for it
+ *   plan found on an issue being approved (contract.mjs findSpec), `amend` the findAmendments result for it,
+ *   `nits` the open bulk-fix items, `docs` the docs batch facts (cli.mjs docsFacts; unreadable facts wake nothing)
  * @returns {{ wake: object[], ignore?: string, gateViolation?: string, amend?: object }}
  */
 export function route(event, payload, ctx = {}) {
@@ -237,6 +293,13 @@ export function route(event, payload, ctx = {}) {
 
   if (event === 'pull_request') {
     const pr = payload.pull_request;
+    // A merged code change to the default branch may start the docs batch. Forks count: their code merges too.
+    if (payload.action === 'closed') {
+      const defaultBranch = payload.repository?.default_branch ?? 'main';
+      if (!pr.merged) return { wake: [], ignore: 'pull_request.closed without a merge wakes no one' };
+      if (pr.base?.ref !== defaultBranch) return { wake: [], ignore: `pull request merged to ${pr.base?.ref}, not ${defaultBranch}; the docs batch reads the default branch` };
+      return docsDecision(ctx);
+    }
     if (pr.head?.repo?.full_name !== payload.repository?.full_name) {
       return { wake: [], ignore: 'pull request from a fork; the factory runs only on branches from this repository' };
     }
@@ -249,7 +312,8 @@ export function route(event, payload, ctx = {}) {
     const files = ctx.files ?? [];
     if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, hostedLane(files)));
     if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
-      out.push(wake('code-reviewer', subject));
+      // The docs hint is the reviewer's fifth check; the prompt says so only where it applies (docsHintApplies).
+      out.push(wake('code-reviewer', subject, { data: { docsHint: docsHintApplies({ files, headRef: pr.head.ref }) } }));
       if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) out.push(wake('originality-reviewer', subject));
     }
     return out.length ? { wake: out } : { wake: [], ignore: `pull_request.${payload.action} wakes no one` };
@@ -338,9 +402,9 @@ export function route(event, payload, ctx = {}) {
     return { wake: [], ignore: 'push wakes no one' };
   }
 
-  // The weekly sweep, or a person starting one by hand: the nit-sweeper works the bulk-fix checklist.
+  // The weekly sweep, or a person starting one by hand: the nit-sweeper works the bulk-fix checklist and the docs-keeper the docs batch.
   if (event === 'workflow_dispatch' && payload?.inputs?.republish_run) return { wake: [], ignore: 'republish is handled by the republish job' };
-  if (event === 'schedule' || event === 'workflow_dispatch') return routeNits(ctx);
+  if (event === 'schedule' || event === 'workflow_dispatch') return routeSweeps(ctx);
 
   return { wake: [], ignore: `event ${event} is not routed` };
 }

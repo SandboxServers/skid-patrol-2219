@@ -242,6 +242,10 @@ test('the docs-keeper result schema accepts a real result and refuses stray or m
   assert.deepEqual(validate(schema, docsOut({ fixes: [{ path: 'docs/a.md', summary: 'x', caused_by_pr: null }] })), []);
 });
 
+test('a watermark with Windows line endings still parses', () => {
+  assert.equal(parseWatermark(''+'a'.repeat(40)+'\r\n'), 'a'.repeat(40));
+});
+
 test('the committed watermark parses to a full SHA', () => {
   const text = readFileSync(join(ROOT, DOCS_WATERMARK), 'utf8');
   assert.match(parseWatermark(text), /^[0-9a-f]{40}$/);
@@ -320,4 +324,13 @@ test('cli bundle docs-keeper: refuses code, story data and binaries, and writes 
     assert.match(r.stderr, /refused/, bad);
     assert.ok(!r.bundled, bad);
   }
+});
+
+test('parseWatermark with CRLF still rejects extra lines, extra CRs and a short SHA', () => {
+  assert.equal(parseWatermark(`${SHA}\r\n`), SHA);
+  assert.equal(parseWatermark(`${SHA}\r\n\r\n`), null);
+  assert.equal(parseWatermark(`${SHA}\r\nextra`), null);
+  assert.equal(parseWatermark(`${SHA}\r\r\n`), null);
+  assert.equal(parseWatermark(`\r\n${SHA}`), null);
+  assert.equal(parseWatermark(`${SHA.slice(0, 39)}\r\n`), null);
 });
