@@ -186,6 +186,11 @@ export function linkedIssueNumber(body, headRef) {
   return b ? Number(b[1]) : undefined;
 }
 
+/** Changed paths with their blob SHAs: the fingerprint moves only when a file that matters changes content. */
+export async function prFileShas(gh, number) {
+  return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => ({ path: f.filename, sha: f.sha }));
+}
+
 export async function prFiles(gh, number) {
   return (await gh.paged(`/repos/{repo}/pulls/${number}/files`)).map((f) => f.filename);
 }
