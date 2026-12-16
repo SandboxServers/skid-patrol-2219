@@ -178,6 +178,27 @@ export function dedupeComments(comments = [], reviewer = 'code-reviewer') {
   return [...byLine.values()].map(({ bodies, demoted, ...c }) => ({ ...c, body: bodies.join('\n\n---\n\n') }));
 }
 
+/**
+ * The code reviewer's docs hint. Comments tagged `docs-hint` are pulled out of the findings here, so they never reach
+ * the verdict, the threads or the bulk-fix issue. One hint is shown, as a `Docs hint:` line in the review body.
+ * Extra hints are dropped with a note; a hint marked blocking is still only a hint (noted).
+ * When the context says the docs hint does not apply (`ctx.data.docsHint === false`), every hint is dropped with a note.
+ */
+export function docsHintLine(comments = [], ctx = {}) {
+  const hints = comments.filter((c) => c?.tag === 'docs-hint');
+  const findings = comments.filter((c) => c?.tag !== 'docs-hint');
+  if (!hints.length) return { findings, line: '', notes: [] };
+  if (ctx.data?.docsHint === false) {
+    return { findings, line: '', notes: [`${hints.length} docs hint(s) dropped: the docs hint does not apply to this pull request`] };
+  }
+  const [first, ...extra] = hints;
+  const notes = [];
+  if (first.severity === 'blocking') notes.push('a docs hint cannot block: it is shown as a hint, not as a blocking finding');
+  if (extra.length) notes.push(`${extra.length} extra docs hint(s) dropped: one docs hint per review`);
+  const text = String(first.body ?? '').trim();
+  return { findings, line: text ? `\n\nDocs hint: ${text}` : '', notes };
+}
+
 /** "N nits recorded for the bulk fix in #M" (or the label, when the nits issue is not known yet). */
 function nitsLine(count, ctx) {
   if (!count) return '';
@@ -436,8 +457,10 @@ function planEffectsRaw(agent, out, ctx) {
     }
     case 'code-reviewer': {
       // Only blocking findings (with a valid reason) open threads and hold the PR; nits go to the bulk-fix issue.
-      const judged = judgeFindings(out.comments, agent);
-      const merged = dedupeComments(out.comments, agent);
+      // A docs hint is not a finding: it never blocks, opens no thread and goes to no issue (see docsHintLine).
+      const hint = docsHintLine(out.comments ?? [], ctx);
+      const judged = judgeFindings(hint.findings, agent);
+      const merged = dedupeComments(hint.findings, agent);
       const blockers = merged.filter((c) => c.severity === 'blocking');
       const nits = merged.filter((c) => c.severity !== 'blocking');
       const plan = planReview(agent, {
@@ -449,10 +472,10 @@ function planEffectsRaw(agent, out, ctx) {
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
         event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${hint.line}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
         comments: plan.comments.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, suggestion: c.code, side: 'RIGHT', body: c.body })),
       });
-      fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })));
+      fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })), ...hint.notes.map((message) => ({ op: 'note', message })));
       if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking findings.', holdOnThreads: true });
       fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking findings' : 'Blocking review comments open', targetUrl: ctx.runUrl, holdOnThreads: true });
       if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
