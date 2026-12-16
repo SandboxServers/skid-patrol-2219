@@ -14,6 +14,7 @@ Full design: [`docs/design/README.md`](docs/design/README.md). How the factory i
 | Compile (editor target) | `pwsh -NoProfile -File scripts/unreal/build.ps1` |
 | Compile one module, fast | `pwsh -NoProfile -File scripts/unreal/build.ps1 -Module SkidPatrolCore -Fast` |
 | Automation tests | `pwsh -NoProfile -File scripts/unreal/test.ps1 -Filter SkidPatrol` |
+| Summarise playtest runs | `node scripts/playtest/summarise.mjs <folder>` |
 | Perf capture | `pwsh -NoProfile -File scripts/unreal/perf.ps1` |
 | Package a platform | `pwsh -NoProfile -File scripts/unreal/package.ps1 -Platform Win64` |
 | Lint workflows | `actionlint` |
@@ -27,8 +28,8 @@ Gameplay is C++ in small modules under `Source/`; Blueprints only for mission sc
 
 | Module | Owns |
 |---|---|
-| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, false sign and wayfinding cues, scene flow (pre- and post-scene, holds the run), HUD, scene panel and results screen, capture-hook game adapter (`Private/Capture/`) |
-| `SkidPatrolCore` | Shared types, data assets, save game, settings (incl. mature-content toggle), capture-hook types (`Capture/`) |
+| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, false sign and wayfinding cues, scene flow (pre- and post-scene, holds the run), HUD, scene panel and results screen, capture-hook game adapter (`Private/Capture/`), playtest recorder (`USkidPlaytestRecorder`, one run summary per attempt) |
+| `SkidPatrolCore` | Shared types, data assets, save game, settings (incl. mature-content toggle), capture-hook types (`Capture/`), playtest record type and JSON (`Playtest/`) |
 | `SkidPatrolSkid` | Hoverskid movement: thrust, boost-drift, collision, damage, hull component |
 | `SkidPatrolWeapons` | Weapons, projectiles, loadouts |
 | `SkidPatrolAI` | Choir AI on State Tree: drones, gang skids, turrets |
