@@ -192,10 +192,32 @@ test('check 7: a blocking review with no fixer after it is repaired by waking th
   }]);
 });
 
-test('check 7: a fixer run created after the review means the review is not stalled', () => {
+test('check 7: a fixer that started after the review (its comment on the PR) means the review is not stalled', () => {
+  const s = load('check7-review-stalled.json');
+  s.prs[0].comments = [{ id: 1, body: '⏳ **cpp-implementer** started · [watch the run](https://example.test/run/1)', createdAt: '2026-06-01T10:30:00Z' }];
+  assert.deepEqual(reconcile(s, NOW).findings, []);
+});
+
+test('check 7: a fixer that ended blocked after the review is not re-dispatched', () => {
+  const s = load('check7-review-stalled.json');
+  s.prs[0].comments = [{ id: 2, body: '⛔ **cpp-implementer** blocked\n\n<!-- skid-factory:hop=3 agent=cpp-implementer round=1 -->', createdAt: '2026-06-01T10:40:00Z' }];
+  const { findings, repairs } = reconcile(s, NOW);
+  assert.deepEqual(findings, []);
+  assert.deepEqual(repairs, []);
+});
+
+test('check 7: a CI run created after the review does not count as a fixer', () => {
   const s = load('check7-review-stalled.json');
   s.runs = [{ ...s.runs[0], createdAt: '2026-06-01T10:30:00Z' }];
-  assert.deepEqual(reconcile(s, NOW).findings, []);
+  assert.equal(reconcile(s, NOW).repairs.length, 1);
+});
+
+test('check 7: a blocker or no-autofix label means no repair', () => {
+  for (const label of [LABELS.blocker, LABELS.noAutofix]) {
+    const s = load('check7-review-stalled.json');
+    s.prs[0].labels = [label];
+    assert.deepEqual(reconcile(s, NOW).repairs, [], label);
+  }
 });
 
 test('check 7: an active run on the head SHA means the review is not stalled (the item is waiting)', () => {

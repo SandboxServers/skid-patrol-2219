@@ -263,6 +263,14 @@ function routeReconcile(p, ctx) {
   if (s.type !== 'pr') return { wake: [], ignore: `reconcile repair has subject type ${s.type}` };
   const why = livePrRefusal({ pr: number, head_ref: s.headRef, head_sha: s.headSha }, ctx.pr);
   if (why) return { wake: [], ignore: why };
+  // The same gates review.changes applies to the live PR: an opt-out wins, and only factory/ branches or
+  // opted-in PRs get a repair. A repair wakes the PR's own implementer, the review-fixer or a reviewer, nothing else.
+  const info = ctx.pr;
+  if (info?.noAutofix) return { wake: [], ignore: `pull request is labelled ${LABELS.noAutofix}; a human addresses its review` };
+  const factoryBranch = isFactoryBranch(String(info?.headRef ?? ''));
+  if (!factoryBranch && info?.autofix !== true) return { wake: [], ignore: `reconcile repairs a pull request only for factory/ branches or when it is opted in (labelled ${LABELS.autofix})` };
+  const allowed = [...(factoryBranch && IMPLEMENTERS.includes(info.agent) ? [info.agent] : []), 'review-fixer', 'code-reviewer', 'originality-reviewer'];
+  if (!allowed.includes(p.wake)) return { wake: [], ignore: `reconcile repair may not wake ${p.wake} on pull request #${number}` };
   const subject = { type: 'pr', number, headRef: s.headRef, headSha: s.headSha };
   const fixer = [...Object.values(IMPLEMENTER_FOR), 'review-fixer'].includes(p.wake);
   return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? []) }), hop, round }] };

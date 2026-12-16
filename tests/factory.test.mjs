@@ -169,7 +169,7 @@ test('factory.reconcile: an issue repair is refused unless the live issue is ope
 });
 
 test('factory.reconcile: a PR repair wakes only for the live head it names', () => {
-  const live = { open: true, halted: false, fork: false, headRef: 'factory/issue-4', headSha: 's4' };
+  const live = { open: true, halted: false, fork: false, headRef: 'factory/issue-4', headSha: 's4', agent: 'cpp-implementer' };
   const prRepair = (over = {}) => ({
     subject: { type: 'pr', number: 4, headRef: 'factory/issue-4', headSha: 's4' }, wake: 'code-reviewer', hop: 2, round: 0, ...over,
   });
@@ -189,6 +189,29 @@ test('factory.reconcile: a PR repair wakes only for the live head it names', () 
   assert.equal(rec(undefined).wake.length, 0);
   // a reconcile repair that names a round past the cap is refused even on a live PR
   assert.equal(rec(live, { wake: 'cpp-implementer', round: MAX_FIX_ROUNDS + 1 }).wake.length, 0);
+});
+
+test('factory.reconcile: a PR repair honours the opt-out and wakes only the PR agent, the fixer or a reviewer', () => {
+  const live = { open: true, halted: false, fork: false, headRef: 'factory/issue-4', headSha: 's4', agent: 'cpp-implementer' };
+  const prRepair = (wake) => ({ subject: { type: 'pr', number: 4, headRef: 'factory/issue-4', headSha: 's4' }, wake, hop: 2, round: 0 });
+  const rec = (pr, wake) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload: prRepair(wake) }, { env, pr });
+  // a human who opted out gets no repair, whoever would be woken
+  assert.equal(rec({ ...live, noAutofix: true }, 'code-reviewer').wake.length, 0);
+  // any other roster agent is refused on a PR, even on a factory branch
+  assert.equal(rec(live, 'story-writer').wake.length, 0);
+  assert.equal(rec(live, 'triage').wake.length, 0);
+  // the factory PR's own implementer, the review-fixer and the two reviewers are allowed
+  for (const w of ['cpp-implementer', 'review-fixer', 'code-reviewer', 'originality-reviewer']) {
+    assert.equal(rec(live, w).wake.length, 1, w);
+  }
+  // a human PR is repaired only when opted in, and then only by the review-fixer or a reviewer
+  const human = { open: true, halted: false, fork: false, headRef: 'feature/x', headSha: 'h4', agent: null };
+  const humanRepair = (wake) => ({ subject: { type: 'pr', number: 4, headRef: 'feature/x', headSha: 'h4' }, wake, hop: 2, round: 0 });
+  const recHuman = (pr, wake) => route('repository_dispatch', { action: 'factory.reconcile', sender: bot, client_payload: humanRepair(wake) }, { env, pr });
+  assert.equal(recHuman(human, 'review-fixer').wake.length, 0);
+  const optedIn = { ...human, autofix: true };
+  assert.equal(recHuman(optedIn, 'review-fixer').wake.length, 1);
+  assert.equal(recHuman(optedIn, 'cpp-implementer').wake.length, 0);
 });
 
 test('every wake carries the roster lane, model and effort', () => {

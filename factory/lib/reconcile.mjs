@@ -40,6 +40,12 @@ const older = (iso, now) => Number.isFinite(time(iso)) && now - time(iso) >= GRA
 const touches = (files, res) => (files ?? []).some((f) => res.some((re) => re.test(f)));
 const halted = (x) => (x.labels ?? []).includes(LABELS.halted);
 /** Forks never get repairs; bot-authored items by non-members are not the factory's to touch. */
+/** The fixer posts a started comment, and an outcome comment (done or blocked), on the PR itself; neither needs a run. */
+const FIXER_NAMES = [...new Set([...Object.values(IMPLEMENTER_FOR), 'review-fixer'])];
+const fixerCommentedAfter = (x, since) => {
+  const after = time(since);
+  return (x.comments ?? []).some((c) => time(c.createdAt) >= after && FIXER_NAMES.some((n) => String(c.body ?? '').includes(`**${n}**`)));
+};
 const ignored = (x) => Boolean(x.fork) || (Boolean(x.bot) && !x.member);
 const runIdOf = (url) => { const m = /\/actions\/runs\/(\d+)/.exec(url ?? ''); return m ? Number(m[1]) : null; };
 const isScanRun = (r) => r.name === SCAN_WORKFLOW || r.path === '.github/workflows/factory-reconcile.yml';
@@ -249,7 +255,9 @@ export function reconcile(s, now) {
     const blocking = (p.reviews ?? []).filter((r) => r.state === 'CHANGES_REQUESTED' && r.commitId === p.headSha);
     const review = blocking.sort((a, b) => time(b.submittedAt) - time(a.submittedAt))[0];
     if (!review || !older(review.submittedAt, nowMs)) continue;
-    if (runs.some((r) => r.headSha === p.headSha && time(r.createdAt) >= time(review.submittedAt))) continue;
+    // A blocked fixer or a human opt-out is not the factory's to retry; a fixer that started is on the PR's own comments.
+    if ((p.labels ?? []).some((l) => l === LABELS.blocker || l === LABELS.noAutofix)) continue;
+    if (fixerCommentedAfter(p, review.submittedAt)) continue;
     const round = latestRound(p.texts ?? []);
     const key = `review-stalled:${p.number}:${short(p.headSha)}`;
     const wake = p.factoryBranch ? p.agent : (p.autofix ? 'review-fixer' : null);
