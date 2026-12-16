@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { linkedIssueNumber, prFiles, note } from './github.mjs';
+import { linkedIssueNumber, note, prFiles } from './github.mjs';
 import { factoryBotLogin, autofixOn, LABELS } from './config.mjs';
 import { parseMarkers } from './hop.mjs';
 import { findSpec } from './contract.mjs';
@@ -224,27 +224,82 @@ async function readApplyFailures(gh, runs, now) {
 }
 
 /**
- * The current milestone's issue files. An item is opened when an issue names its file slug (title or body), and
- * merged when that issue is closed. `Needs:` lines give its dependencies by ordinal.
+ * Brief-to-issue links from factory/milestone.json's `items`: { file, issue }. Malformed entries, entries naming no
+ * brief in the milestone, and repeat `file`s are ignored, each with a note; the first entry for a brief wins.
  */
-async function readMilestone(gh, root) {
+export function milestoneLinks(raw, files, log = note) {
+  const links = new Map();
+  if (raw === undefined || raw === null) return links;
+  if (!Array.isArray(raw)) { log(`milestone.json items is not an array; no links used`); return links; }
+  for (const entry of raw) {
+    const shown = String(JSON.stringify(entry)).slice(0, 80);
+    if (!entry || typeof entry !== 'object' || typeof entry.file !== 'string' || !Number.isSafeInteger(entry.issue) || entry.issue < 1) {
+      log(`milestone.json items: ignored malformed entry ${shown}`);
+      continue;
+    }
+    if (!files.includes(entry.file)) { log(`milestone.json items: ${entry.file} is not a brief in this milestone; ignored`); continue; }
+    if (links.has(entry.file)) { log(`milestone.json items: ${entry.file} is linked twice; kept #${links.get(entry.file)}, ignored #${entry.issue}`); continue; }
+    links.set(entry.file, entry.issue);
+  }
+  return links;
+}
+
+/**
+ * A linked issue, read directly (no scan window). Null when the link is bad (a pull request, or a 404), and the
+ * brief then falls back to the slug search. Any other read failure throws, so the watermark does not move.
+ */
+async function readLinkedIssue(gh, file, number, log) {
+  let issue;
+  try {
+    issue = await gh.req('GET', `/repos/{repo}/issues/${number}`);
+  } catch (e) {
+    if (!/ -> 404:/.test(e.message)) throw e;
+    log(`milestone link ${file} -> #${number} was not found; falling back to the slug search`);
+    return null;
+  }
+  if (issue.pull_request) {
+    log(`milestone link ${file} -> #${number} is a pull request; falling back to the slug search`);
+    return null;
+  }
+  return { opened: true, merged: issue.state === 'closed' };
+}
+
+/**
+ * The current milestone's issue files. An item is opened when its linked issue exists (factory/milestone.json
+ * `items`), or, for an unlinked brief, when a recent issue names its file slug (title or body). It is merged when
+ * that issue is closed. The latest 100 issues are fetched only if some brief needs the slug search. `Needs:` lines
+ * give its dependencies by ordinal.
+ */
+async function readMilestone(gh, root, log = note) {
   const mf = join(root, 'factory', 'milestone.json');
   if (!existsSync(mf)) return null;
-  const id = JSON.parse(readFileSync(mf, 'utf8')).id;
+  const raw = JSON.parse(readFileSync(mf, 'utf8'));
+  const id = raw.id;
   const dir = join(root, 'docs', 'milestones', String(id));
   if (!/^M\d+$/.test(String(id)) || !existsSync(dir)) return null;
   const files = readdirSync(dir).filter((f) => /^\d\d-.*\.md$/.test(f)).sort();
-  const recent = (await gh.req('GET', '/repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100')).filter((i) => !i.pull_request);
-  const items = files.map((file) => {
+  const links = milestoneLinks(raw.items, files, log);
+  let recent = null;
+  const recentIssues = async () => {
+    recent ??= (await gh.req('GET', '/repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=100')).filter((i) => !i.pull_request);
+    return recent;
+  };
+  const items = [];
+  for (const file of files) {
     const text = readFileSync(join(dir, file), 'utf8');
     const needs = /\*\*Needs:\*\*\s*issues?\s+([\d,\sand]+)/i.exec(text);
-    const slug = file.replace(/\.md$/, '');
-    const hit = recent.find((i) => `${i.title}\n${i.body ?? ''}`.includes(slug));
-    return {
-      file, ordinal: Number(file.slice(0, 2)), opened: Boolean(hit), merged: Boolean(hit && hit.state === 'closed'),
+    const linked = links.has(file) ? await readLinkedIssue(gh, file, links.get(file), log) : null;
+    let state = linked;
+    if (!state) {
+      const slug = file.replace(/\.md$/, '');
+      const hit = (await recentIssues()).find((i) => `${i.title}\n${i.body ?? ''}`.includes(slug));
+      state = { opened: Boolean(hit), merged: Boolean(hit && hit.state === 'closed') };
+    }
+    items.push({
+      file, ordinal: Number(file.slice(0, 2)), opened: state.opened, merged: state.merged,
       needs: needs ? [...needs[1].matchAll(/\d+/g)].map((m) => Number(m[0])) : [],
-    };
-  });
+    });
+  }
   return { id: String(id), items };
 }
 
@@ -252,7 +307,7 @@ async function readMilestone(gh, root) {
  * Build the snapshot. `gh` is a client from github.mjs (only its GET paths are used here). `env` supplies the bot
  * login and FACTORY_RECONCILE_ISSUE; `root` is the checkout the milestone files are read from.
  */
-export async function readSnapshot(gh, { env = process.env, root = process.cwd(), now = Date.now() } = {}) {
+export async function readSnapshot(gh, { env = process.env, root = process.cwd(), now = Date.now(), log = note } = {}) {
   const tracking = Number(env.FACTORY_RECONCILE_ISSUE) > 0 ? Number(env.FACTORY_RECONCILE_ISSUE) : null;
   let trackingComment = null;
   if (tracking) {
@@ -271,7 +326,7 @@ export async function readSnapshot(gh, { env = process.env, root = process.cwd()
   await readMergedPrs(gh, issues, prs, now);
   const runs = await readRuns(gh, [...issues, ...prs], { since: window.since, until: now });
   const applyFailures = await readApplyFailures(gh, runs, now);
-  const milestone = await readMilestone(gh, root);
+  const milestone = await readMilestone(gh, root, log);
   const runWindow = { since: new Date(window.since).toISOString(), until: new Date(now).toISOString(), mode: window.mode, note: window.note, watermark: stored };
   return { trackingIssue: tracking, tracking: trackingComment, issues, prs, runs, runWindow, applyFailures, milestone };
 }

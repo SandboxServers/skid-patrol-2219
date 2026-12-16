@@ -16,5 +16,14 @@
     "Series bible: world, cast, episode outlines (docs/story/)",
     "Grow docs/originality/denylist.json as research turns up names and phrases"
   ],
+  "items": [
+    { "file": "01-test-course-map.md", "issue": 17 },
+    { "file": "02-flyable-skid.md", "issue": 32 },
+    { "file": "03-classic-vs-modern.md", "issue": 42 },
+    { "file": "04-practice-drone.md", "issue": 43 },
+    { "file": "05-intercept.md", "issue": 57 },
+    { "file": "06-e1m01-story.md", "issue": 18 },
+    { "file": "07-packaged-story.md", "issue": 152 }
+  ],
   "next": { "id": "M2", "name": "Episode 1 vertical slice" }
 }
