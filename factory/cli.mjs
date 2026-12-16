@@ -7,6 +7,7 @@
 //   node factory/cli.mjs bundle --wake JSON --result result.json --out branch.bundle   (agent job)
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
 //   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
+//   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
 //   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
@@ -888,11 +889,6 @@ async function cmdApply(a) {
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
   const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
   await scorecard(gh, w.subject, outDir, events);
-  // The agents that set a PR's factory statuses: after each, see whether the humans can take over.
-  if (w.subject?.type === 'pr' && ['code-reviewer', 'originality-reviewer', 'perf-sentinel'].includes(agent)) {
-    const ready = await announceIfReady(gh, w.subject.number, { execute });
-    summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
-  }
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
   if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
 }
@@ -947,8 +943,16 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
   await executeRecording(gh, effects, outDir);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
   await scorecard(gh, w.subject, outDir);
-  const ready = await announceIfReady(gh, n, { execute });
-  summary(ready.ready ? `#${n} is ready for review; reviewers notified` : `#${n} not announced: ${ready.reason}`);
+}
+
+// The ready ping runs in its own workflow job (`ready`), serialized per PR, after apply. Apply
+// never runs it, so a burst of applies on one PR cannot race the ping.
+const READY_AGENTS = new Set(['code-reviewer', 'originality-reviewer', 'perf-sentinel', 'verify']);
+export async function cmdReady(a) {
+  const w = parseWake(a) ?? {};
+  if (w.subject?.type !== 'pr' || !READY_AGENTS.has(w.agent)) { summary(`ready: no check for ${w.agent ?? 'unknown agent'}`); return; }
+  const ready = await announceIfReady(client(), w.subject.number, { execute });
+  summary(ready.ready ? `#${w.subject.number} is ready for review; reviewers notified` : `#${w.subject.number} not announced: ${ready.reason}`);
 }
 
 const git = (args, opts = {}) => {
@@ -1299,7 +1303,7 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

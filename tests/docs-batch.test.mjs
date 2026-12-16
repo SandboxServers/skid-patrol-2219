@@ -312,7 +312,7 @@ test('docsFacts reads the head, the watermark, the milestone and the merged code
 
 // --- workflow ----------------------------------------------------------------------------------------
 
-test('factory.yml keeps the weekly schedule and manual dispatch, with no workflow-level concurrency and no new job', () => {
+test('factory.yml keeps the weekly schedule and manual dispatch, with no workflow-level concurrency and one new job (ready, #102)', () => {
   const text = readFileSync(join(ROOT, '.github/workflows/factory.yml'), 'utf8');
   assert.match(text, /cron: '0 9 \* \* 1'/);
   assert.match(text, /^  workflow_dispatch:/m);
@@ -321,7 +321,7 @@ test('factory.yml keeps the weekly schedule and manual dispatch, with no workflo
   // Job ids live under the top-level `jobs:` key only (not under `on:`).
   const jobsBlock = text.slice(text.indexOf('\njobs:\n'));
   const jobs = [...jobsBlock.matchAll(/^  ([a-z][a-z-]*):$/gm)].map((m) => m[1]);
-  assert.deepEqual(jobs, ['route', 'agent-hosted', 'agent-windows', 'republish', 'apply']);
+  assert.deepEqual(jobs, ['route', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'apply']);
 });
 
 test('the hosted agent job holds a read-only token and a per-agent concurrency group; apply has its own group', () => {
