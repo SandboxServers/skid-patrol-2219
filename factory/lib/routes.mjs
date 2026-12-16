@@ -132,7 +132,9 @@ export function classifySender(sender, env = process.env) {
 export const harnessOnly = (files) => files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
 /** Issue areas that are pure code: an approved issue in one of these is implemented on a hosted runner. */
 export const HOSTED_AREAS = ['area:factory'];
-const hostedLane = (files) => (harnessOnly(files) ? { lane: 'hosted' } : {});
+// Never for an editor agent: content-builder and verify drive the editor over MCP, which a hosted runner does not have, and a
+// content PR's git diff is often only lore-manifest.json and docs (the assets live in Lore), which look harness-only.
+const hostedLane = (files, agent) => (!EDITOR_AGENTS.has(agent) && harnessOnly(files) ? { lane: 'hosted' } : {});
 
 /**
  * Whether an agent's prompt carries only what project members and the factory wrote. Windows-lane agents
@@ -306,7 +308,7 @@ function routeReconcile(p, ctx) {
   if (!allowed.includes(p.wake)) return { wake: [], ignore: `reconcile repair may not wake ${p.wake} on pull request #${number}` };
   const subject = { type: 'pr', number, headRef: s.headRef, headSha: s.headSha };
   const fixer = [...Object.values(IMPLEMENTER_FOR), 'review-fixer'].includes(p.wake);
-  return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? []) }), hop, round }] };
+  return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? [], p.wake) }), hop, round }] };
 }
 
 /**
@@ -567,7 +569,7 @@ function routeWake(event, payload, ctx = {}) {
         return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
       }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
-      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
+      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? [], info.agent) })] };
     }
     if (payload.action === 'verify.requested') {
       // Inert while the capture hook is missing (VERIFY_ENABLED): nothing is woken, however the dispatch arrived.
