@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DISK_FLOOR_WORKSPACE_GB, PROBE_TIMEOUT_S, PREFLIGHT_BUDGET_S, PREFLIGHT_KILL_S } from '../factory/lib/config.mjs';
 
@@ -60,6 +61,36 @@ test('a corrupt checkout is cleaned, re-checked, and deleted last only if it is 
   assert.match(deleteStep, /steps\.preflight\.outcome == 'failure' && steps\.recheck\.outcome == 'failure'/);
   assert.match(deleteStep, /-Delete/);
   assert.ok(win.lastIndexOf('actions/upload-artifact@v4', del) >= 0, 'artifacts upload before the delete');
+});
+
+test('a re-check that passes after the clean goes on on the same runner: no classification, and it is stamped cleaned', () => {
+  const win = agentWindows();
+  const classify = win.slice(idx(win, 'Classify a failed preflight'), idx(win, 'Record a healthy runner'));
+  assert.match(classify, /steps\.preflight\.outcome == 'failure' && steps\.recheck\.outcome != 'success'/);
+  const cleaned = win.slice(idx(win, 'Record a runner that passed after the clean'), idx(win, 'Lore content'));
+  assert.match(cleaned, /steps\.preflight\.outcome == 'failure' && steps\.recheck\.outcome == 'success'/);
+  assert.match(cleaned, /preflight-recheck\.txt/);
+  assert.match(cleaned, /--cleaned-from/);
+  assert.match(cleaned, /CLEAN_OUTCOME: \$\{\{ steps\.clean\.outcome \}\}/);
+  assert.ok(idx(win, 'Record a runner that passed after the clean') < idx(win, 'Lore content'), 'recorded before the Lore sync and the model call');
+});
+
+test('the infra CLI stamps a pass after a clean as recovery cleaned only for a workspace_corrupt first failure', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'infra-clean-'));
+  const cli = fileURLToPath(new URL('../factory/cli.mjs', import.meta.url));
+  const first = join(dir, 'first.txt');
+  writeFileSync(first, 'CHECK workspace ok\nCHECK git fail fatal: not a git repository\n{"ok":false}\nREASON: git\n');
+  const again = join(dir, 'again.txt');
+  writeFileSync(again, 'CHECK git ok\n{"ok":true}\nREASON: healthy\n');
+  const diskFirst = join(dir, 'disk.txt');
+  writeFileSync(diskFirst, 'CHECK disk fail 1 GB free\n{"ok":false}\nREASON: disk\n');
+  const a = spawnSync('node', [cli, 'infra', '--text', again, '--cleaned-from', first, '--out', join(dir, 'a'), '--runner', 'editor-5', '--attempt', '1'], { encoding: 'utf8' });
+  assert.equal(a.status, 0);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'a', 'runner.json'), 'utf8')).recovery, 'cleaned');
+  const b = spawnSync('node', [cli, 'infra', '--text', again, '--cleaned-from', diskFirst, '--out', join(dir, 'b'), '--runner', 'editor-5'], { encoding: 'utf8' });
+  assert.equal(b.status, 0);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'b', 'runner.json'), 'utf8')).recovery, null);
+  assert.throws(() => readFileSync(join(dir, 'a', 'infra.json')), 'a pass after the clean writes no infra.json, so nothing retries');
 });
 
 test('the CI unreal job runs the preflight before any compile and exposes the Stage 0 or preflight failure as one output', () => {

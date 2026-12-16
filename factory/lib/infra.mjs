@@ -195,13 +195,16 @@ export function infraTelemetry(cls, { runner = null, slot = null } = {}) {
  * attempt. `infra.class` is null for a healthy run, so runnerHealth counts it as a preflight that passed, and
  * `infra_attempt` 2 on a healthy run counts as a retry that landed.
  */
-export function runnerStamp({ runner, slot = null, infraAttempt = 1 } = {}) {
+export function runnerStamp({ runner, slot = null, infraAttempt = 1, recovery = null } = {}) {
   const name = runner ? String(runner) : null;
   const slotId = slot == null || slot === '' ? null : String(slot);
   const attempt = Number.isInteger(infraAttempt) && infraAttempt > 0 ? infraAttempt : 1;
+  // `cleaned` on a healthy run: the preflight failed, the guarded clean repaired the checkout, and the re-check passed
+  // on this same runner, so the job went on without a retry (#93). Any other value is no recovery.
+  const rec = recovery === 'cleaned' ? 'cleaned' : null;
   return {
     runner: name, slot: slotId, infra_attempt: attempt,
-    infra: { class: null, check: null, runner: name, slot: slotId, recovery: null, infra_attempt: attempt },
+    infra: { class: null, check: null, runner: name, slot: slotId, recovery: rec, infra_attempt: attempt },
   };
 }
 
@@ -227,6 +230,8 @@ export function runnerHealth(runs = []) {
       x.time_lost_s += Number(r.wall_s) || 0;
       if (infra.recovery === 'cleaned') x.cleaned += 1;
     } else {
+      // A healthy run that got there after a clean counts as a recovery that worked (#93).
+      if (infra?.recovery === 'cleaned') x.cleaned += 1;
       if (infra?.infra_attempt === 2) x.retries_landed += 1;
       const at = typeof r.at === 'string' ? r.at : null;
       if (at && (!x.last_healthy || at > x.last_healthy)) x.last_healthy = at;

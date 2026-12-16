@@ -288,7 +288,26 @@ test('an infra fact with no runner is recorded as no runner, never as the apply 
 
 test('runner.json from a healthy preflight is what the finalizer reads as the runner', () => {
   const outDir = outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 2, ok: true } });
-  assert.deepEqual(runnerFacts(outDir), { runner: 'r7', slot: 'b', infraAttempt: 2 });
+  assert.deepEqual(runnerFacts(outDir), { runner: 'r7', slot: 'b', infraAttempt: 2, recovery: null });
+});
+
+test('a runner that passed after a clean is read as recovery cleaned, and any other recovery value is none', () => {
+  const cleaned = outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 1, ok: true, recovery: 'cleaned' } });
+  assert.equal(runnerFacts(cleaned).recovery, 'cleaned');
+  const other = outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 1, ok: true, recovery: 'retried' } });
+  assert.equal(runnerFacts(other).recovery, null);
+});
+
+test('a healthy run that passed after a clean is stamped cleaned, and runner health counts it as a recovery that worked', () => {
+  const s = runnerStamp({ runner: 'r7', slot: 'b', infraAttempt: 1, recovery: 'cleaned' });
+  assert.equal(s.infra.recovery, 'cleaned');
+  assert.equal(s.infra.class, null);
+  assert.equal(runnerStamp({ runner: 'r7' }).infra.recovery, null);
+  const rows = runnerHealth([{ outcome: 'completed', at: '2026-12-16T12:00:00.000Z', ...s }]);
+  assert.equal(rows[0].preflights, 1);
+  assert.equal(rows[0].cleaned, 1);
+  assert.deepEqual(rows[0].failures, {});
+  assert.equal(rows[0].last_healthy, '2026-12-16T12:00:00.000Z');
 });
 
 test('runnerFacts ignores a runner.json that does not say the preflight passed', () => {

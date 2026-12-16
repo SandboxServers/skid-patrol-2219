@@ -91,7 +91,10 @@ export function infraFacts({ outDir, failure, wake = {} }) {
 export function runnerFacts(outDir) {
   const r = readOptional(join(outDir, 'runner.json'));
   if (!r || r.ok !== true || !r.runner) return null;
-  return { runner: String(r.runner), slot: r.slot ?? null, infraAttempt: Number(r.infra_attempt) || 1 };
+  return {
+    runner: String(r.runner), slot: r.slot ?? null, infraAttempt: Number(r.infra_attempt) || 1,
+    recovery: r.recovery === 'cleaned' ? 'cleaned' : null,
+  };
 }
 
 /**
@@ -197,7 +200,7 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
     // health counts the runs that passed as well as the ones that failed. A hosted run has no runner.json: no stamp.
     const who = runnerFacts(outDir) ?? (state.infra?.runner
       ? { runner: state.infra.runner, slot: state.infra.slot, infraAttempt: state.infra.infra_attempt } : null);
-    if (who) telemetry = { ...telemetry, ...runnerStamp({ runner: who.runner, slot: who.slot, infraAttempt: who.infraAttempt }) };
+    if (who) telemetry = { ...telemetry, ...runnerStamp({ runner: who.runner, slot: who.slot, infraAttempt: who.infraAttempt, recovery: who.recovery ?? null }) };
 
     // An infrastructure failure: one automatic retry on another runner, when the table allows it. The retry carries
     // the same hop and round (routes.mjs), so it never spends a hop or a fix round.

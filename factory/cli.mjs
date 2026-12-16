@@ -1309,7 +1309,9 @@ async function cmdRepublish(a) {
 /**
  * `infra`: classify a preflight output file into out/infra.json (the class, check, runner, slot, attempt and the
  * retry decision). Exit 0 when healthy (no infra.json is written), 2 when a check failed, so the workflow can stop.
- * Usage: cli.mjs infra --text out/preflight.txt [--runner NAME] [--slot ID] [--attempt 1] [--out out]
+ * `--cleaned-from FILE` is the first preflight's output, given when the re-check passed after a guarded clean: the
+ * healthy runner is then stamped `recovery: cleaned` (only for a workspace_corrupt first failure), and no retry runs.
+ * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--slot ID] [--attempt 1] [--out out]
  */
 async function cmdInfra(a) {
   const textFile = String(a.text ?? '');
@@ -1319,9 +1321,16 @@ async function cmdInfra(a) {
   const cls = classifyPreflight(text, ctx);
   mkdirSync(outDir, { recursive: true });
   if (!cls) {
-    // Healthy: record which runner passed, so finalize stamps this run with it (runner, slot, attempt).
+    // Healthy: record which runner passed, so finalize stamps this run with it (runner, slot, attempt). A pass after
+    // the guarded clean is a recovery that worked: the same runner ran the job, so nothing is retried (#93).
     const slot = ctx.slot ?? (process.env.SKID_RUNNER_SLOT ? String(process.env.SKID_RUNNER_SLOT) : null);
-    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, slot, infra_attempt: ctx.infraAttempt, ok: true }, null, 2));
+    let recovery = null;
+    if (a['cleaned-from'] && existsSync(String(a['cleaned-from']))) {
+      const first = classifyPreflight(readFileSync(String(a['cleaned-from']), 'utf8'), ctx);
+      if (first?.class === 'workspace_corrupt') recovery = 'cleaned';
+    }
+    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, slot, infra_attempt: ctx.infraAttempt, ok: true, recovery }, null, 2));
+    if (recovery) console.log('infra: preflight healthy after the clean (recovery: cleaned)');
     console.log('infra: preflight healthy');
     return;
   }
