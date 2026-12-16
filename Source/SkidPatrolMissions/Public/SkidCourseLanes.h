@@ -35,6 +35,12 @@ struct SKIDPATROLMISSIONS_API FSkidCourseLanes
 	 */
 	static int32 ClassifyShooterLane(FVector2D ShooterCm, const USkidCourierRoute& Route);
 
+	/**
+	 * The lane a skid is committed to, for the playtest record: MainChannel or ServiceLane, or NoLane when the skid is in
+	 * neither player lane. A pure reading of ClassifyShooterLane, so it never returns CourierLane.
+	 */
+	static int32 CommittedBranch(FVector2D SkidCm, const USkidCourierRoute& Route);
+
 	/** Shortest distance from P to the polyline Line. A single point is a degenerate polyline. Empty gives a very large distance. */
 	static float DistanceToPolylineCm(FVector2D P, const TArray<FVector2D>& Line);
 

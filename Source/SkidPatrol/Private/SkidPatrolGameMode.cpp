@@ -14,11 +14,15 @@
 #include "Capture/SkidCaptureSubsystem.h"
 #include "SkidStoryRows.h"
 #include "SkidStoryStore.h"
+#include "SkidPlaytestRecorder.h"
+#include "SkidCourseLanes.h"
 #include "Engine/DataTable.h"
 #include "Engine/PlayerStartPIE.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerStart.h"
 #include "Engine/World.h"
+#include "Misc/DateTime.h"
+#include "Misc/Paths.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSkidGameMode, Log, All);
 
@@ -107,6 +111,8 @@ bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
 	{
 		return false;
 	}
+	// An attempt still open on the run this one replaces is abandoned, then the new attempt starts.
+	AbandonOpenAttempt(ESkidPlaytestCause::None);
 	if (InterceptRun)
 	{
 		InterceptRun->UnbindFromSkid();
@@ -114,6 +120,10 @@ bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
 	}
 	InterceptRun = NewRun;
 	bRunEndHandled = false;
+	if (USkidPlaytestRecorder* Recorder = EnsurePlaytestRecorder())
+	{
+		Recorder->BeginAttempt(PlaytestSchemeSwitches());
+	}
 	// A scene still on screen keeps holding the new run: its end releases whatever run is current.
 	if (IsSceneActive())
 	{
@@ -220,17 +230,101 @@ bool ASkidPatrolGameMode::BeginSceneFor(ESkidScenePhase Phase)
 	return true;
 }
 
-void ASkidPatrolGameMode::HandleSceneEnded(ESkidScenePhase /*Phase*/)
+void ASkidPatrolGameMode::HandleSceneEnded(ESkidScenePhase Phase)
 {
 	if (InterceptRun)
 	{
 		InterceptRun->SetHeld(false);
 	}
 	SceneLines.Reset();
+	if (PlaytestRecorder)
+	{
+		PlaytestRecorder->NoteSceneEnded(Phase);
+	}
+}
+
+USkidPlaytestRecorder* ASkidPatrolGameMode::EnsurePlaytestRecorder()
+{
+	if (!PlaytestRecorder)
+	{
+		PlaytestRecorder = NewObject<USkidPlaytestRecorder>(this);
+		PlaytestRecorder->OutputFolder = PlaytestOutputFolder.IsEmpty() ? FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Playtest")) : PlaytestOutputFolder;
+	}
+	if (!bPlaytestSessionBegun)
+	{
+		bPlaytestSessionBegun = true;
+		PlaytestRecorder->BeginSession(FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S")), MissionRow);
+	}
+	return PlaytestRecorder;
+}
+
+void ASkidPatrolGameMode::RecordRunEndIfEnded()
+{
+	if (!InterceptRun || !PlaytestRecorder || !PlaytestRecorder->IsAttemptOpen())
+	{
+		return;
+	}
+	ESkidPlaytestOutcome Outcome = ESkidPlaytestOutcome::Abandoned;
+	ESkidPlaytestCause Cause = ESkidPlaytestCause::None;
+	if (!USkidPlaytestRecorder::OutcomeForRunState(InterceptRun->GetState(), Outcome, Cause))
+	{
+		return;
+	}
+	PlaytestRecorder->FinishAttempt(Outcome, Cause, InterceptRun->GetSimSeconds(), PlaytestScheme(), PlaytestSchemeSwitches());
+}
+
+void ASkidPatrolGameMode::AbandonOpenAttempt(ESkidPlaytestCause Cause)
+{
+	if (!PlaytestRecorder || !PlaytestRecorder->IsAttemptOpen())
+	{
+		return;
+	}
+	const double Seconds = InterceptRun ? InterceptRun->GetSimSeconds() : 0.0;
+	PlaytestRecorder->FinishAttempt(ESkidPlaytestOutcome::Abandoned, Cause, Seconds, PlaytestScheme(), PlaytestSchemeSwitches());
+}
+
+ESkidPlaytestScheme ASkidPatrolGameMode::PlaytestScheme() const
+{
+	return GetEffectiveControlScheme() == ESkidControlScheme::Modern ? ESkidPlaytestScheme::Modern : ESkidPlaytestScheme::Classic;
+}
+
+int32 ASkidPatrolGameMode::PlaytestSchemeSwitches() const
+{
+	const UWorld* World = GetWorld();
+	const ASkidPatrolPlayerController* Controller = World ? Cast<ASkidPatrolPlayerController>(World->GetFirstPlayerController()) : nullptr;
+	return Controller ? Controller->GetSchemeSwitchCount() : 0;
+}
+
+void ASkidPatrolGameMode::NotifyPlaytestLane(FVector2D SkidCm)
+{
+	if (!InterceptRun || !PlaytestRecorder || !PlaytestRecorder->IsAttemptOpen() || InterceptRun->GetState() != ESkidInterceptState::Running)
+	{
+		return;
+	}
+	const USkidCourierRoute* Route = InterceptRun->GetRoute();
+	// The lanes coincide before the fork, so only a skid past it has a lane to commit to.
+	if (!Route || Route->GetFalseSignProgress(SkidCm) < 1.f)
+	{
+		return;
+	}
+	PlaytestRecorder->NoteLane(FSkidCourseLanes::CommittedBranch(SkidCm, *Route));
+}
+
+void ASkidPatrolGameMode::NotifyQuit()
+{
+	RecordRunEndIfEnded();
+	AbandonOpenAttempt(ESkidPlaytestCause::Quit);
+}
+
+void ASkidPatrolGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	NotifyQuit();
+	Super::EndPlay(EndPlayReason);
 }
 
 void ASkidPatrolGameMode::NotifyRunEnded()
 {
+	RecordRunEndIfEnded();
 	if (!InterceptRun || bRunEndHandled || InterceptRun->GetState() == ESkidInterceptState::Running)
 	{
 		return;
@@ -249,6 +343,9 @@ bool ASkidPatrolGameMode::NotifyRetry()
 	{
 		return false;
 	}
+	// A finished attempt is already written. A live one is abandoned by the retry, and its time is taken before the restart resets the clock.
+	RecordRunEndIfEnded();
+	AbandonOpenAttempt(ESkidPlaytestCause::None);
 	// The scene in progress ends through the flow's one end path, which releases the hold, before the run restarts.
 	if (SceneFlow)
 	{
@@ -256,6 +353,10 @@ bool ASkidPatrolGameMode::NotifyRetry()
 	}
 	bRunEndHandled = false;
 	InterceptRun->RequestRestart(true);
+	if (PlaytestRecorder)
+	{
+		PlaytestRecorder->BeginAttempt(PlaytestSchemeSwitches());
+	}
 	return true;
 }
 
@@ -266,7 +367,16 @@ bool ASkidPatrolGameMode::AdvanceScene()
 
 bool ASkidPatrolGameMode::SkipScene()
 {
-	return SceneFlow && SceneFlow->Skip();
+	if (!IsSceneActive())
+	{
+		return false;
+	}
+	// Noted before the skip ends the scene, so the end path can read it.
+	if (PlaytestRecorder)
+	{
+		PlaytestRecorder->NoteSceneSkipped(SceneFlow->GetPhase());
+	}
+	return SceneFlow->Skip();
 }
 
 bool ASkidPatrolGameMode::IsSceneActive() const

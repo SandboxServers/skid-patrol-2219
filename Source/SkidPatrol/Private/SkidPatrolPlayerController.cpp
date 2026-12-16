@@ -530,6 +530,12 @@ void ASkidPatrolPlayerController::PlayerTick(float DeltaTime)
 	if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
 	{
 		Mode->NotifyRunEnded();
+		// The playtest recorder samples the skid's lane once per tick, after the fork.
+		if (const APawn* SkidPawn = GetPawn())
+		{
+			const FVector Location = SkidPawn->GetActorLocation();
+			Mode->NotifyPlaytestLane(FVector2D(Location.X, Location.Y));
+		}
 	}
 
 	if (ScriptedSource)
@@ -717,6 +723,11 @@ void ASkidPatrolPlayerController::OnQuitPressed()
 	if (IsScriptedInput())
 	{
 		return;
+	}
+	// The attempt in progress is written as abandoned on quit, before the engine starts to close.
+	if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+	{
+		Mode->NotifyQuit();
 	}
 	ConsoleCommand(TEXT("quit"));
 }

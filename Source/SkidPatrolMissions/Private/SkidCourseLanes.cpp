@@ -32,6 +32,11 @@ int32 FSkidCourseLanes::ClassifyShooterLane(FVector2D ShooterCm, const USkidCour
 	return LaneForBranch(bMainNearest ? ESkidCourseBranch::MainChannel : ESkidCourseBranch::ServiceLane);
 }
 
+int32 FSkidCourseLanes::CommittedBranch(FVector2D SkidCm, const USkidCourierRoute& Route)
+{
+	return ClassifyShooterLane(SkidCm, Route);
+}
+
 float FSkidCourseLanes::DistanceToPolylineCm(FVector2D P, const TArray<FVector2D>& Line)
 {
 	if (Line.Num() == 0)

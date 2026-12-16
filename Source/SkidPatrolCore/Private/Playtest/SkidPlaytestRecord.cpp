@@ -21,6 +21,10 @@ namespace SkidPlaytestJsonKeys
 	const TCHAR* const Route = TEXT("route");
 	const TCHAR* const Retries = TEXT("retries");
 	const TCHAR* const TimeSeconds = TEXT("time_seconds");
+	const TCHAR* const PreSkipped = TEXT("pre_skipped");
+	const TCHAR* const PostSkipped = TEXT("post_skipped");
+	const TCHAR* const Scheme = TEXT("scheme");
+	const TCHAR* const SchemeSwitches = TEXT("scheme_switches");
 }
 
 namespace
@@ -30,9 +34,13 @@ namespace
 		SkidPlaytestJsonKeys::Cause,
 		SkidPlaytestJsonKeys::Mission,
 		SkidPlaytestJsonKeys::Outcome,
+		SkidPlaytestJsonKeys::PostSkipped,
+		SkidPlaytestJsonKeys::PreSkipped,
 		SkidPlaytestJsonKeys::Retries,
 		SkidPlaytestJsonKeys::Route,
 		SkidPlaytestJsonKeys::Schema,
+		SkidPlaytestJsonKeys::Scheme,
+		SkidPlaytestJsonKeys::SchemeSwitches,
 		SkidPlaytestJsonKeys::TimeSeconds,
 	};
 
@@ -58,7 +66,7 @@ namespace
 
 bool FSkidPlaytestRecord::operator==(const FSkidPlaytestRecord& Other) const
 {
-	return Mission == Other.Mission && Outcome == Other.Outcome && Cause == Other.Cause && Route == Other.Route && Retries == Other.Retries && FMath::IsNearlyEqual(FSkidPlaytestJson::RoundTime(TimeSeconds), FSkidPlaytestJson::RoundTime(Other.TimeSeconds), 1e-9);
+	return Mission == Other.Mission && Outcome == Other.Outcome && Cause == Other.Cause && Route == Other.Route && Retries == Other.Retries && bPreSkipped == Other.bPreSkipped && bPostSkipped == Other.bPostSkipped && Scheme == Other.Scheme && SchemeSwitches == Other.SchemeSwitches && FMath::IsNearlyEqual(FSkidPlaytestJson::RoundTime(TimeSeconds), FSkidPlaytestJson::RoundTime(Other.TimeSeconds), 1e-9);
 }
 
 double FSkidPlaytestJson::RoundTime(double Seconds)
@@ -112,6 +120,31 @@ FString FSkidPlaytestJson::RouteName(ESkidPlaytestRoute Route)
 	return TEXT("unknown");
 }
 
+FString FSkidPlaytestJson::SchemeName(ESkidPlaytestScheme Scheme)
+{
+	switch (Scheme)
+	{
+		case ESkidPlaytestScheme::Classic:
+			return TEXT("classic");
+		case ESkidPlaytestScheme::Modern:
+			return TEXT("modern");
+	}
+	return TEXT("classic");
+}
+
+bool FSkidPlaytestJson::ParseScheme(const FString& Name, ESkidPlaytestScheme& OutScheme)
+{
+	for (ESkidPlaytestScheme Candidate : {ESkidPlaytestScheme::Classic, ESkidPlaytestScheme::Modern})
+	{
+		if (Name.Equals(SchemeName(Candidate), ESearchCase::CaseSensitive))
+		{
+			OutScheme = Candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
 bool FSkidPlaytestJson::ParseOutcome(const FString& Name, ESkidPlaytestOutcome& OutOutcome)
 {
 	for (ESkidPlaytestOutcome Candidate : {ESkidPlaytestOutcome::Won, ESkidPlaytestOutcome::Lost, ESkidPlaytestOutcome::Abandoned})
@@ -159,8 +192,12 @@ FString FSkidPlaytestJson::ToJson(const FSkidPlaytestRecord& Record)
 	Root->SetStringField(SkidPlaytestJsonKeys::Mission, Record.Mission);
 	Root->SetStringField(SkidPlaytestJsonKeys::Outcome, OutcomeName(Record.Outcome));
 	Root->SetNumberField(SkidPlaytestJsonKeys::Retries, Record.Retries);
+	Root->SetBoolField(SkidPlaytestJsonKeys::PostSkipped, Record.bPostSkipped);
+	Root->SetBoolField(SkidPlaytestJsonKeys::PreSkipped, Record.bPreSkipped);
 	Root->SetStringField(SkidPlaytestJsonKeys::Route, RouteName(Record.Route));
 	Root->SetNumberField(SkidPlaytestJsonKeys::Schema, SkidPlaytestSchema::Version);
+	Root->SetStringField(SkidPlaytestJsonKeys::Scheme, SchemeName(Record.Scheme));
+	Root->SetNumberField(SkidPlaytestJsonKeys::SchemeSwitches, Record.SchemeSwitches);
 	Root->SetNumberField(SkidPlaytestJsonKeys::TimeSeconds, RoundTime(Record.TimeSeconds));
 
 	FString Out;
@@ -185,18 +222,20 @@ bool FSkidPlaytestJson::FromJson(const FString& Json, FSkidPlaytestRecord& OutRe
 	}
 
 	FSkidPlaytestRecord Parsed;
-	FString OutcomeText, CauseText, RouteText;
+	FString OutcomeText, CauseText, RouteText, SchemeText;
 	double Time = 0.0;
 	double RetryCount = 0.0;
-	if (!Root->TryGetStringField(SkidPlaytestJsonKeys::Mission, Parsed.Mission) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Outcome, OutcomeText) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Cause, CauseText) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Route, RouteText) || !Root->TryGetNumberField(SkidPlaytestJsonKeys::Retries, RetryCount) || !Root->TryGetNumberField(SkidPlaytestJsonKeys::TimeSeconds, Time))
+	double SwitchCount = 0.0;
+	if (!Root->TryGetStringField(SkidPlaytestJsonKeys::Mission, Parsed.Mission) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Outcome, OutcomeText) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Cause, CauseText) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Route, RouteText) || !Root->TryGetNumberField(SkidPlaytestJsonKeys::Retries, RetryCount) || !Root->TryGetNumberField(SkidPlaytestJsonKeys::TimeSeconds, Time) || !Root->TryGetBoolField(SkidPlaytestJsonKeys::PreSkipped, Parsed.bPreSkipped) || !Root->TryGetBoolField(SkidPlaytestJsonKeys::PostSkipped, Parsed.bPostSkipped) || !Root->TryGetStringField(SkidPlaytestJsonKeys::Scheme, SchemeText) || !Root->TryGetNumberField(SkidPlaytestJsonKeys::SchemeSwitches, SwitchCount))
 	{
 		return false;
 	}
-	if (!ParseOutcome(OutcomeText, Parsed.Outcome) || !ParseCause(CauseText, Parsed.Cause) || !ParseRoute(RouteText, Parsed.Route))
+	if (!ParseOutcome(OutcomeText, Parsed.Outcome) || !ParseCause(CauseText, Parsed.Cause) || !ParseRoute(RouteText, Parsed.Route) || !ParseScheme(SchemeText, Parsed.Scheme))
 	{
 		return false;
 	}
 	Parsed.Retries = static_cast<int32>(RetryCount);
+	Parsed.SchemeSwitches = static_cast<int32>(SwitchCount);
 	Parsed.TimeSeconds = RoundTime(Time);
 	OutRecord = Parsed;
 	return true;
