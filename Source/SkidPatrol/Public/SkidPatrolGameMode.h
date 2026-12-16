@@ -9,6 +9,10 @@
 #include "SkidPatrolGameMode.generated.h"
 
 class ASkidPracticeDrone;
+class ASkidCourier;
+class ASkidGateMarker;
+class USkidCourierRoute;
+class USkidInterceptRun;
 
 UCLASS()
 class SKIDPATROL_API ASkidPatrolGameMode : public AGameModeBase
@@ -22,6 +26,27 @@ public:
 	virtual void StartPlay() override;
 
 	/**
+	 * Starts the intercept run for Route: spawns the courier and markers, takes the practice drone out of the level and
+	 * attaches the run to every possessed skid. Returns false, and starts nothing, when the route is missing or invalid.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Intercept")
+	bool StartIntercept(USkidCourierRoute* Route);
+
+	/** The intercept run for this course, or null on a practice course. */
+	UFUNCTION(BlueprintPure, Category = "Intercept")
+	USkidInterceptRun* GetInterceptRun() const;
+
+	/** The course's intercept route. Unset keeps the course on the practice drone. */
+	UPROPERTY(EditAnywhere, Category = "Intercept")
+	TSoftObjectPtr<USkidCourierRoute> CourierRoute;
+
+	UPROPERTY(EditAnywhere, Category = "Intercept")
+	TSubclassOf<ASkidCourier> CourierClass;
+
+	UPROPERTY(EditAnywhere, Category = "Intercept")
+	TSubclassOf<ASkidGateMarker> GateMarkerClass;
+
+	/**
 	 * Makes this course's control scheme the given one, overriding the project setting and this asset's default. Used by
 	 * the capture hook, so a scripted run plays the scheme its request names. Settings are never written.
 	 */
@@ -32,7 +57,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Capture")
 	void NotifyMissionEvent(FName EventName);
 
-	/** The practice drone for this course. Spawned once in StartPlay and never respawned on reset. Null before play. */
+	/** The practice drone for this course. Spawned once in StartPlay and never respawned on reset. Null before play, and null while an intercept run exists. */
 	UFUNCTION(BlueprintPure, Category = "Practice")
 	ASkidPracticeDrone* GetPracticeDrone() const;
 
@@ -54,6 +79,10 @@ private:
 	void SpawnPracticeDroneIfMissing();
 
 	mutable TWeakObjectPtr<ASkidPracticeDrone> PracticeDrone;
+
+	/** Owned here, so the run lives as long as the course. Null on a practice course. */
+	UPROPERTY(Transient)
+	TObjectPtr<USkidInterceptRun> InterceptRun;
 
 public:
 	/** This course runs Classic regardless of the project default. Settings are never written. */

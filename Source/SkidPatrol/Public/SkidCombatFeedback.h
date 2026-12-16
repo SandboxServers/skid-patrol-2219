@@ -15,7 +15,9 @@ enum class ESkidCombatFeedback : uint8
 	Overheat,
 	WeaponReady,
 	/** The completion event: the target's armour reached zero on this hit. Raised once per life. */
-	Destroyed
+	Destroyed,
+	/** A shot hit a lane-gated target from outside its lane, before the straight. Rate-limited; appended last. */
+	ShotBlocked
 };
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FSkidCombatFeedbackNative, ESkidCombatFeedback);

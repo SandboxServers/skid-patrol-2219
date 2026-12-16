@@ -44,6 +44,16 @@ bool USkidCourierRoute::IsValidRoute(FString& OutWhy) const
 		OutWhy = TEXT("botched stall must be zero or more");
 		return false;
 	}
+	if (PlayerLaneHalfWidthCm <= 0.f)
+	{
+		OutWhy = TEXT("player lane half-width must be above zero");
+		return false;
+	}
+	if (MarkerTransforms.Num() > 2)
+	{
+		OutWhy = TEXT("at most two gate markers (fork and gate)");
+		return false;
+	}
 	if (ParSeconds <= 0.f)
 	{
 		OutWhy = TEXT("par is not measured (must be above zero)");

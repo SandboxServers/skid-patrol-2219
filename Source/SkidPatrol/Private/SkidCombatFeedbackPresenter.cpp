@@ -87,6 +87,22 @@ void USkidCombatFeedbackPresenter::OnFeedback(ESkidCombatFeedback Event)
 	Play(Event);
 }
 
+FSkidCueGlyph USkidCombatFeedbackPresenter::GlyphFor(ESkidCombatFeedback Event)
+{
+	// No default: a new event must pick its glyph here, or the compiler warns.
+	switch (Event)
+	{
+	case ESkidCombatFeedback::ShotFired:    return {ESkidCueShape::Dot, 1, 0.05f};
+	case ESkidCombatFeedback::ShieldHit:    return {ESkidCueShape::Ring, 1, 0.10f};
+	case ESkidCombatFeedback::ArmourHit:    return {ESkidCueShape::Square, 1, 0.10f};
+	case ESkidCombatFeedback::Overheat:     return {ESkidCueShape::Cross, 3, 0.15f};
+	case ESkidCombatFeedback::WeaponReady:  return {ESkidCueShape::Tick, 1, 0.20f};
+	case ESkidCombatFeedback::Destroyed:    return {ESkidCueShape::Diamond, 4, 0.20f};
+	case ESkidCombatFeedback::ShotBlocked:  return {ESkidCueShape::Bar, 2, 0.12f};
+	}
+	return {};
+}
+
 bool USkidCombatFeedbackPresenter::Play(ESkidCombatFeedback Event)
 {
 	USoundBase* Sound = CueSet ? CueSet->GetSound(Event) : nullptr;

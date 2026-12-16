@@ -8,6 +8,7 @@
 #include "SkidCombatComponent.h"
 #include "SkidCombatFeedbackPresenter.h"
 #include "SkidPracticeDrone.h"
+#include "SkidInterceptRun.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "EnhancedActionKeyMapping.h"
@@ -38,6 +39,19 @@ namespace
 	const TCHAR* SchemeName(ESkidControlScheme Scheme)
 	{
 		return Scheme == ESkidControlScheme::Classic ? TEXT("Classic") : TEXT("Modern");
+	}
+
+	/** The same frame with every control zeroed. Cursor and camera stay, so the aim still follows the mouse. */
+	FSkidFrameInput LockedInput(const FSkidFrameInput& Source)
+	{
+		FSkidFrameInput Locked = Source;
+		Locked.Throttle = 0.f;
+		Locked.Steer = 0.f;
+		Locked.Move = FVector2D::ZeroVector;
+		Locked.AimStick = FVector2D::ZeroVector;
+		Locked.bBoost = false;
+		Locked.bFire = false;
+		return Locked;
 	}
 }
 
@@ -79,10 +93,11 @@ void ASkidPatrolPlayerController::BuildInput()
 	ClassicContext->MapKey(BoostAction, EKeys::LeftShift);
 
 	// Reset, quit and scheme fire once per press, never while held.
+	// One retry input per device: R, and the gamepad's left special button. Scheme toggle keeps Tab only.
 	ClassicContext->MapKey(ResetAction, EKeys::R).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(ResetAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
-	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 
 	// Fire is held: the value is polled each frame, and a press also latches a tap for the fixed step.
 	ClassicContext->MapKey(FireAction, EKeys::SpaceBar);
@@ -106,9 +121,9 @@ void ASkidPatrolPlayerController::BuildInput()
 
 	ModernContext->MapKey(BoostAction, EKeys::LeftShift);
 	ModernContext->MapKey(ResetAction, EKeys::R).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(ResetAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 	ModernContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 	ModernContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
-	ModernContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 
 	ModernContext->MapKey(FireAction, EKeys::SpaceBar);
 	ModernContext->MapKey(FireAction, EKeys::LeftMouseButton);
@@ -162,6 +177,7 @@ void ASkidPatrolPlayerController::OnPossess(APawn* InPawn)
 	}
 
 	EnsureCombatRig(Cast<ASkidPawn>(InPawn));
+	AttachInterceptRun();
 
 	// The practice drone sits at the skid's hover height, so the shot line meets its collision. The hover plane is
 	// captured when the pawn begins play, so it is known here.
@@ -193,6 +209,10 @@ void ASkidPatrolPlayerController::OnUnPossess()
 			Combat->SetFireHeld(false);
 		}
 	}
+	if (USkidInterceptRun* Run = GetActiveRun())
+	{
+		Run->UnbindFromSkid();
+	}
 	Super::OnUnPossess();
 }
 
@@ -211,6 +231,8 @@ void ASkidPatrolPlayerController::EnsureCombatRig(ASkidPawn* Skid)
 		Combat->RegisterComponent();
 	}
 	Combat->BindToStepSource(Skid->GetSkidMovement());
+	// A retry resets the gun's heat and trigger through the pawn's reset event, whatever path reset the skid.
+	Combat->BindToPawnReset(Skid);
 
 	USkidCombatFeedbackPresenter* Presenter = Skid->FindComponentByClass<USkidCombatFeedbackPresenter>();
 	if (!Presenter)
@@ -397,6 +419,12 @@ FSkidFrameInput ASkidPatrolPlayerController::SampleFrameInput() const
 void ASkidPatrolPlayerController::PlayerTick(float DeltaTime)
 {
 	Super::PlayerTick(DeltaTime);
+	// The run's real-time timers (results delay, retry lockout) move before this frame's input, so a restart requested
+	// last frame has already happened when the skid takes its input.
+	if (USkidInterceptRun* Run = GetActiveRun())
+	{
+		Run->AdvanceRealSeconds(DeltaTime);
+	}
 
 	if (ScriptedSource)
 	{
@@ -442,18 +470,26 @@ bool ASkidPatrolPlayerController::IsScriptedInput() const
 	return static_cast<bool>(ScriptedSource);
 }
 
-void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& In)
+void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& Sampled)
 {
 	ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn());
 	if (!Skid)
 	{
 		return;
 	}
+	const FSkidFrameInput In = bGameplayInputLocked ? LockedInput(Sampled) : Sampled;
 
 	// A scripted reset takes the same path as the reset action, before the rest of the frame applies.
 	if (In.bReset)
 	{
-		DoReset();
+		if (USkidInterceptRun* Run = GetActiveRun())
+		{
+			Run->RequestRestart();
+		}
+		else
+		{
+			DoReset();
+		}
 	}
 
 	if (GetActiveScheme() == ESkidControlScheme::Modern)
@@ -509,10 +545,52 @@ void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& In)
 	}
 }
 
+void ASkidPatrolPlayerController::AttachInterceptRun()
+{
+	USkidInterceptRun* Run = GetActiveRun();
+	ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn());
+	USkidCombatComponent* Combat = GetCombat();
+	if (Run && Skid && Combat)
+	{
+		Run->BindToSkid(Skid, Combat, this);
+	}
+}
+
+void ASkidPatrolPlayerController::SetGameplayInputLocked(bool bLocked)
+{
+	bGameplayInputLocked = bLocked;
+	if (!bLocked)
+	{
+		return;
+	}
+	// Held input is dropped now, not on the next frame, so the skid cannot keep thrusting after the run has ended.
+	if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
+	{
+		Skid->GetSkidMovement()->ClearHeldInput();
+	}
+	if (USkidCombatComponent* Combat = GetCombat())
+	{
+		Combat->SetFireHeld(false);
+	}
+}
+
+USkidInterceptRun* ASkidPatrolPlayerController::GetActiveRun() const
+{
+	const ASkidPatrolGameMode* Mode = GetSkidGameMode();
+	return Mode ? Mode->GetInterceptRun() : nullptr;
+}
+
 void ASkidPatrolPlayerController::OnResetPressed()
 {
 	if (IsScriptedInput())
 	{
+		return;
+	}
+	// With a run, the run owns retry: it resets the skid, courier and objective together, and it is refused during the
+	// lockout. An in-place reset here would move the skid during the lockout and skip the courier reset, so it is not used.
+	if (USkidInterceptRun* Run = GetActiveRun())
+	{
+		Run->RequestRestart();
 		return;
 	}
 	DoReset();

@@ -34,4 +34,7 @@ public:
 	TSoftObjectPtr<USoundBase> ReadyCue;
 	UPROPERTY(EditAnywhere, Category = "Cues")
 	TSoftObjectPtr<USoundBase> DestroyedCue;
+	/** Silent by default. The icon and blink rhythm carry this event with sound off. */
+	UPROPERTY(EditAnywhere, Category = "Cues")
+	TSoftObjectPtr<USoundBase> ShotBlockedCue;
 };

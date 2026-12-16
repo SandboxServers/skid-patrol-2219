@@ -14,6 +14,7 @@ USoundBase* USkidCombatCueSet::GetSound(ESkidCombatFeedback Event) const
 	case ESkidCombatFeedback::Overheat:     Cue = &OverheatCue; break;
 	case ESkidCombatFeedback::WeaponReady:  Cue = &ReadyCue; break;
 	case ESkidCombatFeedback::Destroyed:    Cue = &DestroyedCue; break;
+	case ESkidCombatFeedback::ShotBlocked:  Cue = &ShotBlockedCue; break;
 	}
 	return Cue && !Cue->IsNull() ? Cue->LoadSynchronous() : nullptr;
 }

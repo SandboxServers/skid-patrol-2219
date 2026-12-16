@@ -4,12 +4,14 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
+#include "Delegates/Delegate.h"
 #include "SkidPawn.generated.h"
 
 class USphereComponent;
 class UStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class USkidHoverMovementComponent;
+class USkidHullComponent;
 
 /** The patrol skid: a 100 cm hover sphere, a cyan blockout, an orange nose marker and a separate velocity arrow. */
 UCLASS()
@@ -35,9 +37,24 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Skid")
 	FVector GetPresentationLocation() const;
 
+	/** The hull: shield and armour. A default subobject, so every skid has exactly one. */
+	UFUNCTION(BlueprintPure, Category = "Skid")
+	USkidHullComponent* GetHull() const { return Hull; }
+
 	/** One reset per call. Resets in place: location and heading kept, velocity zeroed. */
 	UFUNCTION(BlueprintCallable, Category = "Skid")
 	void RequestReset();
+
+	/**
+	 * Moves the skid to a transform and clears its motion: velocity, heading rate, held input, the fixed-step
+	 * accumulator and the presentation pose, so the visible skid does not streak from its old place. Broadcasts
+	 * OnResetToTransformNative once, so systems that hold per-life state (the fire latch) can clear it.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Skid")
+	void ResetToTransform(const FTransform& Transform);
+
+	/** Broadcast at the end of ResetToTransform. The combat component clears its trigger and latch on it. */
+	FSimpleMulticastDelegate OnResetToTransformNative;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Skid")
 	int32 ResetCount = 0;
@@ -67,6 +84,7 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
 	void UpdateVelocityArrow();
@@ -95,6 +113,12 @@ private:
 
 	UPROPERTY(VisibleAnywhere, Category = "Skid")
 	TObjectPtr<USkidHoverMovementComponent> SkidMovement;
+
+	UPROPERTY(VisibleAnywhere, Category = "Skid")
+	TObjectPtr<USkidHullComponent> Hull;
+
+	/** The hull's shield regeneration on the movement component's fixed step. */
+	FDelegateHandle HullStepHandle;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInstanceDynamic> BodyMaterial;

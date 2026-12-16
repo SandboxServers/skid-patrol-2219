@@ -12,6 +12,33 @@ class UStaticMeshComponent;
 class USkidCombatCueSet;
 class USkidCombatComponent;
 
+/** The shape an event's icon takes. Each event has its own, so no two read alike. */
+enum class ESkidCueShape : uint8
+{
+	Dot,
+	Ring,
+	Square,
+	Cross,
+	Tick,
+	Diamond,
+	Bar
+};
+
+/** An event's icon and blink rhythm. Pure data: a player reads it with sound off and without colour. */
+struct SKIDPATROL_API FSkidCueGlyph
+{
+	ESkidCueShape Shape = ESkidCueShape::Dot;
+	/** Blinks in one burst. */
+	int32 Blinks = 1;
+	/** Seconds per blink, on and off together. */
+	float BlinkSeconds = 0.1f;
+
+	bool operator==(const FSkidCueGlyph& Other) const
+	{
+		return Shape == Other.Shape && Blinks == Other.Blinks && BlinkSeconds == Other.BlinkSeconds;
+	}
+};
+
 /**
  * Plays the combat cues and shows the muzzle flash. Presentation only: it reads feedback and never changes state.
  * Each event has one audio slot; a new cue for the same event stops the old one first.
@@ -42,6 +69,9 @@ public:
 
 	/** Plays the cue for one event. Returns false when no cue is set for it. */
 	bool Play(ESkidCombatFeedback Event);
+
+	/** The icon and rhythm for one event. Pure: no state, no world. Every event returns a distinct value. */
+	static FSkidCueGlyph GlyphFor(ESkidCombatFeedback Event);
 
 	bool IsMuzzleVisible() const;
 
