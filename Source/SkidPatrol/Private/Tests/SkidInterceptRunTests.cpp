@@ -212,17 +212,30 @@ namespace SkidInterceptRunTestSupport
 		OutXY = FVector2D(Path.Last().X + Remaining, Path.Last().Y);
 	}
 
+	/** Arc length of a polyline, in centimetres. */
+	double PolylineLengthCm(const TArray<FVector2D>& Path)
+	{
+		double Length = 0.0;
+		for (int32 Index = 0; Index + 1 < Path.Num(); ++Index)
+		{
+			Length += FVector2D::Distance(Path[Index], Path[Index + 1]);
+		}
+		return Length;
+	}
+
 	/**
-	 * A scripted clean run on the service lane, in Classic (heading) aim. Each frame the skid is put on the service-lane
-	 * path 40 m behind the courier, on the lane's own geometry so it classifies as the service lane, and turned to face the
-	 * courier. Fire is held through the key while the courier is on the final straight: the controller sets the combat
-	 * trigger from input every tick, so a direct SetFireHeld would be overwritten. One frame is 1/60 s (two fixed steps).
-	 * Returns true once the run has ended within MaxFrames.
+	 * A scripted clean run on one player lane, in Classic (heading) aim. Each frame the skid is put on the lane's own path
+	 * FollowLagCm behind the courier's arc position, so it classifies as that lane, and turned to face the courier. When
+	 * bChaseAfterLane is set and the lane's path has run out, the skid closes on the courier along the courier line (a
+	 * boost at the lane's end, as the sim pilot does). Fire is held through the key while the courier is on the final
+	 * straight: the controller sets the combat trigger from input every tick, so a direct SetFireHeld would be overwritten.
+	 * One frame is 1/60 s (two fixed steps). Returns true once the run has ended within MaxFrames.
 	 */
-	bool DriveServiceLaneRun(FSkidGameWorld& W, USkidInterceptRun* Run, ASkidPawn* Skid, const USkidCourierRoute& Route, int32 MaxFrames)
+	bool DriveLaneRun(FSkidGameWorld& W, USkidInterceptRun* Run, ASkidPawn* Skid, const USkidCourierRoute& Route, const TArray<FVector2D>& LanePath, bool bChaseAfterLane, int32 MaxFrames)
 	{
 		constexpr double FollowLagCm = 4000.0;
 		constexpr float FrameSeconds = 1.f / 60.f;
+		const double LaneLengthCm = PolylineLengthCm(LanePath);
 		bool bFireKeyDown = false;
 		for (int32 Frame = 0; Frame < MaxFrames && Run->GetState() == ESkidInterceptState::Running; ++Frame)
 		{
@@ -233,10 +246,18 @@ namespace SkidInterceptRunTestSupport
 			}
 			// The lane path starts StartLeadCm behind the courier's own path start, so the skid's lane arc is the courier's
 			// distance plus that lead, less the follow lag.
+			const double LaneArcCm = Courier->GetDistanceCm() + Route.StartLeadCm - FollowLagCm;
+			const FVector2D CourierXY = Courier->GetShotTargetPositionCm();
 			FVector2D Pos;
 			float LaneYawDeg = 0.f;
-			PoseOnLane(Route.ServiceLanePlayerPathCm, Courier->GetDistanceCm() + Route.StartLeadCm - FollowLagCm, Pos, LaneYawDeg);
-			const FVector2D CourierXY = Courier->GetShotTargetPositionCm();
+			if (bChaseAfterLane && LaneArcCm >= LaneLengthCm)
+			{
+				Pos = FVector2D(CourierXY.X - FollowLagCm, CourierXY.Y);
+			}
+			else
+			{
+				PoseOnLane(LanePath, LaneArcCm, Pos, LaneYawDeg);
+			}
 			const FVector2D ToCourier = CourierXY - Pos;
 			const float FacingDeg = FMath::RadiansToDegrees(FMath::Atan2(ToCourier.Y, ToCourier.X));
 			const double HoverZ = Skid->GetActorLocation().Z;
@@ -642,7 +663,7 @@ bool FSkidInterceptRunServiceLaneWins::RunTest(const FString& Parameters)
 	// The stop lands about 50 s in, on the final straight. The loop caps at 70 s, past the 65 s gate, so an escape would
 	// also end it; the loop stops as soon as the run ends either way.
 	W.Controller->SetControlScheme(ESkidControlScheme::Classic);
-	const bool bEnded = DriveServiceLaneRun(W, Run, Skid, *Handle.Route, 70 * 60);
+	const bool bEnded = DriveLaneRun(W, Run, Skid, *Handle.Route, Handle.Route->ServiceLanePlayerPathCm, false, 70 * 60);
 	TestTrue(TEXT("the scripted service-lane run ends"), bEnded);
 	TestTrue(TEXT("the service-lane shots were not blocked by the lane rule"), Combat->GetShotBlockedCount() == 0);
 	TestTrue(TEXT("twenty hits were needed and landed"), Combat->GetShotCount() >= 20);
@@ -655,6 +676,72 @@ bool FSkidInterceptRunServiceLaneWins::RunTest(const FString& Parameters)
 		TestTrue(TEXT("the stop comes before the gate at about 65 s"), Terminal < 65.0);
 	}
 	TestTrue(TEXT("the lane-gated shots from the service lane stopped the courier"), Run->GetCourier()->GetModel().IsDestroyed());
+	return true;
+}
+
+namespace SkidInterceptRunTestSupport
+{
+	/** The outcome of one scripted lane run, read after the run ends. */
+	struct FLaneRunOutcome
+	{
+		bool bEnded = false;
+		ESkidInterceptState State = ESkidInterceptState::Running;
+		double Terminal = 0.0;
+		int32 Shots = 0;
+		int32 ShotsBlocked = 0;
+		bool bStopped = false;
+	};
+
+	/** Plays one scripted run in its own world on the synthetic route, Classic aim. Returns false if the run did not start. */
+	bool PlayLaneRun(bool bMainChannel, bool bChaseAfterLane, FLaneRunOutcome& Out)
+	{
+		FSkidGameWorld W;
+		ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+		FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+		USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+		ASkidPawn* Skid = PossessedSkid(W);
+		USkidCombatComponent* Combat = Skid ? Skid->FindComponentByClass<USkidCombatComponent>() : nullptr;
+		if (!Run || !Skid || !Combat || !W.Controller)
+		{
+			return false;
+		}
+		W.Controller->SetControlScheme(ESkidControlScheme::Classic);
+		const TArray<FVector2D>& LanePath = bMainChannel ? Handle.Route->MainChannelPlayerPathCm : Handle.Route->ServiceLanePlayerPathCm;
+		Out.bEnded = DriveLaneRun(W, Run, Skid, *Handle.Route, LanePath, bChaseAfterLane, 70 * 60);
+		Out.State = Run->GetState();
+		Out.Terminal = Run->GetObjective() ? Run->GetObjective()->GetTerminalSeconds() : 0.0;
+		Out.Shots = Combat->GetShotCount();
+		Out.ShotsBlocked = Combat->GetShotBlockedCount();
+		Out.bStopped = Run->GetCourier() && Run->GetCourier()->IsStopped();
+		return true;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunMainChannelWins, "SkidPatrol.Game.InterceptRun.MainChannelWins", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunMainChannelWins::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	// The clean service-lane run is the reference. Each lane runs in its own world, on the same synthetic route.
+	FLaneRunOutcome Service;
+	FLaneRunOutcome Main;
+	if (!TestTrue(TEXT("the service-lane reference run starts"), PlayLaneRun(false, false, Service)))
+	{
+		return false;
+	}
+	if (!TestTrue(TEXT("the main-channel run starts"), PlayLaneRun(true, true, Main)))
+	{
+		return false;
+	}
+
+	TestTrue(TEXT("the scripted main-channel run ends"), Main.bEnded);
+	TestTrue(TEXT("the main-channel run is won"), Main.State == ESkidInterceptState::Won);
+	TestTrue(TEXT("the courier is stopped, not through the gate"), Main.bStopped);
+	TestTrue(TEXT("twenty hits were needed and landed"), Main.Shots >= 20);
+	TestEqual(TEXT("the main-channel shots were not blocked by the lane rule"), Main.ShotsBlocked, 0);
+	TestTrue(TEXT("the main-channel stop comes after the final straight opens at 47.5 s"), Main.Terminal > 47.5);
+	TestTrue(TEXT("the main-channel stop comes before the gate at about 65 s"), Main.Terminal < 65.0);
+	TestTrue(TEXT("the main channel clears more than a second after the clean service lane"), Main.Terminal > Service.Terminal + 1.0);
+	AddInfo(FString::Printf(TEXT("service lane stops at %.2f s, main channel at %.2f s"), Service.Terminal, Main.Terminal));
 	return true;
 }
 
