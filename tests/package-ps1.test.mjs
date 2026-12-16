@@ -12,6 +12,9 @@ const script = fileURLToPath(new URL('../scripts/unreal/package.ps1', import.met
 
 const havePwsh = spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major']).status === 0;
 const skip = havePwsh ? false : 'pwsh is not on PATH';
+// The process guard matches process names, and a renamed copy of node only gets a Windows process name (for example
+// UnrealEditor-Cmd.exe) on Windows. On other hosts these tests would fail on the missing-engine path, so skip them.
+const winProcessSkip = skip || (process.platform === 'win32' ? false : 'needs Windows process names');
 
 function packageRun(args) {
   const r = spawnSync('pwsh', ['-NoProfile', '-File', script, '-Platform', 'Win64', ...args], { encoding: 'utf8' });
@@ -95,7 +98,7 @@ test('post-cook check fails when the log does not exist', { skip }, () => {
   assert.equal(r.status, 2, r.out);
 });
 
-test('with the editor running, package.ps1 prints one ::error:: line and exits before UAT', { skip }, async () => {
+test('with the editor running, package.ps1 prints one ::error:: line and exits before UAT', { skip: winProcessSkip }, async () => {
   // A stand-in process named like the editor binary (a copy of node, which runs on its own). Nothing real is touched.
   const dir = mkdtempSync(join(tmpdir(), 'pkg-editor-'));
   const fake = join(dir, 'UnrealEditor-Cmd.exe');
@@ -139,7 +142,7 @@ test('DefaultGame.ini cooks both maps; no UE4-style WindowsNoEditor config', () 
   assert.throws(() => readFileSync(join(dir, 'WindowsNoEditor', 'WindowsNoEditorEngine.ini')));
 });
 
-test('with Live Coding running, package.ps1 prints one ::error:: line and exits before UAT', { skip }, async () => {
+test('with Live Coding running, package.ps1 prints one ::error:: line and exits before UAT', { skip: winProcessSkip }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pkg-lc-'));
   const fake = join(dir, 'LiveCodingConsole.exe');
   copyFileSync(process.execPath, fake);
