@@ -47,6 +47,20 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route")
 	TArray<FVector2D> MainChannelPlayerPathCm;
 
+	/**
+	 * Half-width in centimetres of a player lane. A shooter within this distance of a player-path polyline is in that
+	 * lane; further out, in no lane. PROVISIONAL: 1500 (15 m), to be set on the authored route by playtest.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0"))
+	float PlayerLaneHalfWidthCm = 1500.f;
+
+	/**
+	 * The courier's own lane centreline, used only by the authored separation check (at least 30 m from either player
+	 * lane, provisional). Empty means PathCm is used. The courier's lane is its own geometry, never a player lane copy.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route")
+	TArray<FVector2D> CourierLaneCm;
+
 	/** Indices into ServiceLanePlayerPathCm where the reference pilot holds boost-drift. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route")
 	int32 ServiceLaneDriftStartIndex = 0;
@@ -91,7 +105,8 @@ public:
 
 	/**
 	 * Needs at least two points, a gate segment longer than zero, a final straight that is above zero and no longer
-	 * than the path, a stall of zero or more, and par above zero. OutWhy names the first failure.
+	 * than the path, a stall of zero or more, a player lane half-width above zero, zero to two markers, and par above
+	 * zero. OutWhy names the first failure.
 	 */
 	bool IsValidRoute(FString& OutWhy) const;
 };
