@@ -8,7 +8,15 @@
 #include "Misc/OutputDeviceRedirector.h"
 #include "Misc/Paths.h"
 #include "Playtest/SkidPlaytestRecord.h"
+#include "SkidCourier.h"
+#include "SkidCourierRoute.h"
 #include "SkidCourseLanes.h"
+#include "SkidGameTestWorld.h"
+#include "SkidHullComponent.h"
+#include "SkidInterceptRun.h"
+#include "SkidInterceptTestSupport.h"
+#include "SkidPatrolGameMode.h"
+#include "SkidPawn.h"
 #include "SkidPlaytestRecorder.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -373,6 +381,325 @@ bool FSkidPlaytestGamePreSkippedAndScheme::RunTest(const FString& Parameters)
 		TestEqual(TEXT("two switches during the attempt (6 minus the 4 before it)"), Written.SchemeSwitches, 2);
 	}
 	SkidPlaytestGameTest::RemoveTree(Folder);
+	return true;
+}
+
+// The tests below drive the real game mode (StartIntercept, NotifyRetry, NotifyQuit, EndPlay, NotifyPlaytestLane,
+// SkipScene) in a game world, so the wiring is exercised and not only the recorder.
+namespace SkidPlaytestGameWorld
+{
+	/** A floor, a PlayerStart 80 m behind the synthetic course start, and the game mode: a practice course until a run starts. */
+	ASkidPatrolGameMode* StartCourse(FSkidGameWorld& W)
+	{
+		W.SpawnFloor();
+		W.SpawnPlayerStart(FVector(-8000.f, 0.f, 0.f));
+		if (!W.Start())
+		{
+			return nullptr;
+		}
+		return W.World->GetAuthGameMode<ASkidPatrolGameMode>();
+	}
+
+	/**
+	 * Sets the output folder, then starts the run. The game mode makes its recorder, and reads the folder, on the first
+	 * StartIntercept, so the folder must be set before it.
+	 */
+	USkidInterceptRun* StartRun(ASkidPatrolGameMode* Mode, const FString& Folder, USkidCourierRoute* Route)
+	{
+		if (!Mode)
+		{
+			return nullptr;
+		}
+		Mode->PlaytestOutputFolder = Folder;
+		return Mode->StartIntercept(Route) ? Mode->GetInterceptRun() : nullptr;
+	}
+
+	/** Keeps the synthetic route alive for one test. */
+	struct FGameRouteHandle
+	{
+		explicit FGameRouteHandle(USkidCourierRoute* InRoute) : Route(InRoute) {}
+		~FGameRouteHandle()
+		{
+			if (Route)
+			{
+				Route->RemoveFromRoot();
+			}
+		}
+		USkidCourierRoute* Route = nullptr;
+	};
+
+	/** Wrecks the skid, as a hull loss does. The run records the loss on the next step. */
+	void DestroySkid(const FSkidGameWorld& W)
+	{
+		if (ASkidPawn* Skid = W.Controller ? Cast<ASkidPawn>(W.Controller->GetPawn()) : nullptr)
+		{
+			Skid->GetHull()->ApplyDamage(1000.f);
+		}
+	}
+
+	/** Twenty 8-point hits stop the courier, which wins the run on the next step. */
+	void StopCourier(USkidInterceptRun* Run)
+	{
+		ASkidCourier* Courier = Run->GetCourier();
+		for (int32 Index = 0; Index < 20 && Courier; ++Index)
+		{
+			Courier->ReceiveShot(8.f, FVector2D(1.f, 0.f));
+		}
+	}
+
+	/**
+	 * Starts a run, feeds the game mode these skid positions the way the controller's tick does, quits, and reads back the
+	 * route the attempt's file records. False when no file was written or it does not parse.
+	 */
+	bool RouteAfterSamples(const TCHAR* Name, const TArray<FVector2D>& Samples, ESkidPlaytestRoute& OutRoute)
+	{
+		const FString Folder = SkidPlaytestGameTest::MakeScratchFolder(Name);
+		bool bOk = false;
+		{
+			FSkidGameWorld W;
+			ASkidPatrolGameMode* Mode = StartCourse(W);
+			FGameRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+			if (StartRun(Mode, Folder, Handle.Route))
+			{
+				for (const FVector2D& Sample : Samples)
+				{
+					Mode->NotifyPlaytestLane(Sample);
+				}
+				Mode->NotifyQuit();
+				FSkidPlaytestRecord Written;
+				bOk = SkidPlaytestGameTest::ReadRecord(Mode->GetPlaytestRecorder()->GetLastPath(), Written);
+				OutRoute = Written.Route;
+			}
+		}
+		SkidPlaytestGameTest::RemoveTree(Folder);
+		return bOk;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPlaytestGameLossThenRetryUnwritable, "SkidPatrol.Game.Playtest.LossThenRetryUnwritableRestarts", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidPlaytestGameLossThenRetryUnwritable::RunTest(const FString& Parameters)
+{
+	using namespace SkidPlaytestGameWorld;
+	const FString Root = SkidPlaytestGameTest::MakeScratchFolder(TEXT("GameUnwritable"));
+	const FString Blocker = FPaths::Combine(Root, TEXT("blocker.txt"));
+	TestTrue(TEXT("a file where the output folder should be"), FFileHelper::SaveStringToFile(TEXT("not a folder"), *Blocker));
+	{
+		FSkidGameWorld W;
+		ASkidPatrolGameMode* Mode = StartCourse(W);
+		FGameRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+		// A folder path that runs through a file cannot be made, so the loss write fails.
+		USkidInterceptRun* Run = StartRun(Mode, FPaths::Combine(Blocker, TEXT("sub")), Handle.Route);
+		if (!TestNotNull(TEXT("the run starts"), Run))
+		{
+			return false;
+		}
+		USkidPlaytestRecorder* Recorder = Mode->GetPlaytestRecorder();
+		if (!TestNotNull(TEXT("the recorder is made with the run"), Recorder))
+		{
+			return false;
+		}
+
+		SkidPlaytestGameTest::FSkidPlaytestWarningCapture Warnings;
+		GLog->AddOutputDevice(&Warnings);
+		DestroySkid(W);
+		W.Tick(2);
+		TestTrue(TEXT("the run is lost"), Run->GetState() == ESkidInterceptState::FailedDestroyed);
+		// Past the results delay and the retry lockout.
+		W.Tick(60);
+		TestTrue(TEXT("the retry is accepted after a failed write"), Mode->NotifyRetry());
+		GLog->RemoveOutputDevice(&Warnings);
+
+		TestEqual(TEXT("the failed loss logs exactly one LogSkidPlaytest warning"), Warnings.Warnings, 1);
+		TestEqual(TEXT("one failed write is counted"), Recorder->GetWriteFailures(), 1);
+		TestTrue(TEXT("the run is running again"), Run->GetState() == ESkidInterceptState::Running);
+		TestEqual(TEXT("the run restarted once"), Run->GetRestartCount(), 1);
+		TestFalse(TEXT("the restarted run is not held"), Run->IsHeld());
+		TestTrue(TEXT("attempt 2 is open after the retry"), Recorder->IsAttemptOpen());
+		TestEqual(TEXT("two attempts begun"), Recorder->GetAttemptCount(), 2);
+		TestTrue(TEXT("no file was written"), Recorder->GetLastPath().IsEmpty());
+	}
+	SkidPlaytestGameTest::RemoveTree(Root);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPlaytestGameRetriesWriteThreeFiles, "SkidPatrol.Game.Playtest.RetriesWriteThreeFiles", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidPlaytestGameRetriesWriteThreeFiles::RunTest(const FString& Parameters)
+{
+	using namespace SkidPlaytestGameWorld;
+	const FString Folder = SkidPlaytestGameTest::MakeScratchFolder(TEXT("GameRetries"));
+	{
+		FSkidGameWorld W;
+		ASkidPatrolGameMode* Mode = StartCourse(W);
+		FGameRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+		USkidInterceptRun* Run = StartRun(Mode, Folder, Handle.Route);
+		if (!TestNotNull(TEXT("the run starts"), Run))
+		{
+			return false;
+		}
+		USkidPlaytestRecorder* Recorder = Mode->GetPlaytestRecorder();
+		if (!TestNotNull(TEXT("the recorder is made with the run"), Recorder))
+		{
+			return false;
+		}
+
+		TArray<FString> Paths;
+		// Attempts 1 and 2 each run live for two seconds, then retry: the retry abandons the live attempt through the real call.
+		for (int32 Attempt = 0; Attempt < 2; ++Attempt)
+		{
+			W.Tick(120);
+			TestTrue(TEXT("a live run can be retried"), Mode->NotifyRetry());
+			Paths.Add(Recorder->GetLastPath());
+		}
+		// Attempt 3 is won, and the win is written when the run ends.
+		W.Tick(60);
+		StopCourier(Run);
+		W.Tick(2);
+		TestTrue(TEXT("attempt 3 is won"), Run->GetState() == ESkidInterceptState::Won);
+		Paths.Add(Recorder->GetLastPath());
+
+		TestEqual(TEXT("three files, one per attempt"), SkidPlaytestGameTest::CountJsonFiles(Folder), 3);
+		TestNotEqual(TEXT("attempts 1 and 2 are distinct files"), Paths[0], Paths[1]);
+		TestNotEqual(TEXT("attempts 2 and 3 are distinct files"), Paths[1], Paths[2]);
+
+		const ESkidPlaytestOutcome Outcomes[3] = {ESkidPlaytestOutcome::Abandoned, ESkidPlaytestOutcome::Abandoned, ESkidPlaytestOutcome::Won};
+		for (int32 Index = 0; Index < 3; ++Index)
+		{
+			FSkidPlaytestRecord Written;
+			if (!TestTrue(FString::Printf(TEXT("attempt %d's file reads back"), Index + 1), SkidPlaytestGameTest::ReadRecord(Paths[Index], Written)))
+			{
+				continue;
+			}
+			TestEqual(FString::Printf(TEXT("attempt %d has retries_so_far %d"), Index + 1, Index), Written.Retries, Index);
+			TestEqual(FString::Printf(TEXT("attempt %d outcome"), Index + 1), Written.Outcome, Outcomes[Index]);
+		}
+
+		// A retry abandons with no cause, and the abandoned attempt keeps its run time: it is taken before the restart resets the clock.
+		FSkidPlaytestRecord FirstAbandon;
+		if (SkidPlaytestGameTest::ReadRecord(Paths[0], FirstAbandon))
+		{
+			TestEqual(TEXT("a retry abandons with cause none"), FirstAbandon.Cause, ESkidPlaytestCause::None);
+			TestTrue(TEXT("the abandoned attempt keeps about two seconds of run time"), FirstAbandon.TimeSeconds > 1.0 && FirstAbandon.TimeSeconds < 3.0);
+		}
+	}
+	SkidPlaytestGameTest::RemoveTree(Folder);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPlaytestGameQuitWritesOnce, "SkidPatrol.Game.Playtest.QuitWritesOnce", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidPlaytestGameQuitWritesOnce::RunTest(const FString& Parameters)
+{
+	using namespace SkidPlaytestGameWorld;
+	// The controller's quit and the teardown EndPlay both reach NotifyQuit; the open attempt is written once.
+	const FString Folder = SkidPlaytestGameTest::MakeScratchFolder(TEXT("GameQuit"));
+	FString QuitPath;
+	{
+		FSkidGameWorld W;
+		ASkidPatrolGameMode* Mode = StartCourse(W);
+		FGameRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+		if (!TestNotNull(TEXT("the run starts"), StartRun(Mode, Folder, Handle.Route)))
+		{
+			return false;
+		}
+		W.Tick(60);
+		Mode->NotifyQuit();
+		QuitPath = Mode->GetPlaytestRecorder()->GetLastPath();
+		TestEqual(TEXT("quit writes the open attempt"), SkidPlaytestGameTest::CountJsonFiles(Folder), 1);
+		Mode->NotifyQuit();
+		TestEqual(TEXT("a second quit writes nothing"), SkidPlaytestGameTest::CountJsonFiles(Folder), 1);
+	}
+	// Tearing the world down runs EndPlay, which calls NotifyQuit again. Nothing is left open, so nothing is written.
+	TestEqual(TEXT("the teardown EndPlay adds no file"), SkidPlaytestGameTest::CountJsonFiles(Folder), 1);
+	FSkidPlaytestRecord Written;
+	TestTrue(TEXT("the quit file reads back"), SkidPlaytestGameTest::ReadRecord(QuitPath, Written));
+	TestEqual(TEXT("outcome abandoned"), Written.Outcome, ESkidPlaytestOutcome::Abandoned);
+	TestEqual(TEXT("cause quit"), Written.Cause, ESkidPlaytestCause::Quit);
+	TestTrue(TEXT("about one second of run time before the quit"), Written.TimeSeconds > 0.5 && Written.TimeSeconds < 2.0);
+	SkidPlaytestGameTest::RemoveTree(Folder);
+
+	// A run still open when the world is torn down is written by EndPlay as abandoned on quit.
+	const FString OpenFolder = SkidPlaytestGameTest::MakeScratchFolder(TEXT("GameQuitOpen"));
+	{
+		FSkidGameWorld W;
+		ASkidPatrolGameMode* Mode = StartCourse(W);
+		FGameRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+		if (!TestNotNull(TEXT("the run starts"), StartRun(Mode, OpenFolder, Handle.Route)))
+		{
+			return false;
+		}
+		W.Tick(60);
+	}
+	TestEqual(TEXT("EndPlay writes the open attempt once"), SkidPlaytestGameTest::CountJsonFiles(OpenFolder), 1);
+	SkidPlaytestGameTest::RemoveTree(OpenFolder);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPlaytestGameWonPostSkipRewritten, "SkidPatrol.Game.Playtest.WonPostSkipRewritten", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidPlaytestGameWonPostSkipRewritten::RunTest(const FString& Parameters)
+{
+	using namespace SkidPlaytestGameWorld;
+	const FString Folder = SkidPlaytestGameTest::MakeScratchFolder(TEXT("GameWonSkip"));
+	{
+		FSkidGameWorld W;
+		ASkidPatrolGameMode* Mode = StartCourse(W);
+		FGameRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+		USkidInterceptRun* Run = StartRun(Mode, Folder, Handle.Route);
+		if (!TestNotNull(TEXT("the run starts"), Run))
+		{
+			return false;
+		}
+		USkidPlaytestRecorder* Recorder = Mode->GetPlaytestRecorder();
+		if (!TestNotNull(TEXT("the recorder is made with the run"), Recorder))
+		{
+			return false;
+		}
+
+		TestTrue(TEXT("the pre-scene starts"), Mode->StartMissionScenes());
+		TestTrue(TEXT("the pre-scene is skipped"), Mode->SkipScene());
+		StopCourier(Run);
+		W.Tick(2);
+		TestTrue(TEXT("a win starts the post-scene"), Mode->IsSceneActive());
+		const FString WonPath = Recorder->GetLastPath();
+
+		FSkidPlaytestRecord WonRecord;
+		TestTrue(TEXT("the won file reads back"), SkidPlaytestGameTest::ReadRecord(WonPath, WonRecord));
+		TestEqual(TEXT("outcome won"), WonRecord.Outcome, ESkidPlaytestOutcome::Won);
+		TestTrue(TEXT("pre_skipped is recorded"), WonRecord.bPreSkipped);
+		TestFalse(TEXT("post_skipped is false until the post-scene ends"), WonRecord.bPostSkipped);
+
+		TestTrue(TEXT("the post-scene is skipped"), Mode->SkipScene());
+		TestFalse(TEXT("the post-scene is no longer on screen"), Mode->IsSceneActive());
+		FSkidPlaytestRecord Rewritten;
+		TestTrue(TEXT("the rewritten file reads back"), SkidPlaytestGameTest::ReadRecord(WonPath, Rewritten));
+		TestTrue(TEXT("post_skipped is true once the skipped post-scene ends"), Rewritten.bPostSkipped);
+		TestTrue(TEXT("pre_skipped is still recorded"), Rewritten.bPreSkipped);
+		TestEqual(TEXT("the rewrite keeps one file"), SkidPlaytestGameTest::CountJsonFiles(Folder), 1);
+	}
+	SkidPlaytestGameTest::RemoveTree(Folder);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPlaytestGameLaneSampledAfterFork, "SkidPatrol.Game.Playtest.LaneSampledAfterFork", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidPlaytestGameLaneSampledAfterFork::RunTest(const FString& Parameters)
+{
+	using namespace SkidPlaytestGameWorld;
+	// The synthetic fork is at 300 m. Before it the two lanes coincide, so a sample there commits nothing.
+	const FVector2D BeforeFork(0.f, 0.f);
+	const FVector2D MainPast(90000.f, -16000.f);
+	const FVector2D ServicePast(90000.f, 1200.f);
+	// Outside both lanes' half-width: the nearest lane is 78 m away, past the 15 m half-width, so it is no lane at all.
+	const FVector2D OffLanes(90000.f, 9000.f);
+
+	ESkidPlaytestRoute Route = ESkidPlaytestRoute::Unknown;
+	TestTrue(TEXT("the main-channel run is written"), RouteAfterSamples(TEXT("LaneMain"), TArray<FVector2D>{BeforeFork, MainPast, OffLanes}, Route));
+	TestEqual(TEXT("the main channel past the fork is committed; an off-lane sample does not reset it"), Route, ESkidPlaytestRoute::Main);
+
+	Route = ESkidPlaytestRoute::Unknown;
+	TestTrue(TEXT("the service-lane run is written"), RouteAfterSamples(TEXT("LaneService"), TArray<FVector2D>{BeforeFork, ServicePast, OffLanes}, Route));
+	TestEqual(TEXT("the service lane past the fork is committed"), Route, ESkidPlaytestRoute::Service);
+
+	Route = ESkidPlaytestRoute::Unknown;
+	TestTrue(TEXT("the no-lane run is written"), RouteAfterSamples(TEXT("LaneNone"), TArray<FVector2D>{BeforeFork, OffLanes}, Route));
+	TestEqual(TEXT("no lane committed past the fork is recorded as unknown"), Route, ESkidPlaytestRoute::Unknown);
 	return true;
 }
 
