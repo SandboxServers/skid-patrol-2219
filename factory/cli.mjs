@@ -32,7 +32,7 @@ import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } fr
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
 import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
-import { findingCounts, judgeFindings } from './lib/policy.mjs';
+import { findingCounts, findingClass, judgeFindings, CLASS_VERSION } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
@@ -55,9 +55,9 @@ import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended 
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { decompose, blockersOf } from './lib/decompose.mjs';
-import { packageMarkerOf } from './lib/packages.mjs';
+import { packageMarkerOf, planIsDecomposed } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
-import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
+import { captureCheckpoint, committedRunMetadata } from './lib/checkpoint-capture.mjs';
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
 import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
 import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
@@ -630,12 +630,26 @@ async function issueInfo(gh, number) {
     const events = await gh.paged(`/repos/{repo}/issues/${number}/events`);
     const approval = events.filter((e) => e.event === 'labeled' && e.label?.name === LABELS.specApproved).pop();
     const prs = await gh.paged('/repos/{repo}/pulls?state=open');
+    // The shared eligibility rule (#176) needs what the approval route sees: the labels, the bot's package marker, the
+    // live blockers of a work package, and whether the pinned plan is decomposed. The comments are read only when approved.
+    const bot = factoryBotLogin();
+    const pkg = packageMarkerOf(i.body, i.user?.login, bot);
+    let planDecomposed = false;
+    if (labels.includes(LABELS.specApproved)) {
+      const comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+      const spec = findSpec({ comments: comments.map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, association: c.author_association, body: c.body ?? '' })) }, { bot });
+      planDecomposed = planIsDecomposed(spec.plan, bot);
+    }
     return {
       open: i.state === 'open',
       halted: labels.includes(LABELS.halted),
       approved: labels.includes(LABELS.specApproved),
       approvedBy: approval ? (classifySender(approval.actor) === 'human' ? 'human' : (approval.actor?.login ?? null)) : null,
       openPr: prs.some((p) => linkedIssueNumber(p.body, p.head?.ref) === number),
+      labels,
+      package: pkg,
+      planDecomposed,
+      blockers: pkg ? await blockersOf(gh, number) : undefined,
     };
   } catch (e) { console.error(`could not read issue #${number}: ${e.message}`); return undefined; }
 }
@@ -1325,13 +1339,19 @@ const REVIEWERS_WITH_NITS = new Set(['code-reviewer', 'originality-reviewer']);
 /**
  * The scorecard's review counts: blocking, nits, demoted and each blocking reason, as the policy judged
  * them. Written beside the run's telemetry, so the scorecard can total them with the rest of the run.
+ * `finding_classes` (#164) is one class-keyed record per finding, in review order, for the line review (#73). It covers the
+ * same list as the counts, so it has one entry per counted finding (a docs hint is counted, as it always was).
+ * `finding_classes_v` (#164) is the CLASS_VERSION the keys were made under, so a later change to the normalisation can be
+ * told apart from these records.
  */
-function recordFindings(outDir, agent, result) {
+export function recordFindings(outDir, agent, result) {
   const f = join(outDir, 'run.json');
   if (!existsSync(f)) return;
   const list = agent === 'code-reviewer' ? result.comments : result.findings;
-  const findings = findingCounts(judgeFindings(list ?? [], agent));
-  writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
+  const judged = judgeFindings(list ?? [], agent);
+  const findings = findingCounts(judged);
+  const finding_classes = judged.map((j) => findingClass(j, agent));
+  writeFileSync(f, JSON.stringify({ ...readJson(f), findings, finding_classes, finding_classes_v: CLASS_VERSION }, null, 2));
 }
 
 export async function cmdApply(a, { gh: given } = {}) {
@@ -1620,6 +1640,8 @@ function cmdBundle(a) {
   writeFileSync(join(dirname(resultPath) || '.', 'base.json'), JSON.stringify(baseRecord(plan.remote, remoteTip(plan.remote)), null, 2));
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  // Run records are never committed, for any agent: a forced `git add` is refused here, before any bundle is written.
+  refuseRunMetadata(`refs/heads/${plan.local}`, 'bundle refused');
   if (agent === 'nit-sweeper') {
     // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
     const touched = changedVsMain(`refs/heads/${plan.local}`);
@@ -1633,6 +1655,15 @@ function cmdBundle(a) {
   }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
+}
+
+/**
+ * Throws when the branch at `ref` changes run metadata (out/, transcript/) against main. The whole branch is refused, never
+ * stripped: a bundle with a record in it is not pushed at all. Used by the bundle step and, on the trusted side, the push.
+ */
+function refuseRunMetadata(ref, verb) {
+  const meta = committedRunMetadata(changedVsMain(ref));
+  if (meta.length) throw new Error(`${verb}: run metadata is committed: ${meta.join(', ')}`);
 }
 
 /**
@@ -1686,6 +1717,8 @@ export async function pushBundle({ bundle, plan, agent, result, subject, gh }) {
   }
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  // The trusted check: the branch is recomputed from the bundle here, so a bundle from an older or hand-made job is refused too.
+  refuseRunMetadata(`refs/factory-incoming/${plan.remote}`, 'push refused');
   if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
   const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);

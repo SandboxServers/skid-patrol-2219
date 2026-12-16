@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { LIMITS, buildManifest, checkpointStatus, progressFrom, refusePath, scanSecrets, shouldPreserve } from './checkpoint.mjs';
+import { LIMITS, buildManifest, checkpointStatus, progressFrom, refusePath, runMetadataPaths, scanSecrets, shouldPreserve } from './checkpoint.mjs';
 import { pushPlan } from './effects.mjs';
 
 const MAX_BUFFER = 512 * 1024 * 1024;
@@ -16,6 +16,14 @@ const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
 /** A refusal: the checkpoint is not kept, and the reason says why. Anything else is a failed capture, also not kept. */
+/**
+ * The run-metadata paths (out/, transcript/) in a branch's file list. The bundle and push guards refuse a branch
+ * that carries any: those records are never committed (#177).
+ */
+export function committedRunMetadata(files) {
+  return runMetadataPaths(files);
+}
+
 export class Refused extends Error {}
 
 /** Runs git in `repo`. Output is returned as text and as a buffer (a patch can carry binary data). */

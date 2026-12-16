@@ -7,6 +7,7 @@
 
 import { OUTCOMES, normalizeOutcome, isCompleted, isPreserved } from './outcome.mjs';
 import { runnerHealth } from './infra.mjs';
+import { classKey } from './policy.mjs';
 
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
@@ -20,6 +21,8 @@ const MAX_RUNS = 100;
 export const MAX_THREADS = 150;
 /** GitHub rejects comments over 65,536 characters; stay well under with the table and prose. */
 export const MAX_BODY = 60000;
+/** Finding classes kept per run (#164). Blocking findings are kept first, so a repeated blocker survives the cap. */
+export const MAX_CLASSES = 30;
 
 /**
  * The fields of one run worth keeping. The lifecycle fields (run_id, attempt, disposition, publish, queued_s,
@@ -43,6 +46,13 @@ export function runEntry(t) {
   if (t.publish != null) entry.publish = t.publish;
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
+  // Per-finding class keys (#164): compact [severity, reason, rule, hash] tuples, blocking first, at most MAX_CLASSES.
+  // A run from before the field existed has no `finding_classes` at all, so it reads as unknown, not as none.
+  // The CLASS_VERSION the keys were made under (#164) travels with them, so a reader can tell key versions apart.
+  if (Array.isArray(t.finding_classes)) {
+    entry.finding_classes = compactClasses(t.finding_classes);
+    if (t.finding_classes_v != null) entry.finding_classes_v = t.finding_classes_v;
+  }
   if (t.republished_from != null) entry.republished_from = t.republished_from;
   // A self-hosted run carries its runner whether it passed or failed (runnerStamp); a failed one also carries infra.
   const runner = t.infra?.runner ?? t.runner ?? null;
@@ -76,6 +86,27 @@ export function runEntry(t) {
   return entry;
 }
 
+/** The ledger keeps the class's severity, reason, rule and hash only: never the finding text, path or line. */
+const compactClass = (c) => [c?.severity === 'blocking' ? 'blocking' : 'nit', c?.reason ?? null, c?.rule ?? 'nit', c?.hash ?? null];
+const compactClasses = (list) => [...list.filter((c) => c && typeof c.hash === 'string')]
+  .sort((a, b) => (a.severity === 'blocking' ? 0 : 1) - (b.severity === 'blocking' ? 0 : 1))
+  .slice(0, MAX_CLASSES).map(compactClass);
+
+/**
+ * The class records of one run, each with its key (#73 groups by it), or null when the run predates the field.
+ * Reads the compact tuples runEntry writes, and full records too. The reviewer is the run's agent. Each record carries
+ * `v`, the CLASS_VERSION its key was made under (null when the run has no version, i.e. it predates it).
+ */
+export function findingClassesOf(run = {}) {
+  if (!Array.isArray(run.finding_classes)) return null;
+  const v = run.finding_classes_v ?? null;
+  return run.finding_classes.map((c) => {
+    const [severity, reason, rule, hash] = Array.isArray(c) ? c : [c?.severity, c?.reason, c?.rule, c?.hash];
+    const rec = { reviewer: (Array.isArray(c) ? null : c?.reviewer) ?? run.agent, severity, reason: reason ?? null, rule, hash };
+    return { ...rec, key: classKey(rec), v };
+  });
+}
+
 /** A run woken by a reconcile repair dispatch. Old ledgers have no tag, so the event is checked too. */
 export const isRepair = (r) => r.repair === true || REPAIR_EVENT_RE.test(r.event ?? '');
 
@@ -88,7 +119,24 @@ export function republishEntry(t, { from, outcome }) {
 }
 
 /** The ledger travels inside an HTML comment, so nothing in it may close the comment or open a tag. */
-export const ledgerMarker = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')} -->`;
+const encodeLedger = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')} -->`;
+
+/**
+ * The marker for a ledger, kept under MAX_BODY. The card's roll-up trims runs to fit, but a ledger-only comment has no
+ * such check, and 100 runs of 30 classes would overflow it. So when the marker is too big, the finding classes go first,
+ * oldest run first (#164); the runs and their counts stay. A run that has lost its classes reads as unknown, not none.
+ */
+export function ledgerMarker(ledger) {
+  let runs = ledger.runs;
+  let marker = encodeLedger(ledger);
+  for (let i = 0; marker.length > MAX_BODY && i < runs.length; i++) {
+    if (!runs[i].finding_classes) continue;
+    const { finding_classes: _shed, finding_classes_v: _shedV, ...rest } = runs[i];
+    runs = runs.map((r, j) => (j === i ? rest : r));
+    marker = encodeLedger({ ...ledger, runs });
+  }
+  return marker;
+}
 
 export function parseLedger(body) {
   const m = LEDGER_RE.exec(body ?? '');
