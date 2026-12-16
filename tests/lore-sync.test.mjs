@@ -408,3 +408,11 @@ test('workstation check and docs describe the new failure modes', () => {
   assert.match(docs, /top-level `lore_revision`/);
   assert.match(docs, /runs `lore sync` itself/);
 });
+
+test('SkidPatrol.Factory.Lore.RequireIsSplattedAsASwitch: the agent job passes -Require by hashtable, never as an array element', async () => {
+  const { readFileSync } = await import('node:fs');
+  const wf = readFileSync(join(root, '.github/workflows/factory.yml'), 'utf8');
+  assert.ok(/\$lore\s*=\s*@\{\}/.test(wf), 'splat arguments are a hashtable');
+  assert.ok(/\$lore\['Require'\]\s*=\s*\$true/.test(wf), 'Require is set as a named switch');
+  assert.ok(!/\$lore\s*\+=\s*'-Require'/.test(wf), 'an array splat would pass -Require as the Path argument');
+});
