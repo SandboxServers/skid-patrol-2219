@@ -162,6 +162,23 @@ export const RUNNER_LABELS = {
 };
 export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : PERF_AGENTS.has(agent) ? 'perf' : 'build'];
 
+/**
+ * Windows-lane agents whose job builds or runs the integrated game, so it runs `sync-content.ps1 -Require` (the
+ * workflow's "Lore content" step, factory.yml). With no Lore workspace set, these fail at that step, before the agent
+ * runs, instead of testing a stale `Content/` (#178). The workflow's expression is a literal copy of this list;
+ * tests/lore-sync.test.mjs fails when the two differ.
+ */
+export const LORE_STRICT_AGENTS = Object.freeze([
+  'content-builder', 'verify', 'perf-sentinel', 'test-engineer', 'cpp-implementer', 'build-doctor', 'review-fixer',
+]);
+/**
+ * Windows-lane agents that are not strict, each with the reason. Every other Windows-lane agent in ROSTER must be
+ * strict; a new Windows-lane agent fails the test until it is added to one of the two sets.
+ */
+export const LORE_NOT_STRICT_AGENTS = Object.freeze({
+  'release-captain': 'drafts release notes only; the release build passes -Require in release.yml, so no game run is at stake here',
+});
+
 const wake = (agent, subject, extra = {}) => {
   const w = { agent, ...ROSTER[agent], subject, ...extra };
   return w.lane === 'windows' ? { ...w, runs_on: runsOn(agent) } : w;

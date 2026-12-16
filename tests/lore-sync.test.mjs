@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ROSTER, LORE_STRICT_AGENTS, LORE_NOT_STRICT_AGENTS } from '../factory/lib/routes.mjs';
 
 // scripts/lore/sync-content.ps1 run against a test double for the lore CLI and robocopy (bash), so the real
 // script logic (sync, copy, hash verify, mutex) runs on Linux without Lore or Windows. Skipped on Windows.
@@ -306,6 +307,30 @@ test('mutex: a second job waits for the workspace and fails at its timeout', { s
   assert.match(firstOut, new RegExp(`from ${A} to ${B}`));
 });
 
+// The arguments the workflow's Lore step builds for an agent: -Require only for the strict set (#178).
+const loreArgsFor = (agent) => (LORE_STRICT_AGENTS.includes(agent) ? ['-Require'] : []);
+// The checkout only: no -Workspace, and envFor() drops SKID_LORE_WORKSPACE, so the workspace is unset.
+const unsetWorkspace = (ctx) => ['-Checkout', ctx.checkout];
+
+test('strict agents: with the workspace unset, each job fails at the Lore step with the "not set" error and no lore call', { skip: shimSkip, timeout: 600000 }, (t) => {
+  const ctx = setup(t, { manifest: {} });
+  for (const agent of LORE_STRICT_AGENTS) {
+    const r = runScript([...unsetWorkspace(ctx), ...loreArgsFor(agent)], envFor(ctx));
+    assert.equal(r.code, 1, `${agent}: ${r.out}`);
+    assert.match(r.out, /SKID_LORE_WORKSPACE is not set; this job cannot build the Lore content\./, agent);
+  }
+  assert.equal(callsLog(ctx), '');
+});
+
+test('not strict agents: with the workspace unset, the job prints the notice and exits 0', { skip: shimSkip, timeout: 300000 }, (t) => {
+  const ctx = setup(t, { manifest: {} });
+  for (const agent of Object.keys(LORE_NOT_STRICT_AGENTS)) {
+    const r = runScript([...unsetWorkspace(ctx), ...loreArgsFor(agent)], envFor(ctx));
+    assert.equal(r.code, 0, `${agent}: ${r.out}`);
+    assert.match(r.out, /::notice::SKID_LORE_WORKSPACE is not set/, agent);
+  }
+});
+
 // ---- Wiring (source assertions, run everywhere) ----
 
 test('runtime CI makes Lore content mandatory', () => {
@@ -313,11 +338,60 @@ test('runtime CI makes Lore content mandatory', () => {
   assert.match(read('.github/workflows/release.yml'), /sync-content\.ps1 -Require/);
 });
 
-test('Windows-lane agents: strict for the four that build or run the game, others unchanged', () => {
+// The workflow's "Lore content" step: its text, from its name to the next step.
+const loreStep = () => {
   const wf = read('.github/workflows/factory.yml');
-  assert.ok(wf.includes('LORE_REQUIRE: ${{ contains(fromJSON(\'["content-builder","verify","perf-sentinel","test-engineer"]\'), matrix.wake.agent) }}'), 'LORE_REQUIRE expression');
-  assert.ok(wf.includes('$lore += \'-Require\''), 'the flag is passed only when LORE_REQUIRE is true');
-  assert.ok(wf.includes('& "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore'), 'the script runs from the checkout');
+  const start = wf.indexOf('- name: Lore content');
+  const end = wf.indexOf('- name: Resolve a checkpoint to resume', start);
+  assert.ok(start > 0 && end > start, 'the Lore content step is in factory.yml');
+  return { wf, step: wf.slice(start, end), start };
+};
+
+test('Windows-lane agents: the workflow strict list is exactly LORE_STRICT_AGENTS', () => {
+  const { step } = loreStep();
+  const m = step.match(/LORE_REQUIRE: \$\{\{ contains\(fromJSON\('(\[[^']*\])'\), matrix\.wake\.agent\) \}\}/);
+  assert.ok(m, 'LORE_REQUIRE expression');
+  assert.deepEqual([...JSON.parse(m[1])].sort(), [...LORE_STRICT_AGENTS].sort());
+});
+
+test('Windows-lane agents: -Require is passed only when LORE_REQUIRE is true, and the script runs from the checkout', () => {
+  const { step } = loreStep();
+  assert.equal(step.split('$lore += ').length - 1, 1, 'one place adds -Require');
+  assert.ok(step.includes('if ($env:LORE_REQUIRE -eq \'true\') { $lore += \'-Require\' }'), 'the flag is added only when LORE_REQUIRE is true');
+  assert.ok(step.includes('& "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore'), 'the script runs from the checkout');
+  assert.doesNotMatch(step, /continue-on-error/, 'a failed Lore step is not allowed to pass');
+});
+
+test('Windows-lane agents: the Lore step runs before the agent, so a strict failure makes no model call', () => {
+  const { wf, start } = loreStep();
+  const agentAt = wf.indexOf('- name: Run agent (read-only token)', start);
+  assert.ok(agentAt > start, 'the agent step comes after the Lore step');
+  // Same job: no job header (two-space indent) between the two steps.
+  assert.doesNotMatch(wf.slice(start, agentAt), /^  [a-z][a-z0-9-]*:\s*$/m, 'the agent runs in the same job as the Lore step');
+});
+
+test('docs/factory.md and the sync-content.ps1 header name every strict agent', () => {
+  // The paragraph in docs/factory.md (Lore, item 3) that says which jobs pass -Require.
+  const para = read('docs/factory.md').split('\n').find((l) => l.includes('pass `-Require`, so an unset')) ?? '';
+  assert.ok(para, 'docs/factory.md has the -Require coverage paragraph');
+  const header = read('scripts/lore/sync-content.ps1').split('\n').slice(0, 30).join('\n');
+  for (const a of LORE_STRICT_AGENTS) {
+    assert.ok(para.includes(a), `docs/factory.md names ${a}`);
+    assert.ok(header.includes(a), `sync-content.ps1 header names ${a}`);
+  }
+});
+
+test('every Windows-lane agent is strict or listed as not strict, with a reason', () => {
+  const windows = Object.keys(ROSTER).filter((a) => ROSTER[a].lane === 'windows');
+  for (const a of windows) {
+    assert.ok(LORE_STRICT_AGENTS.includes(a) || LORE_NOT_STRICT_AGENTS[a], `${a} is on the Windows lane: add it to LORE_STRICT_AGENTS or LORE_NOT_STRICT_AGENTS (with why)`);
+  }
+  for (const a of Object.keys(LORE_NOT_STRICT_AGENTS)) {
+    assert.ok(windows.includes(a), `${a} is listed as not strict but is not a Windows-lane agent`);
+    assert.ok(LORE_NOT_STRICT_AGENTS[a].length > 0, `${a} needs a reason`);
+    assert.ok(!LORE_STRICT_AGENTS.includes(a), `${a} is both strict and not strict`);
+  }
+  for (const a of LORE_STRICT_AGENTS) assert.equal(ROSTER[a]?.lane, 'windows', `${a} is strict but not a Windows-lane agent`);
 });
 
 test('sync script: mutex name, the lore sync command, and the verify step', () => {
