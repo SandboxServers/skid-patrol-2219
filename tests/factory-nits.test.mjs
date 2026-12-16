@@ -351,6 +351,19 @@ test('settleNits ticks only the keys a merged sweep fixed', async () => {
   assert.equal(items.find((i) => i.key === itemKey(b)).checked, false);
 });
 
+test('settleNits retries when another writer overtakes it within the same second', async () => {
+  const gh = fakeGh();
+  const a = nit({ pr: 1 });
+  const b = nit({ path: 'docs/x.md', rule: 'rules', text: 'Second.', pr: 1 });
+  const r = await recordNits(gh, [a, b], { now: '2026-12-15T00:00:00Z' });
+  const late = nit({ path: 'docs/late.md', rule: 'rules', text: 'Arrived mid-settle.', pr: 5 });
+  gh.beforeNextGet = (it) => { it.body = renderNits(mergeNits(readNits(it.body), [late], '2026-12-15T00:00:01Z')).body; };
+  await settleNits(gh, [itemKey(a)], 42);
+  const items = readNits(gh.issues.get(r.number).body).items;
+  assert.equal(items.find((i) => i.key === itemKey(a)).checked, true);
+  assert.ok(items.some((i) => i.key === itemKey(late)), 'the overtaking writer item survives');
+});
+
 test('settleNits does nothing when there is no nits issue', async () => {
   const gh = fakeGh();
   assert.equal(await settleNits(gh, [itemKey(nit())], 3), null);
