@@ -223,4 +223,37 @@ bool FSkidInterceptSimParSweepFull::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptSimLateStartAndPar, "SkidPatrol.Game.InterceptSim.LateStartAndPar", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptSimLateStartAndPar::RunTest(const FString& Parameters)
+{
+	USkidCourierRoute* Route = SkidInterceptSimTestSupport::MakeSyntheticRoute();
+	const double Frame = SkidParSweepTestSupport::Step;
+
+	const FSkidInterceptSimResult Clean = FSkidInterceptSim::Run(Route, ESkidReferencePilot::ServiceLaneClean, Frame);
+	TestTrue(TEXT("the clean service lane wins"), Clean.bWon);
+	TestTrue(TEXT("the clean service lane is inside 45 to 55 s"), Clean.TerminalSeconds >= 45.0 && Clean.TerminalSeconds <= 55.0);
+	TestTrue(TEXT("the clean service lane is under 54 s"), Clean.TerminalSeconds < 54.0);
+	TestTrue(TEXT("measured par is within 2 s of the clean stop"), FMath::Abs(FSkidInterceptSim::MeasurePar(Route) - Clean.TerminalSeconds) <= 2.0);
+
+	// A late start must never make a run finish earlier, and must delay the main channel.
+	FSkidInterceptSimVariant Late;
+	Late.LateStartSeconds = 1.0;
+	const FSkidInterceptSimResult MainOnTime = FSkidInterceptSim::Run(Route, ESkidReferencePilot::MainChannel, Frame);
+	const FSkidInterceptSimResult MainLate = FSkidInterceptSim::Run(Route, ESkidReferencePilot::MainChannel, Frame, Late);
+	TestTrue(TEXT("the main channel wins on time"), MainOnTime.bWon);
+	TestTrue(TEXT("a 1 s late start does not finish earlier"), !MainLate.bWon || MainLate.TerminalSeconds >= MainOnTime.TerminalSeconds);
+	TestTrue(TEXT("the late-start pilot has a different trace from the on-time one"), MainLate.PilotTraceHash != MainOnTime.PilotTraceHash);
+
+	// The main channel clears later than the service lane.
+	TestTrue(TEXT("the main channel clears later than the service lane"), MainOnTime.TerminalSeconds > Clean.TerminalSeconds);
+
+	// A 4 s late start costs the main channel the win: the courier escapes through the gate.
+	Late.LateStartSeconds = 4.0;
+	const FSkidInterceptSimResult MainVeryLate = FSkidInterceptSim::Run(Route, ESkidReferencePilot::MainChannel, Frame, Late);
+	TestFalse(TEXT("the main channel loses at a 4 s late start"), MainVeryLate.bWon);
+
+	Route->RemoveFromRoot();
+	return true;
+}
+
 #endif
