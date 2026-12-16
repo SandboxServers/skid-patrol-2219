@@ -226,6 +226,30 @@ While an issue or PR is open the apply job only adds each run (stopped ones too)
 
 For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Review threads are counted too: factory threads opened, resolved, reopened and still open, with the rounds from open to resolve, and human threads for context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
+**Lifecycle fields in each run.** Every ledger entry may carry these, and an old entry without them reads as `–` in the report, never as zero:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `queued_s` | whole seconds, or absent | From the run's creation to the agent job starting, read from the Actions API once, at the start of the job. Best effort: no run id, a failed or slow lookup (about 5 s, one try), or a gap that runs backwards leaves it absent, and the job still runs. |
+| `disposition` | `applied`, `dropped`, `none` | What the apply step did with the run's result. `applied`: the result was published (or was tried). `dropped`: the PR head moved or the PR closed while the agent ran, so nothing was published. `none`: the run stopped before a result (`stop.json`), so there was nothing to publish. |
+| `disposition_reason` | one line, at most 200 characters | Why a result was dropped, with credentials and tokens redacted. Present with `dropped`. |
+| `publish` | `ok`, or `{ "failed": [ops] }` | For an applied run: `ok` when every effect landed; otherwise the ops that did not land, the op that threw and the ones never attempted after it. Absent for `dropped` and `none`. |
+| `work` | object, implementers only | The implementer's work package: `criteria` (acceptance criteria in the brief), `review_round`, `modules` (the `Source/` modules the change touched, against `main`), `files_added`, and `unattended`. `unattended` is true only when the implementer reported `ready`, its commit was pushed and published, and its result listed no `lore_assets`. A run with `lore_assets` is false even when pushed, because a human must submit those binaries to Lore from the editor before merging. Written at the run and completed at apply. |
+
+A stale-head drop is recorded as outcome `stale` with `disposition: dropped`. It used to be recorded as `result`, which made a dropped run read as a finished one. Recording never fails the job: `--dry-run` records nothing, and a failed write is logged and skipped.
+
+`node factory/cli.mjs scorecard report` takes three flags on top of `--limit` and `--json`:
+
+- `--out <dir>` creates the directory and writes exactly two files, `factory-metrics.md` and `factory-metrics.json`. A directory inside the repository is refused unless both files are git-ignored, so a report never shows up as a change to commit.
+- `--summary` appends the markdown to `$GITHUB_STEP_SUMMARY`. Outside Actions, where that variable is unset, it prints a notice and exits 0.
+- `--load <path>` reads the runner's load CSV. It defaults to `$SKID_RUNNER_LOAD_CSV`, then `C:\actions-runner\metrics\load.csv`.
+
+With no output flag the markdown goes to stdout. A missing input (no GitHub access for the history, no load file) is shown in the report and never fails the command.
+
+Rates in the report show their sample sizes (`n/d`). The runner-load section is descriptive only: it recommends nothing.
+
+**Load file contract.** One row per sample, with a header line. Headers are matched case-insensitively, and `-` or spaces read as `_`. Required: a time column (`time`, `timestamp`, `datetime`, `date_time`, `ts` or `at`, parsed with JavaScript's `Date.parse`; write an explicit zone such as `Z` or `+00:00`, because a time with no zone is read as the host's local time), active jobs (`active_jobs`, `active`, `jobs`, and a few variants) as a whole number, and free RAM (`free_ram_gb`, `ram_gb`, `free_ram_mb`, `ram_mb`, and variants). A RAM column whose name ends in `_mb` is divided by 1024; a bare `ram` is read as GB. CPU and GPU percentages (`cpu`, `cpu_pct`, `gpu`, `gpu_pct`, and variants) are optional. A row with a fractional or negative job count, an unreadable time, a non-numeric value or the wrong number of cells is skipped and counted in the report. A missing file, an empty file, or a file missing a required column renders as one line in the Runner load section, naming the cause. The factory does not collect this file; it is written by the runner host.
+
 ## Outcomes
 
 Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcome.mjs`, and nothing else invents these strings. The finalize step (`cli.mjs finalize`, always run, even after a failure or cancel) reads what the run left behind, decides the outcome, writes it to `run.json` and the start comment, and says which writes landed.
@@ -235,7 +259,7 @@ Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcom
 | `completed` | The result was validated and published. | Nothing. |
 | `blocked` | The factory stopped before the work could finish (a pinned contract was edited, a prerequisite was missing, or the agent reported a blocker). | A human fixes the named cause. For a pinned contract change, edit the contract, then remove and re-add `spec:approved`. |
 | `rejected` | The factory refused the request itself (a non-human approval, an issue with no single kind). | A human corrects the issue and re-applies the label. |
-| `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped. | None; the new head gets its own run. |
+| `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped (`disposition: dropped`). Such a run used to be recorded as `result`; it is now always `stale`. | None; the new head gets its own run. |
 | `cancelled` | The Actions run was cancelled. | Re-trigger the event, or re-add the label. |
 | `agent_failed` | The model run failed: non-zero exit, timeout, or no structured output. | Re-run the step. This is the only outcome where a fresh model call is the recovery. |
 | `validation_failed` | The saved result or bundle failed validation, or a republish pre-flight check refused. | A maintainer reads the run log. Do not republish. |
