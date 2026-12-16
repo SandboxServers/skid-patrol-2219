@@ -98,10 +98,52 @@ function Get-BuildBat  { param([string]$Engine) Join-Path $Engine 'Engine\Build\
 function Get-RunUAT    { param([string]$Engine) Join-Path $Engine 'Engine\Build\BatchFiles\RunUAT.bat' }
 
 function Invoke-Native {
-    param([string]$Exe, [string[]]$Arguments)
+    param([string]$Exe, [string[]]$Arguments, [string]$LogPath)
     Write-Host ">> $Exe $($Arguments -join ' ')"
-    & $Exe @Arguments | Out-Host  # keep tool output out of the return value
+    if ($LogPath) { & $Exe @Arguments 2>&1 | Tee-Object -FilePath $LogPath | Out-Host }  # keep a copy for post-run checks
+    else { & $Exe @Arguments | Out-Host }  # keep tool output out of the return value
     $LASTEXITCODE
+}
+
+# A package path the project can cook: /Game/... with plain name segments, no object suffix and no traversal.
+function Test-GamePackagePath {
+    param([string]$Package)
+    [bool]($Package -match '^/Game(/[A-Za-z0-9_]+)+$')
+}
+
+# The map the packaged exe loads with no arguments: GameDefaultMap from Config/Windows/WindowsEngine.ini, as a package
+# path (the .L_Name object suffix is dropped). Null when the file does not set one.
+function Get-PackagedDefaultMap {
+    $ini = Join-Path (Get-RepoRoot) 'Config\Windows\WindowsEngine.ini'
+    if (-not (Test-Path -LiteralPath $ini)) { return $null }
+    $line = Select-String -LiteralPath $ini -Pattern '^\s*GameDefaultMap\s*=\s*(\S+)' | Select-Object -First 1
+    if (-not $line) { return $null }
+    $line.Matches[0].Groups[1].Value -replace '\.[^./]+$', ''
+}
+
+# Packages a packaged build must contain for a map: the map, and on E1M01 the courier route it reads.
+$script:RouteAssetByMap = @{ '/Game/Maps/L_E1M01' = '/Game/Missions/E1M01/DA_E1M01_CourierRoute' }
+function Get-RequiredCookedPackages {
+    param([string]$Map)
+    $needed = @($Map)
+    if ($script:RouteAssetByMap.ContainsKey($Map)) { $needed += $script:RouteAssetByMap[$Map] }
+    $needed
+}
+
+# The packages from $Packages that the cook log does not name. A package counts as named when a line mentions its
+# path as a whole name (so L_E1M01 does not match L_E1M010) and that line is not an error or failure.
+function Get-MissingCookedPackages {
+    param([string]$LogPath, [string[]]$Packages)
+    $lines = @(Get-Content -LiteralPath $LogPath -ErrorAction Stop | Where-Object { $_ -notmatch '(?i)\b(error|failed|does not exist)\b' })
+    @($Packages | Where-Object {
+        $name = [regex]::Escape($_)
+        -not ($lines | Where-Object { $_ -match "$name(?![A-Za-z0-9_/])" } | Select-Object -First 1)
+    })
+}
+
+# Editor and Live Coding processes. Their binaries are in use, so UnrealBuildTool and the packager cannot run.
+function Get-OpenEditorProcesses {
+    @(Get-Process -Name 'UnrealEditor', 'UnrealEditor-Cmd', 'LiveCodingConsole' -ErrorAction SilentlyContinue)
 }
 
 # The Unreal MCP port, read in one place by test.ps1, perf.ps1 and ensure-mcp.ps1. SKID_MCP_PORT when set (the
@@ -116,4 +158,4 @@ function Get-McpPort {
     return $port
 }
 
-Export-ModuleMember -Function Get-RepoRoot, Find-Uproject, Exit-IfNoProject, Get-LauncherEngines, Find-Engine, Get-EngineVersion, Test-EngineInstall, Get-EditorCmd, Get-BuildBat, Get-RunUAT, Invoke-Native, Get-McpPort
+Export-ModuleMember -Function Get-RepoRoot, Find-Uproject, Exit-IfNoProject, Get-LauncherEngines, Find-Engine, Get-EngineVersion, Test-EngineInstall, Get-EditorCmd, Get-BuildBat, Get-RunUAT, Invoke-Native, Get-McpPort, Test-GamePackagePath, Get-PackagedDefaultMap, Get-RequiredCookedPackages, Get-MissingCookedPackages, Get-OpenEditorProcesses

@@ -7,6 +7,7 @@
 #include "Engine/World.h"
 #include "GameFramework/PlayerStart.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/Paths.h"
 #include "Misc/AutomationTest.h"
 #include "UObject/Package.h"
 #include "CollisionQueryParams.h"
@@ -145,12 +146,20 @@ bool FCourseBoot::RunTest(const FString& Parameters)
 {
 	using namespace SkidPatrolCourseTest;
 	const FSoftObjectPath Course(CourseObjectPath);
-	for (const TCHAR* Key : {TEXT("GameDefaultMap"), TEXT("EditorStartupMap")})
-	{
-		FString Value;
-		GConfig->GetString(TEXT("/Script/EngineSettings.GameMapsSettings"), Key, Value, GEngineIni);
-		TestEqual(FString::Printf(TEXT("%s is the course"), Key), FSoftObjectPath(Value), Course);
-	}
+
+	// GameDefaultMap is read from the unpackaged default, DefaultEngine.ini. Config/Windows overrides it to the packaged
+	// E1M01 for Windows builds, and that override also applies to the editor, so the effective value is not the default.
+	// FConfigFile::Read returns nothing; a missing file or key leaves the value empty and the course check below fails.
+	FConfigFile DefaultEngine;
+	DefaultEngine.Read(FPaths::ProjectConfigDir() / TEXT("DefaultEngine.ini"));
+	FString DefaultGameMap;
+	DefaultEngine.GetString(TEXT("/Script/EngineSettings.GameMapsSettings"), TEXT("GameDefaultMap"), DefaultGameMap);
+	TestEqual(TEXT("GameDefaultMap in DefaultEngine.ini is the course"), FSoftObjectPath(DefaultGameMap), Course);
+
+	// The editor still opens the course: its effective EditorStartupMap is checked as it is loaded.
+	FString EditorStartupMap;
+	GConfig->GetString(TEXT("/Script/EngineSettings.GameMapsSettings"), TEXT("EditorStartupMap"), EditorStartupMap, GEngineIni);
+	TestEqual(TEXT("EditorStartupMap is the course"), FSoftObjectPath(EditorStartupMap), Course);
 	return true;
 }
 
