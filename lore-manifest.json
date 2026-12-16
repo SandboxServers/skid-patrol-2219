@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "lore_revision": "0196cf7568d3e2a6fc0388b93fa32160da7777ea40c6927b17ce8175d4f2f72c",
+  "lore_revision": "21951310e2764cb5f0f6f13f834dd0af47daa267ba29d093040e8bc09c4afc1e",
   "assets": [
     {
       "path": "Content/Maps/Course/MI_Course_Bend.uasset",
@@ -34,8 +34,8 @@
     },
     {
       "path": "Content/Maps/L_Harborline_Course.umap",
-      "sha256": "c16ee916f858c2704c53b5a752d59eda92e2a2702a2d33d9ec6e1e3bb2456025",
-      "lore_revision": "0196cf7568d3e2a6fc0388b93fa32160da7777ea40c6927b17ce8175d4f2f72c"
+      "sha256": "23fa9a9c397f95fb538ff88934e843f219138590e3e8fdf39acbf9be132f337d",
+      "lore_revision": "21951310e2764cb5f0f6f13f834dd0af47daa267ba29d093040e8bc09c4afc1e"
     }
   ]
 }
