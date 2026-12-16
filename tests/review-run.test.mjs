@@ -211,3 +211,46 @@ test('cmdRun with the switch on and a boundary path changed since the record: th
   assert.equal(prompt.includes('section="previous-review"'), false);
   assert.equal(prompt.includes('section="changed-files"'), false);
 });
+
+// The audit sample through cmdRun (#165): --audit-rate decides review_audit for an incremental round.
+test('cmdRun with --audit-rate 1 and an incremental round: run.json has review_audit true', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const { run } = await runReview(gh, { incremental: true, 'audit-rate': '1' });
+  assert.equal(run.review_mode, 'incremental');
+  assert.equal(run.review_audit, true);
+});
+
+test('cmdRun with --audit-rate 0 and an incremental round: review_audit is false', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const { run } = await runReview(gh, { incremental: true, 'audit-rate': '0' });
+  assert.equal(run.review_mode, 'incremental');
+  assert.equal(run.review_audit, false);
+});
+
+test('cmdRun with an out-of-range --audit-rate falls back to the default rate (0): not audited', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const { run } = await runReview(gh, { incremental: true, 'audit-rate': '7' });
+  assert.equal(run.review_audit, false);
+});
+
+test('cmdRun with --audit-rate 1 is never audited for a full round or with the switch off', async () => {
+  const full = await runReview(reviewGh({ comments: [], files: CHANGED }), { incremental: true, 'audit-rate': '1' });
+  assert.equal(full.run.review_mode, 'full');
+  assert.notEqual(full.run.review_audit, true);
+  const off = await runReview(reviewGh({ comments: [recordRow(BASE)], files: CHANGED }), { incremental: false, 'audit-rate': '1' });
+  assert.equal(off.run.review_mode, 'full');
+  assert.notEqual(off.run.review_audit, true);
+});
+
+test('cmdRun with --audit-rate 1 is not audited when the reviewer asked for a full review (review.rerun)', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const dir = mkdtempSync(join(tmpdir(), 'review-run-'));
+  const out = join(dir, 'result.json');
+  const wake = { ...reviewWake, data: { full_review: true, reason: 'needs the caller' } };
+  await withEnv({ CLAUDE_BIN: claudeShim(dir), FACTORY_BOT_LOGIN: BOT, GH_TOKEN: 'test-token', GITHUB_API_URL: 'http://127.0.0.1:9', GITHUB_REPOSITORY: 'SandboxServers/skid-patrol-2219', GITHUB_RUN_ID: undefined, GITHUB_STEP_SUMMARY: undefined }, async () => {
+    await cmdRun({ wake, out, 'transcript-dir': join(dir, 'transcript'), incremental: true, 'audit-rate': '1' }, { gh }).catch(() => {});
+  });
+  const run = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8'));
+  assert.equal(run.review_mode, 'full');
+  assert.notEqual(run.review_audit, true);
+});

@@ -182,6 +182,20 @@ test('a run with no start comment gets a new comment on its subject, only when t
   assert.equal(done.gh.comments.filter((c) => !/skid-factory:scorecard/.test(c.body)).length, 0);
 });
 
+test('a quiet shadow audit that ends agent_failed posts no comment, patches none and sets no status; run.json and the ledger still record it', async () => {
+  const shadow = { agent: 'code-reviewer', hop: 2, round: 1, quiet: true, data: { audit: true }, subject: { type: 'pr', number: 180, headSha: 'a'.repeat(40) } };
+  const gh = fakeGh();
+  const r = await finalize({ wake: { ...shadow }, files: {}, gh });
+  assert.equal(r.outcome, 'agent_failed');
+  assert.equal(gh.comments.filter((c) => !/skid-factory:scorecard/.test(c.body)).length, 0, 'no comment is posted on the PR');
+  assert.equal(gh.statuses.length, 0, 'no status is set');
+  assert.equal(gh.calls.some((c) => /^PATCH /.test(c)), false, 'no comment is edited');
+  assert.equal(r.readOut('run.json').outcome, 'agent_failed', 'run.json records the outcome');
+  assert.equal(cards(gh).length, 1, 'the ledger still counts the run');
+  const ledger = parseLedger(cards(gh)[0].body);
+  assert.equal(ledger.runs.filter((x) => x.run_id === '777').length, 1);
+});
+
 test('a verify run that produced no result leaves an error status on its head, not a pending one', async () => {
   const wake = { agent: 'verify', hop: 4, round: 0, subject: { type: 'pr', number: 9, headSha: 'abc123' } };
   const r = await finalize({ wake, gh: fakeGh() });
