@@ -753,6 +753,19 @@ test('only Unreal or GPU work runs on the Windows box; pure code stays hosted', 
   }
 });
 
+test('factory.reconcile: a repair keeps an editor agent on the Windows lane even when the diff looks harness-only', () => {
+  const mk = (agent, headRef) => ({ open: true, halted: false, fork: false, headRef, headSha: 's7', agent });
+  const rec = (agent, files) => route('repository_dispatch', {
+    action: 'factory.reconcile', sender: bot,
+    client_payload: { subject: { type: 'pr', number: 7, headRef: 'factory/issue-7', headSha: 's7' }, wake: agent, hop: 2, round: 1 },
+  }, { env, pr: mk(agent, 'factory/issue-7'), files }).wake[0];
+  const harness = ['lore-manifest.json', 'docs/milestones/M1-perf.md'];
+  assert.equal(rec('content-builder', harness).agent, 'content-builder');
+  assert.equal(rec('content-builder', harness).lane, 'windows');
+  // control: a code implementer on the same diff is still moved to hosted
+  assert.equal(rec('cpp-implementer', harness).lane, 'hosted');
+});
+
 test('fix rounds: Haiku for the first four, Sonnet for the last three, then the chain halts', () => {
   const info = (agent) => ({ agent, open: true, halted: false, headRef: 'factory/issue-9', headSha: 's', fork: false });
   const fix = (round, agent = 'cpp-implementer') => route('repository_dispatch', { action: 'review.changes', sender: bot,
