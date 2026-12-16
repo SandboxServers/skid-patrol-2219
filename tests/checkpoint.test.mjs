@@ -118,3 +118,54 @@ test('outcome 3: edited brief, missing approval, failing integrity or bundle all
   assert.equal(restoreDecision({ manifest: { ...manifest, base: 'tampered' }, current }).action, 'refuse');
   assert.equal(restoreDecision({ manifest, current: { ...current, bundleOk: false } }).action, 'refuse');
 });
+
+import { mechanicalSummary } from '../factory/lib/checkpoint.mjs';
+
+test('shouldPreserve: every implementer, committed-only, dirty-only and both; never when clean', () => {
+  for (const agent of ['cpp-implementer', 'content-builder', 'story-writer']) {
+    assert.equal(shouldPreserve(agent, { commitsAhead: 1, dirty: false }), true, `${agent} committed-only`);
+    assert.equal(shouldPreserve(agent, { commitsAhead: 0, dirty: true }), true, `${agent} dirty-only`);
+    assert.equal(shouldPreserve(agent, { commitsAhead: 2, dirty: true }), true, `${agent} both`);
+    assert.equal(shouldPreserve(agent, { commitsAhead: 0, dirty: false }), false, `${agent} clean`);
+  }
+  assert.equal(shouldPreserve('cpp-implementer'), false, 'no context means no changes');
+  assert.equal(shouldPreserve('cpp-implementer', { dirty: 'yes' }), false, 'dirty must be exactly true');
+});
+
+test('outcome 2: a withdrawn amendment restores as a starting point; a plan edit refuses', () => {
+  const { manifest, current } = fixture({ amend: [], changedAmendments: ['7000:ccc'], changedByTriagePlus: true });
+  assert.equal(restoreDecision({ manifest, current }).action, 'restore-start');
+  assert.equal(restoreDecision(fixture({ planSha: 'other' })).action, 'refuse');
+});
+
+test('outcome 2: a differing amendment set with no changed id listed is refused', () => {
+  const { manifest, current } = fixture({ amend: ['7000:ccc', '9:x'], changedAmendments: [], changedByTriagePlus: true });
+  const d = restoreDecision({ manifest, current });
+  assert.equal(d.action, 'refuse');
+  assert.match(d.reason, /no changed amendment/);
+});
+
+test('amendment order does not make the pin look changed', () => {
+  const manifest = sealManifest({ pin: { brief: 'a', plan: 'b', amend: ['2:y', '1:x'] } });
+  const current = { specApproved: true, briefSha: 'a', planSha: 'b', amend: ['1:x', '2:y'], bundleOk: true };
+  assert.equal(restoreDecision({ manifest, current }).action, 'resume');
+});
+
+test('refusals: missing current state and no current approval both refuse', () => {
+  const { manifest } = fixture();
+  assert.equal(restoreDecision({ manifest, current: null }).action, 'refuse');
+  assert.equal(restoreDecision({ manifest: null, current: {} }).action, 'refuse');
+});
+
+test('mechanical summary says the agent gave no result and names the outcome', () => {
+  const s = mechanicalSummary('cpp-implementer', 'budget_exhausted');
+  assert.match(s, /gave no structured result/);
+  assert.match(s, /budget_exhausted/);
+});
+
+test('secret scan: slack and fine-grained tokens; short lookalikes pass', () => {
+  assert.deepEqual(scanSecrets('xoxb-1234567890-abcdef'), ['slack token']);
+  assert.deepEqual(scanSecrets('github_pat_' + 'A1_'.repeat(25)), ['github fine-grained token']);
+  assert.deepEqual(scanSecrets('ghp_short'), []);
+  assert.deepEqual(scanSecrets(null), []);
+});
