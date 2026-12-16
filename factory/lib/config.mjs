@@ -30,6 +30,8 @@ export const LABELS = {
   nits: 'factory:nits',
   // Set while a PR waits on something a human or Lore must supply (see dependency.mjs). Integrated Unreal checks are held.
   awaitingLore: 'awaiting:lore',
+  // Set on a parent issue once its work packages became sub-issues (decompose.mjs). A tracker: it closes with its children.
+  decomposed: 'factory:decomposed',
 };
 
 export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];
@@ -184,3 +186,23 @@ export const REVIEW_BOUNDARY_PATHS = [
 ];
 /** Caps on the incremental prompt (#122 table): previous comments, characters per comment, carried rules, failing test names. */
 export const INCREMENTAL_LIMITS = { previousComments: 30, commentChars: 1500, contractRules: 40, failingTests: 40 };
+
+// Decomposition of oversized work (#92, docs/factory.md#decomposition). The architect sizes its plan; these numbers
+// decide when a plan must split and what a package may cost. Starting values, not calibrated against run.json.
+export const DECOMPOSITION = {
+  /** An estimate above this must set decomposition_required (about two thirds of cpp-implementer's maxTurns of 120). */
+  decomposeAboveTurns: 80,
+  /** Each package must fit one agent run with headroom. */
+  packageMaxTurns: 60,
+  /** Package counts when a decomposition is required (the schema cap). */
+  minPackages: 2,
+  maxPackages: 8,
+  /** Field limits the validator enforces on top of the schema (the schema carries the same numbers for the agent). */
+  titleMax: 100,
+  scopeMax: 1500,
+  acceptanceMax: 8,
+  acceptanceLineMax: 300,
+  rationaleMax: 500,
+  /** Children created per approval (the schema cap, so a bad plan cannot flood the tracker). */
+  childrenPerApproval: 8,
+};

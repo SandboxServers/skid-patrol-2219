@@ -9,6 +9,7 @@ import { mergeOnlyVerdict } from './merge-only.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
 import { waitingText } from './dependency.mjs';
+import { packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -325,6 +326,7 @@ function readyOffFor(event, payload) {
 
 function routeWake(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
+  const bot = factoryBotLogin(env);
   const sender = classifySender(payload.sender, env);
   // The tracking issue holds the reconcile summary; its edits and comments must never wake an agent or loop.
   const tracking = Number(env.FACTORY_RECONCILE_ISSUE);
@@ -343,6 +345,9 @@ function routeWake(event, payload, ctx = {}) {
     if (labels.includes(LABELS.nits)) return { wake: [], ignore: 'the bulk-fix nits issue is not triaged' };
     const subject = { type: 'issue', number: issue.number };
 
+    // A sub-issue made by the decompose step (#92) is planned already: triage and spec-writer never run over it.
+    // Only the factory's bot can make a package: a human who pastes the marker text gets triage like any issue.
+    if (payload.action === 'opened' && packageMarkerOf(issue.body, issue.user?.login, bot)) return { wake: [], ignore: 'a work package from a decomposed plan is planned by its parent' };
     if (payload.action === 'opened') return { wake: [wake('triage', subject)] };
     if (payload.action !== 'labeled') return { wake: [], ignore: `issues.${payload.action} wakes no one` };
 
@@ -359,6 +364,27 @@ function routeWake(event, payload, ctx = {}) {
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
       if (ctx.amend?.overLimit) return refuse(ctx.amend.overLimit);
+      // A work package waits for every blocker it was given (#92). The notice names the open ones, so a human sees the order.
+      const pkg = packageMarkerOf(issue.body, issue.user?.login, bot);
+      if (pkg) {
+        if (ctx.blockers?.error) return { wake: [], ignore: `could not read the blockers of #${issue.number}`, notice: `Not started: could not read the blockers of this work package (${ctx.blockers.error}). Re-add \`${LABELS.specApproved}\` to retry.` };
+        if (ctx.blockers === undefined) return { wake: [], ignore: 'blockers not read', notice: `Not started: could not read the blockers of this work package. Re-add \`${LABELS.specApproved}\` to retry.` };
+        if (ctx.blockers.open?.length) {
+          const list = ctx.blockers.open.map((b) => `#${b}`).join(', ');
+          return { wake: [], ignore: `blocked by ${list} (open)`, notice: `Not started: blocked by ${list} (open). Re-add \`${LABELS.specApproved}\` when ${ctx.blockers.open.length > 1 ? 'they merge' : 'it merges'}.` };
+        }
+      }
+      // A parent whose plan is decomposed (#92) gets sub-issues, not an implementer. The pinned plan's hidden block decides; it is re-validated here.
+      // The block must come from the factory's bot: a plan comment a human wrote (or a forged block) is refused, not read.
+      const planBlock = planBlockOf(ctx.spec.plan, bot);
+      if (planBlock.error) return refuse(planBlock.error);
+      const sized = planBlock.block;
+      if (sized?.execution) {
+        const check = validatePlan(sized.execution, sized.work_packages);
+        if (check.decomposed && pkg) return refuse('a work package cannot be decomposed again (nested decomposition is out of scope; a human re-plans it)');
+        if (check.decomposed && !check.ok) return refuse(`the decomposition is invalid (${check.failures.map((f) => `${f.rule}: ${f.message}`).join('; ')})`);
+        if (check.decomposed) return { wake: [], decompose: { issue: issue.number, count: check.order.length }, ignore: `decomposed into ${check.order.length} work packages` };
+      }
       const implementer = IMPLEMENTER_FOR[kinds[0]];
       // A factory-tooling issue touches no game code, so it stays off the Windows box. The label is advisory:
       // agents can write area: labels and approval does not pin them. If the implementer edits Source/ on this lane,
