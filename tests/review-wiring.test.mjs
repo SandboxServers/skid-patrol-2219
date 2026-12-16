@@ -1,12 +1,16 @@
-// Incremental review, part 2a-i (#122): the GitHub reads, the record write and the prompt argument.
+// Incremental review, parts 2a-i and 2a-ii (#122): the GitHub reads, the record write and the prompt argument.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
-  failingChecks, isAncestor, prComments, prPatches, reviewRecordEffects, reviewRoundContext,
+  failingChecks, isAncestor, prComments, prPatches, reviewRecordEffects, reviewRecordWrite, reviewRoundContext, reviewRoundPlan,
 } from '../factory/lib/review-wiring.mjs';
-import { buildRecord, pinHashes, readRecord } from '../factory/lib/review-round.mjs';
+import { areasOf, buildRecord, pinHashes, readRecord } from '../factory/lib/review-round.mjs';
 import { buildPrompt } from '../factory/lib/prompts.mjs';
+import { storeRoundRecord } from '../factory/cli.mjs';
 
 const BOT = 'skid-factory[bot]';
 const PR = 122;
@@ -214,15 +218,41 @@ test('a record written by reviewRecordEffects reads back', () => {
 
 // ---------- reads ----------
 
+/** The two check reads for a head: the legacy commit statuses and the check runs. Spread into a fake gh's routes. */
+const checks = (statuses = [], runs = []) => ({
+  'req:GET:/status': { total_count: statuses.length, statuses },
+  'req:GET:/check-runs': { total_count: runs.length, check_runs: runs },
+});
+
 test('prComments, prPatches and failingChecks shape GitHub data', async () => {
   const gh = fakeGh({
     'paged:/issues/122/comments': [{ id: 5, user: { login: BOT }, body: 'hi' }],
     'paged:/pulls/122/files': [{ filename: 'a.mjs', status: 'added', sha: 's', patch: '@@' }],
-    'req:GET:/commits/': { statuses: [{ context: 'ci/a', state: 'failure' }, { context: 'ci/b', state: 'success' }, { context: 'ci/c', state: 'error' }] },
+    ...checks([{ context: 'ci/a', state: 'failure' }, { context: 'ci/b', state: 'success' }, { context: 'ci/c', state: 'error' }]),
   });
   assert.deepEqual(await prComments(gh, PR), [{ id: 5, author: BOT, body: 'hi' }]);
   assert.deepEqual(await prPatches(gh, PR), [{ path: 'a.mjs', status: 'added', sha: 's', patch: '@@' }]);
   assert.deepEqual(await failingChecks(gh, HEAD_B), ['ci/a', 'ci/c']);
+});
+
+test('failingChecks reads check runs too: a completed run that did not pass fails, an in-progress one does not', async () => {
+  const runs = [
+    { name: 'SkidPatrol.Skid tests', status: 'completed', conclusion: 'failure' },
+    { name: 'build', status: 'completed', conclusion: 'success' },
+    { name: 'lint', status: 'completed', conclusion: 'cancelled' },
+    { name: 'docs', status: 'in_progress', conclusion: null },
+    { name: 'optional', status: 'completed', conclusion: 'skipped' },
+  ];
+  const gh = fakeGh(checks([], runs));
+  assert.deepEqual(await failingChecks(gh, HEAD_B), ['SkidPatrol.Skid tests', 'lint']);
+  assert.ok(gh.calls.some((c) => /\/commits\/.+\/check-runs\?per_page=100$/.test(c)), 'the check runs are asked for');
+});
+
+test('failingChecks throws when GitHub truncates either list, so the round is full rather than blind', async () => {
+  const truncatedRuns = fakeGh({ 'req:GET:/status': { total_count: 0, statuses: [] }, 'req:GET:/check-runs': { total_count: 2, check_runs: [{ name: 'a', status: 'completed', conclusion: 'success' }] } });
+  await assert.rejects(failingChecks(truncatedRuns, HEAD_B), /check runs truncated/);
+  const truncatedStatuses = fakeGh({ 'req:GET:/status': { total_count: 3, statuses: [] }, 'req:GET:/check-runs': { total_count: 0, check_runs: [] } });
+  await assert.rejects(failingChecks(truncatedStatuses, HEAD_B), /commit statuses truncated/);
 });
 
 // ---------- the prompt argument ----------
@@ -249,4 +279,231 @@ test('buildPrompt puts the incremental package after the threads and before the 
   const pkg = '<ctx-abc123def456 section="previous-review">\nVerdict: pass\n</ctx-abc123def456>';
   const withPkg = buildPrompt('code-reviewer', { subject: subj, hop: 2, event: 'review.requested', data: {}, nonce: 'abc123def456', threads, incremental: pkg });
   assert.equal(withPkg, base.replace('\n\nFinish by returning', `\n\n${pkg}\n\nFinish by returning`));
+});
+
+// ---------- the run side: reviewRoundPlan (2a-ii) ----------
+
+const CHECKS_OK = checks([{ context: 'factory tests', state: 'success' }]);
+const CHECKS_RED = checks([{ context: 'SkidPatrol.Skid tests', state: 'failure' }, { context: 'lint', state: 'success' }]);
+const planOn = (gh, extra = {}) => reviewRoundPlan({ gh, pr: PR, head: HEAD_B, pins: PINS, bot: BOT, enabled: true, nonce: 'abc123def456', ...extra });
+const DOC_CHANGE = [BASE[0], file('docs/factory.md', '+new line', '+another line', '+and one more'), BASE[2]];
+
+test('reviewRoundPlan, switch off: no GitHub call, no package, no review fields', async () => {
+  const gh = fakeGh({});
+  const p = await reviewRoundPlan({ gh, pr: PR, head: HEAD_B, pins: PINS, bot: BOT, enabled: false });
+  assert.equal(gh.calls.length, 0);
+  assert.equal(p.incremental, undefined);
+  assert.equal(p.review, null);
+});
+
+test('reviewRoundPlan, switch on and incremental: the package carries the previous review, the changed files, the failing checks and the open threads', async () => {
+  const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'changes', summary: 'the lint step is wrong', contract: [{ rule: 'the brief rule', source: 'brief', carried: false }], comments: [{ path: 'factory/lib/a.mjs', line: 4, severity: 'blocking', body: 'off by one', thread: 'T9' }], files: BASE, pins: pinHashes(PINS), at: AT });
+  const threads = {
+    repository: { pullRequest: { reviewThreads: { nodes: [
+      { id: 'T9', isResolved: false, isOutdated: false, path: 'factory/lib/a.mjs', line: 4, comments: { nodes: [{ databaseId: 1, author: { login: BOT }, body: 'off by one\n\n<sub>Found by: code-reviewer</sub>' }] } },
+      { id: 'T8', isResolved: true, isOutdated: false, path: 'factory/lib/a.mjs', line: 9, comments: { nodes: [{ databaseId: 2, author: { login: BOT }, body: 'closed one\n\n<sub>Found by: code-reviewer</sub>' }] } },
+      { id: 'T7', isResolved: false, isOutdated: false, path: 'factory/lib/b.mjs', line: 2, comments: { nodes: [{ databaseId: 3, author: { login: 'someone' }, body: 'human nit on the helper' }] } },
+      { id: 'T6', isResolved: false, isOutdated: false, path: 'docs/factory.md', line: 1, comments: { nodes: [{ databaseId: 4, author: { login: BOT }, body: '**Too close to:** an existing scene\n\nWrite it fresh.' }] } },
+    ], pageInfo: { hasNextPage: false } } } },
+  };
+  const gh = ghWithRecord({ files: DOC_CHANGE, comments: [{ id: 1, author: BOT, body: prev.marker }], ...CHECKS_RED, 'gql:122': threads });
+  const p = await planOn(gh);
+  assert.ok(p.incremental, 'an incremental package');
+  assert.equal(p.review.review_mode, 'incremental');
+  assert.deepEqual(p.review.review_triggers, []);
+  assert.deepEqual(p.review.review_changed, ['docs/factory.md']);
+  assert.equal(p.review.review_audit, false);
+  const t = p.incremental;
+  assert.match(t, /<ctx-abc123def456 section="previous-review">\nVerdict: changes\nthe lint step is wrong/);
+  assert.match(t, /- \[blocking\] factory\/lib\/a\.mjs:4 \(thread T9\) off by one/);
+  assert.match(t, /section="carried-contract">\n- the brief rule \(source: brief\)/);
+  assert.match(t, /section="requirements">\nThe pinned brief, plan and amendments are unchanged/);
+  assert.match(t, /section="failing-tests">\n- SkidPatrol\.Skid tests/);
+  assert.doesNotMatch(t.match(/section="failing-tests">[\s\S]*?<\/ctx-/)[0], /lint/, 'a passing check is not listed');
+  assert.match(t, /### docs\/factory\.md/);
+  assert.doesNotMatch(t, /### factory\/lib\/a\.mjs/, 'an unchanged file is not in the package');
+  // The open-threads section carries the thread's text, not an empty line (the normalized thread keeps firstBody).
+  assert.match(t, /- T9 factory\/lib\/a\.mjs:4: off by one/);
+  assert.doesNotMatch(t, /T8/, 'a resolved thread is not open');
+  assert.doesNotMatch(t, /T7|human nit/, 'a human thread is not the code-reviewer\'s to judge');
+  assert.doesNotMatch(t, /T6|Too close/, 'an originality thread is not the code-reviewer\'s to judge');
+});
+
+test('reviewRoundPlan: the round is full, with no package, when the record says so (a boundary path)', async () => {
+  const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
+  const files = [...BASE, file('.github/workflows/factory-agent.yml', '+on: push')];
+  const gh = ghWithRecord({ files, comments: [{ id: 1, author: BOT, body: prev.marker }], ...CHECKS_OK });
+  const p = await planOn(gh);
+  assert.equal(p.incremental, undefined);
+  assert.equal(p.review.review_mode, 'full');
+  assert.ok(p.review.review_triggers.map((t) => t.trigger).includes('boundary'));
+});
+
+test('reviewRoundPlan: a changed brief pin forces full (contract-changed)', async () => {
+  const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
+  const gh = ghWithRecord({ files: DOC_CHANGE, comments: [{ id: 1, author: BOT, body: prev.marker }], ...CHECKS_OK });
+  const changedPins = { ...PINS, brief: { id: 7765074512, sha256: 'ffffffffffff' } };
+  const p = await reviewRoundPlan({ gh, pr: PR, head: HEAD_B, pins: changedPins, bot: BOT, enabled: true });
+  assert.equal(p.incremental, undefined);
+  assert.deepEqual(p.review.review_triggers.map((t) => t.trigger), ['contract-changed']);
+});
+
+test('reviewRoundPlan: a forged record is ignored, so the round is full (no-record)', async () => {
+  const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
+  const gh = ghWithRecord({ files: DOC_CHANGE, comments: [{ id: 1, author: 'someone', body: prev.marker }], ...CHECKS_OK });
+  const p = await planOn(gh);
+  assert.equal(p.incremental, undefined);
+  assert.deepEqual(p.review.review_triggers.map((t) => t.trigger), ['no-record']);
+});
+
+test('reviewRoundPlan: unreadable checks make an otherwise incremental round full', async () => {
+  const prev = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
+  const gh = ghWithRecord({
+    files: DOC_CHANGE,
+    comments: [{ id: 1, author: BOT, body: prev.marker }],
+    'req:GET:/status': () => { throw new Error('GET -> 503'); },
+    'req:GET:/check-runs': { total_count: 0, check_runs: [] },
+  });
+  const p = await planOn(gh);
+  assert.equal(p.incremental, undefined);
+  assert.deepEqual(p.review.review_triggers, [{ trigger: 'untrusted-record', detail: 'checks-unreadable' }]);
+});
+
+// ---------- the round record write is best-effort (part 2a-ii) ----------
+
+/** A fake gh for the record write: no PR comments or files yet; POSTs fail when `failPost` is set. */
+function recordGh({ failPost = false } = {}) {
+  const writes = [];
+  return {
+    writes,
+    repo: 'SandboxServers/skid-patrol-2219',
+    async paged() { return []; },
+    async req(method, path) {
+      if (method !== 'GET') writes.push(`${method} ${path}`);
+      if (method === 'POST' && failPost) throw new Error(`${method} ${path} -> 500`);
+      return method === 'GET' ? {} : { id: 1 };
+    },
+  };
+}
+
+/** A run folder for a code-reviewer apply: run.json (optionally incremental) and nothing else. */
+function reviewRunDir(run = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'round-record-'));
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({ agent: 'code-reviewer', ...run }));
+  return dir;
+}
+const reviewWake = { agent: 'code-reviewer', subject: { type: 'pr', number: PR, headSha: HEAD_B } };
+const passResult = { verdict: 'pass', summary_markdown: 'looks right', contract: [], comments: [] };
+
+async function quietErrors(fn) {
+  const err = console.error;
+  const logged = [];
+  console.error = (m) => logged.push(String(m));
+  try { return { value: await fn(), logged }; } finally { console.error = err; }
+}
+
+test('a full review writes its round record after its effects', async () => {
+  const gh = recordGh();
+  const { value } = await quietErrors(() => storeRoundRecord({ gh, agent: 'code-reviewer', w: reviewWake, result: passResult, outDir: reviewRunDir() }));
+  assert.equal(value, true);
+  assert.deepEqual(gh.writes, ['POST /repos/{repo}/issues/122/comments']);
+});
+
+test('a failed record write is logged and does not throw, so the apply carries on', async () => {
+  const gh = recordGh({ failPost: true });
+  const { value, logged } = await quietErrors(() => storeRoundRecord({ gh, agent: 'code-reviewer', w: reviewWake, result: passResult, outDir: reviewRunDir() }));
+  assert.equal(value, false);
+  assert.ok(logged.some((m) => /round record not written: POST .* -> 500/.test(m)), `logged: ${logged}`);
+});
+
+test('an incremental round writes no record and makes no write', async () => {
+  const gh = recordGh();
+  const { value } = await quietErrors(() => storeRoundRecord({ gh, agent: 'code-reviewer', w: reviewWake, result: passResult, outDir: reviewRunDir({ review_mode: 'incremental' }) }));
+  assert.equal(value, false);
+  assert.deepEqual(gh.writes, []);
+});
+
+// ---------- the apply side: reviewRecordWrite (2a-ii) ----------
+
+const REVIEW = { verdict: 'pass', summary_markdown: 'looks right', contract: [{ rule: 'the brief rule', source: 'brief', carried: false }], comments: [] };
+const writeOpts = (gh, extra = {}) => ({ gh, pr: PR, head: HEAD_B, pins: PINS, bot: BOT, result: REVIEW, at: AT, ...extra });
+const markerOf = (body) => body.match(/data=([A-Za-z0-9_-]+)/) && body.slice(body.indexOf('<!--'));
+
+test('reviewRecordWrite: no record comment yet, so it posts one that reads back as a full record at the reviewed head', async () => {
+  const gh = fakeGh({ 'paged:/issues/122/comments': [], 'paged:/pulls/122/files': BASE.map((f) => ({ filename: f.path, status: f.status, sha: f.sha, patch: f.patch })) });
+  const fx = await reviewRecordWrite(writeOpts(gh));
+  assert.equal(fx.length, 1);
+  assert.equal(fx[0].op, 'comment');
+  assert.equal(fx[0].issue, PR);
+  assert.ok(fx[0].body.startsWith('Review-round record: verdict pass'));
+  const back = readRecord({ comments: [{ id: 1, author: BOT, body: fx[0].body }], bot: BOT, pr: PR });
+  assert.equal(back.status, 'ok');
+  assert.equal(back.record.mode, 'full');
+  assert.equal(back.record.head, HEAD_B);
+  assert.equal(back.record.verdict, 'pass');
+  assert.deepEqual(back.record.contract.map((c) => c.rule), ['the brief rule']);
+  assert.deepEqual(back.record.pins, pinHashes(PINS));
+});
+
+test('reviewRecordWrite: an existing bot record is edited in place, never duplicated', async () => {
+  const old = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'changes', files: BASE, pins: pinHashes(PINS), at: AT });
+  const gh = ghWithRecord({ comments: [{ id: 41, author: BOT, body: old.marker }] });
+  const fx = await reviewRecordWrite(writeOpts(gh));
+  assert.equal(fx.length, 1);
+  assert.equal(fx[0].op, 'updateComment');
+  assert.equal(fx[0].id, 41);
+  const back = readRecord({ comments: [{ id: 41, author: BOT, body: fx[0].body }], bot: BOT, pr: PR });
+  assert.equal(back.record.head, HEAD_B, 'the new record replaces the old one');
+});
+
+test('reviewRecordWrite: the areas seen so far carry over from the previous valid record', async () => {
+  const docsOnly = [file('docs/factory.md', '+new line')];
+  const codeOnly = [file('factory/lib/a.mjs', '+const x = 1;')];
+  const old = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: docsOnly, pins: pinHashes(PINS), at: AT });
+  const gh = ghWithRecord({
+    files: codeOnly,
+    comments: [{ id: 41, author: BOT, body: old.marker }],
+  });
+  const fx = await reviewRecordWrite(writeOpts(gh));
+  const back = readRecord({ comments: [{ id: 41, author: BOT, body: fx[0].body }], bot: BOT, pr: PR });
+  assert.deepEqual(back.record.areas, areasOf(['docs/factory.md', 'factory/lib/a.mjs']).sort());
+});
+
+test('reviewRecordWrite: unreadable comments post an invalid marker, which the next round reads as untrusted', async () => {
+  const gh = fakeGh({ 'paged:/issues/122/comments': () => { throw new Error('GET -> 503'); }, 'paged:/pulls/122/files': [] });
+  const fx = await reviewRecordWrite(writeOpts(gh));
+  assert.equal(fx.length, 1);
+  assert.equal(fx[0].op, 'comment');
+  assert.ok(fx[0].body.includes('not stored: the PR comments could not be read'));
+  const next = readRecord({ comments: [{ id: 1, author: BOT, body: fx[0].body }], bot: BOT, pr: PR });
+  assert.deepEqual(next, { status: 'untrusted', reason: 'bad-record' });
+});
+
+test('reviewRecordWrite: unreadable files edit the existing record into an invalid one, so the next round is full', async () => {
+  const old = buildRecord({ pr: PR, head: HEAD_A, mode: 'full', verdict: 'pass', files: BASE, pins: pinHashes(PINS), at: AT });
+  const gh = ghWithRecord({
+    comments: [{ id: 41, author: BOT, body: old.marker }],
+    'paged:/pulls/122/files': () => { throw new Error('GET -> 502'); },
+  });
+  const fx = await reviewRecordWrite(writeOpts(gh));
+  assert.equal(fx[0].op, 'updateComment');
+  assert.equal(fx[0].id, 41);
+  assert.ok(fx[0].body.includes('not stored: the PR files could not be read'));
+  const next = readRecord({ comments: [{ id: 41, author: BOT, body: fx[0].body }], bot: BOT, pr: PR });
+  assert.equal(next.status, 'untrusted');
+});
+
+test('reviewRecordWrite: a record over RECORD_MAX_CHARS says so and writes the invalid marker', async () => {
+  const many = Array.from({ length: 220 }, (_, i) => ({ filename: `factory/${'deep/'.repeat(30)}file-${i}.mjs`, status: 'added', sha: 'f'.repeat(40), patch: '+x' }));
+  const gh = fakeGh({ 'paged:/issues/122/comments': [], 'paged:/pulls/122/files': many });
+  const fx = await reviewRecordWrite(writeOpts(gh));
+  assert.ok(fx[0].body.includes('not stored: it is over 50000 characters'), fx[0].body.slice(0, 200));
+  assert.equal(readRecord({ comments: [{ id: 1, author: BOT, body: fx[0].body }], bot: BOT, pr: PR }).status, 'untrusted');
+});
+
+test('reviewRecordWrite: a result the record cannot hold says why, and the next round is full', async () => {
+  const gh = fakeGh({ 'paged:/issues/122/comments': [], 'paged:/pulls/122/files': [] });
+  const fx = await reviewRecordWrite(writeOpts(gh, { result: { ...REVIEW, verdict: 'maybe' } }));
+  assert.match(fx[0].body, /not stored: it could not be built \(/);
+  assert.equal(readRecord({ comments: [{ id: 1, author: BOT, body: fx[0].body }], bot: BOT, pr: PR }).status, 'untrusted');
 });

@@ -39,7 +39,7 @@ import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS, INCREMENTAL_REVIEW_ENABLED } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
@@ -49,6 +49,7 @@ import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended 
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
+import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
@@ -636,9 +637,12 @@ export async function cmdRun(a, { gh: given } = {}) {
   // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
   // apply adds what the change touched.
   let work = null;
+  // The review round's fields (review_mode, triggers, changed paths, audit), set once a code-reviewer round is planned.
+  let roundFields = null;
   const record = (outcome, modelCalls, stdout) => {
     const t = { ...telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) }), queued_s: queued };
     if (work) t.work = work;
+    if (roundFields) Object.assign(t, roundFields);
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
     summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
   };
@@ -757,7 +761,20 @@ export async function cmdRun(a, { gh: given } = {}) {
   // Reviewers and the test-engineer are told a known external wait (and not to report it as a defect).
   const dependency = (agent === 'code-reviewer' || agent === 'test-engineer') && gh && w.subject?.number
     ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency });
+  // Incremental review (#122), behind INCREMENTAL_REVIEW_ENABLED (`--incremental` overrides it). A later code-reviewer
+  // round gets the prior findings and the changed files. With the switch off this makes no GitHub call and the prompt is unchanged.
+  let incremental;
+  if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
+    const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
+    try {
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn });
+      incremental = plan.incremental;
+      roundFields = plan.review;
+    } catch (e) {
+      console.error(`incremental review: this round runs in full; the plan could not be made: ${e.message}`);
+    }
+  }
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -969,6 +986,40 @@ function mergeRunJson(outDir, fields) {
 }
 
 /**
+ * The round record a full code-reviewer review leaves on its PR (#122). An incremental round does not rewrite it: the
+ * record stays the last full review's. Returns no effects for other agents, other subjects and an incremental round.
+ */
+export async function roundRecordEffects({ gh, agent, w, result, outDir }) {
+  if (agent !== 'code-reviewer' || w.subject?.type !== 'pr' || !w.subject.number || !w.subject.headSha) return [];
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode === 'incremental') return [];
+  return reviewRecordWrite({
+    gh,
+    pr: w.subject.number,
+    head: w.subject.headSha,
+    pins: readIfExists(join(outDir, 'pins.json')) ?? {},
+    result,
+  });
+}
+
+/**
+ * Writes the round record after the review's own effects have landed. Best-effort: a failed write is logged and the
+ * apply carries on, so thread events, verify and the summary still run. The next round then reads the older record,
+ * which at worst asks for a full review. Returns whether a record was written.
+ */
+export async function storeRoundRecord({ gh, agent, w, result, outDir }) {
+  try {
+    const effects = await roundRecordEffects({ gh, agent, w, result, outDir });
+    if (!effects.length) return false;
+    await execute(gh, effects);
+    return true;
+  } catch (e) {
+    console.error(`round record not written: ${e.message}`);
+    return false;
+  }
+}
+
+/**
  * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
  * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
  */
@@ -1089,8 +1140,11 @@ export async function cmdApply(a, { gh: given } = {}) {
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
+  // The round record goes after the review's own effects and is read back by the next round, never by this one.
+  // It is not behind the incremental switch: a full review always leaves one (#122 amendment 7767434209).
+  const recorded = await storeRoundRecord({ gh, agent, w, result, outDir });
   if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
-  summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
+  summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
   const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
