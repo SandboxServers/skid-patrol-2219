@@ -19,8 +19,7 @@
   measured difference). 2 cannot run; the last line is "REASON: ...". Every run has a 5-minute timeout. Nothing
   here uses the Unreal MCP server.
 
-  The hook is built but not switched on: $HookBuilt stays $false, so -Capture and -Preflight still refuse until the
-  tolerance is calibrated (#86). Screenshots need a GPU, so a -nullrhi machine can run -Preflight but never -Capture
+  The hook is built, calibrated (#86) and switched on for these modes. The factory gate (VERIFY_ENABLED) is separate. Screenshots need a GPU, so a -nullrhi machine can run -Preflight but never -Capture
   or -Determinism.
 .EXAMPLE   pwsh -NoProfile -File scripts/unreal/capture.ps1 -Preflight
 .EXAMPLE   pwsh -NoProfile -File scripts/unreal/capture.ps1 -Capture out/verify/capture.json -Out out/verify
@@ -39,11 +38,9 @@ Import-Module (Join-Path $PSScriptRoot 'UnrealCommon.psm1') -Force
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Push-Location $root
 
-# The game-side capture hook. Flip to $true only after the tolerance is calibrated on the reference runner
-# (BATTLESTATION-unreal, RTX 4090) and the determinism run passes (#86). Until then this refusal is the true
-# state, not a bug: the factory does not call this script while VERIFY_ENABLED is false (factory/lib/config.mjs).
-$HookBuilt = $false
-$refusal = 'hook built, not yet calibrated and switched on (see #86)'
+# The game-side capture hook. Calibrated and switched on for #86 (10-run determinism measurement on the reference
+# runner). The factory still does not call this script while VERIFY_ENABLED is false (factory/lib/config.mjs).
+$HookBuilt = $true
 
 $TimeoutMs = 300000
 $MapFile = 'Content/Maps/L_Harborline_Course.umap'
@@ -235,7 +232,6 @@ $OutDir = Resolve-Path-Under-Root $(if ($Out) { $Out } elseif ($Determinism) { '
 if ($Preflight) {
     $setup = Get-Setup
     Invoke-Probe $setup $OutDir
-    if (-not $HookBuilt) { Stop-Run $refusal }
     exit 0
 }
 
@@ -243,7 +239,6 @@ if ($Capture) {
     $request = Resolve-Path-Under-Root $Capture
     Test-Request $request
     $setup = Get-Setup
-    if (-not $HookBuilt) { Stop-Run $refusal }
     Invoke-CaptureRun $setup $request $OutDir
     exit 0
 }

@@ -148,8 +148,9 @@ test('compareShots: a PNG that cannot be decoded fails with a reason', () => {
   assert.match(r.reason, /cannot decode/);
 });
 
-test('TOLERANCE is provisional and uncalibrated until the calibration run sets it', () => {
-  assert.equal(TOLERANCE.calibrated, false);
+test('TOLERANCE is calibrated (#86) and was not widened past the provisional floor', () => {
+  assert.equal(TOLERANCE.calibrated, true);
+  assert.ok(TOLERANCE.mean <= 2 / 255 && TOLERANCE.frac <= 0.005);
 });
 
 // ---- PNG codec ----------------------------------------------------------
@@ -321,10 +322,10 @@ test('calibrate: needs at least two runs', () => {
 
 // ---- the gate stays closed ----------------------------------------------
 
-test('the verify gate stays off and the capture driver is still a stub', () => {
+test('the verify gate stays off while the capture driver is switched on', () => {
   assert.equal(VERIFY_ENABLED, false);
   const ps1 = readFileSync(join(ROOT, 'scripts', 'unreal', 'capture.ps1'), 'utf8');
-  assert.match(ps1, /^\$HookBuilt = \$false$/m);
+  assert.match(ps1, /^\$HookBuilt = \$true$/m);
 });
 
 // ---- CLI subcommands ----------------------------------------------------

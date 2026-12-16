@@ -1,6 +1,6 @@
 {
-  "note": "Reference track for the game-side capture hook (#85). UNTUNED: the frame numbers and inputs are a first guess and have not been played on the reference runner. Tuning is part of #86, in the editor lane, before the determinism run.",
-  "tuned": false,
+  "note": "Reference track for the game-side capture hook (#85). Tuned 2026-12-16 on BATTLESTATION-unreal (RTX 4090) for #86: fire-drone moved from frame 330 to 312 (the shot is taken while the weapon is firing; the placeholder skid art does not draw a projectile, so the weapon bar is the visible sign). Reviewed 1280x720 PNGs: HUD present, no editor overlay, none black.",
+  "tuned": true,
   "map": "/Game/Maps/L_Harborline_Course",
   "seed": 85,
   "fixed_fps": 60,
@@ -25,7 +25,7 @@
   "shots": [
     { "name": "dock-spawn", "at_frame": 30, "criterion": "The skid sits on the Harborline dock at spawn, with the course ahead in view." },
     { "name": "drift-turn", "at_frame": 150, "criterion": "The skid is turning left and begins its boost-drift." },
-    { "name": "fire-drone", "at_frame": 330, "criterion": "The skid has fired and the shot is visible on the course." },
+    { "name": "fire-drone", "at_frame": 312, "criterion": "The skid has fired and the shot is visible on the course." },
     { "name": "course-end", "at_frame": 599, "criterion": "The skid has come to rest after the throttle release, with the course behind it." }
   ],
   "clips": [

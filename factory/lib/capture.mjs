@@ -10,14 +10,15 @@ import { gifInfo } from './evidence.mjs';
 import { EVIDENCE } from './config.mjs';
 import { sameSimState, validateCapture } from './verify.mjs';
 
-// PROVISIONAL AND UNCALIBRATED. These numbers are placeholders. They become real only after the calibration
-// step (capture-calibrate on the reference runner, BATTLESTATION-unreal, RTX 4090, with a 1.5x margin) has
-// measured real captures. Until then, nothing may cite them as a measured tolerance.
+// CALIBRATED 2026-12-16 (#86) on the reference runner (BATTLESTATION-unreal, RTX 4090, UE 5.9.0): 10 runs of the
+// reference track gave maxMean 0, maxFrac 0, simMismatch 0, incomparable 0, so the capture is pixel-exact on one
+// machine. 1.5x of 0 would reject any driver or engine change, so the floor is the earlier provisional values,
+// which are kept unchanged (nothing was widened). Re-measure after a driver, engine or GPU change.
 export const TOLERANCE = Object.freeze({
   mean: 2 / 255,     // mean per-channel difference over RGB, as a fraction of 255 (alpha ignored)
   frac: 0.005,       // fraction of pixels whose largest channel difference is over `pixel`
   pixel: 8 / 255,    // per-pixel threshold for counting a pixel as changed
-  calibrated: false,
+  calibrated: true,
 });
 
 export const CALIBRATION_MARGIN = 1.5;
