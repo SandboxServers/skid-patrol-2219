@@ -1,7 +1,7 @@
 // Turn an agent's validated structured output into GitHub effects.
 // Pure: returns a list of effects; github.mjs executes them. Agents never hold write tokens.
 
-import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin } from './config.mjs';
+import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin, DOCS_BRANCH } from './config.mjs';
 import { marker, withRound } from './hop.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
@@ -62,6 +62,9 @@ export function pushPlan(agent, out, subject = {}) {
     local = remote = subject.type === 'pr' ? subject.headRef : out.branch;
   } else if (agent === 'review-fixer' && out.status === 'ready' && subject.autofix === true && subject.type === 'pr') {
     local = remote = subject.headRef;
+  } else if (agent === 'docs-keeper' && out.status === 'ready' && out.branch === DOCS_BRANCH) {
+    // The docs batch has no pull request to fix: its one branch is factory/docs, and only one of its pull requests is open at a time.
+    local = remote = DOCS_BRANCH;
   } else if ((agent === 'test-engineer' && out.committed) || (agent === 'build-doctor' && out.fixed)) {
     if (!isBranchName(subject.headRef) || !Number.isInteger(subject.number)) return null;
     local = subject.headRef;
@@ -294,6 +297,24 @@ const replaceKind = (n, kind) => KINDS.filter((k) => k !== kind).map((k) => ({ o
  */
 export function stopEffects(agent, stop, ctx) {
   return stamp(stopEffectsRaw(agent, stop, ctx), ctx.round);
+}
+
+/**
+ * The body of the docs batch's pull request. The reviewer sees what the watermark moved over, whether the run
+ * was a first run (and what that does and does not cover), each doc it fixed and the merged change that made it
+ * stale, and the questions the run could not settle.
+ */
+export function docsPrBody(out, hop, agent) {
+  const from = out.watermark_from ? `\`${out.watermark_from.slice(0, 12)}\`` : 'none';
+  const lines = [`**Watermark:** ${from} → \`${out.watermark_to.slice(0, 12)}\` (main). Covers ${out.code_prs} code pull request(s).`];
+  if (out.first_run) lines.push('**First run:** there was no usable watermark, so the diff starts at the merge of the newest pull request within the last 14 days, not the repo root. Changes merged before that pull request are not covered here.');
+  if (out.fixes.length) {
+    lines.push('', '**Docs changed:**', ...out.fixes.map((f) => `- \`${f.path}\`: ${f.summary}${f.caused_by_pr ? ` (from #${f.caused_by_pr})` : ''}`));
+  } else {
+    lines.push('', '**Watermark only:** nothing in the docs needed changing; this pull request moves the watermark.');
+  }
+  if (out.open_questions.length) lines.push('', '**Open questions:**', ...out.open_questions.map((q) => `- ${q}`));
+  return `${lines.join('\n')}\n\n${out.body_markdown}`;
 }
 
 /** Carry the fix round on every marker the effects write. */
@@ -535,6 +556,28 @@ function planEffectsRaw(agent, out, ctx) {
       const reason = String(out.reason ?? out.summary_markdown ?? 'no reason given').replace(/\s+/g, ' ').trim().slice(0, 200);
       fx.push({ op: 'comment', issue: n, body: say(`## Evidence: none captured\n\n${reason}`, auto('the ready ping goes out without screenshots; the tests still stand.')) });
       fx.push({ op: 'status', sha, context: STATUS.verify, state: 'error', description: `No evidence: ${reason}`.slice(0, 140), targetUrl: ctx.runUrl });
+      break;
+    }
+    case 'docs-keeper': {
+      // The docs batch opens one pull request on factory/docs and has no issue to report on. The caller must say
+      // whether a docs pull request is already open (`ctx.openDocsPr`: null, or its number). Unknown means refuse.
+      if (out.status === 'blocked') {
+        fx.push({ op: 'note', message: `docs-keeper blocked: ${out.body_markdown.slice(0, 300)}` });
+        break;
+      }
+      if (ctx.openDocsPr === undefined) throw new Error('docs-keeper: open docs pull request state unknown; refusing to open one');
+      if (ctx.openDocsPr !== null) {
+        fx.push({ op: 'note', message: `docs-keeper: pull request #${ctx.openDocsPr} from ${DOCS_BRANCH} is open; no new docs pull request` });
+        break;
+      }
+      if (out.branch !== DOCS_BRANCH) throw new Error(`docs branch "${out.branch}" is not ${DOCS_BRANCH}`);
+      if (!pushPlan(agent, out, subject)) throw new Error(`docs branch "${out.branch}" cannot be pushed`);
+      // Ready with no commits: nothing to open a pull request from (the watermark always moves in a real run).
+      if (ctx.pushed === false) {
+        fx.push({ op: 'note', message: `docs-keeper reported ready but ${DOCS_BRANCH} has no new commits; no pull request` });
+        break;
+      }
+      fx.push({ op: 'createPr', head: DOCS_BRANCH, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(docsPrBody(out, hop, agent), hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([human('review and merge. Only a person merges. Merging moves the watermark; the next docs run starts from it.')], hop)}\n\n<sub>skid-factory`) });
       break;
     }
     case 'release-captain':

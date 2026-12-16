@@ -110,3 +110,17 @@ export function autofixOn({ labels = [], author } = {}, env = process.env) {
   if (labels.includes(LABELS.noAutofix)) return false;
   return labels.includes(LABELS.autofix) || (Boolean(author) && autofixUsers(env).includes(String(author).toLowerCase()));
 }
+
+/**
+ * The docs batch (docs/factory.md#docs-batch). docs-keeper runs once per batch, not per pull request: it diffs
+ * main since the watermark, and its one pull request is always on DOCS_BRANCH, so only one can be open.
+ */
+export const DOCS_BRANCH = 'factory/docs';
+/** The tracked file holding the last-documented main SHA. Only the docs pull request writes it. */
+export const DOCS_WATERMARK = 'docs/.docs-watermark';
+/** Code pull requests merged since the watermark that wake a docs run before the weekly schedule. */
+export const DOCS_PR_THRESHOLD = 5;
+/** A watermark this old (or older) wakes a docs run once at least one code pull request has merged. */
+export const DOCS_MAX_AGE_DAYS = 7;
+/** A first run (no usable watermark) diffs from the newest merged pull request within this many days. */
+export const DOCS_FIRST_RUN_DAYS = 14;

@@ -30,7 +30,8 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, VERIFY_ENABLED, autofixOn, factoryBotLogin } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK } from './lib/config.mjs';
+import { docsPathViolations, watermarkProblem } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
@@ -810,6 +811,13 @@ const git = (args, opts = {}) => {
   return (r.stdout ?? '').trim();
 };
 
+/**
+ * Paths a branch adds or changes relative to main. A tree diff from the merge base, not `git log --name-only`:
+ * log prints no files for merge commits and hides the source half of a rename, so an agent-built merge could
+ * smuggle a file past a path guard. Renames are off so both the old and the new path are listed.
+ */
+const changedVsMain = (ref) => git(['diff', '--name-only', '--no-renames', `refs/remotes/origin/main...${ref}`]).split('\n').filter(Boolean);
+
 /** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
 const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
 
@@ -827,12 +835,31 @@ function cmdBundle(a) {
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
   if (agent === 'nit-sweeper') {
     // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
-    const touched = git(['log', '--name-only', '--format=', `refs/heads/${plan.local}`, '--not', '--remotes=origin']).split('\n').filter(Boolean);
+    const touched = changedVsMain(`refs/heads/${plan.local}`);
     const refused = [...new Set(touched.filter((f) => SWEEP_REFUSED.some((re) => re.test(f))))];
     if (refused.length) throw new Error(`nit-sweeper may not change ${refused.join(', ')}: story data and binary assets are not swept`);
   }
+  if (agent === 'docs-keeper') {
+    // The docs batch changes docs/, CLAUDE.md and the watermark only: no code, story data or binaries.
+    const bad = docsPathViolations(changedVsMain(`refs/heads/${plan.local}`));
+    if (bad.length) throw new Error(`docs-keeper may only change docs/, CLAUDE.md and ${DOCS_WATERMARK}; refused: ${bad.join(', ')}`);
+  }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
+}
+
+/**
+ * Apply job, docs batch: the fetched branch must change only docs paths, and its watermark must hold the main SHA
+ * the run documented up to. That SHA must be on origin/main, so a watermark can never point past what was merged.
+ */
+function checkDocsBatch(ref, result) {
+  const bad = docsPathViolations(changedVsMain(ref));
+  if (bad.length) throw new Error(`docs-keeper may only change docs/, CLAUDE.md and ${DOCS_WATERMARK}; refused: ${bad.join(', ')}`);
+  const shown = spawnSync('git', ['show', `${ref}:${DOCS_WATERMARK}`], { cwd: ROOT, encoding: 'utf8' });
+  const problem = watermarkProblem(shown.status === 0 ? shown.stdout : null, result.watermark_to);
+  if (problem) throw new Error(`docs-keeper: ${problem}`);
+  const onMain = spawnSync('git', ['merge-base', '--is-ancestor', result.watermark_to, 'refs/remotes/origin/main'], { cwd: ROOT, encoding: 'utf8' });
+  if (onMain.status !== 0) throw new Error(`docs-keeper: watermark ${result.watermark_to.slice(0, 12)} is not on origin/main (or main cannot be read)`);
 }
 
 /**
@@ -852,6 +879,7 @@ async function cmdPush(a) {
   const bundle = String(a.bundle ?? 'branch.bundle');
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
   // Review fixes add to an existing branch, so they must fast-forward; a fresh branch may be replaced.
   const fastForwardOnly = plan.local === plan.remote && pushMode(agent, w.subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
