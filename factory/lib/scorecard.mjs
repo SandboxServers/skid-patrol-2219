@@ -6,6 +6,7 @@
 // Nothing here calls a model, and nothing here decides anything: it only measures.
 
 import { OUTCOMES, normalizeOutcome, isCompleted, isPreserved } from './outcome.mjs';
+import { runnerHealth } from './infra.mjs';
 
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
@@ -38,6 +39,15 @@ export function runEntry(t) {
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
   if (t.republished_from != null) entry.republished_from = t.republished_from;
+  // A self-hosted run carries its runner whether it passed or failed (runnerStamp); a failed one also carries infra.
+  const runner = t.infra?.runner ?? t.runner ?? null;
+  if (t.infra != null) {
+    entry.infra = { class: t.infra.class ?? null, check: t.infra.check ?? null, recovery: t.infra.recovery ?? null, infra_attempt: t.infra.infra_attempt ?? null };
+  }
+  if (runner != null) {
+    entry.runner = runner;
+    entry.slot = t.infra?.slot ?? t.slot ?? null;
+  }
   if (t.work != null) entry.work = t.work;
   return entry;
 }
@@ -137,7 +147,8 @@ export function threadStats(threads = []) {
 
 /**
  * Totals, and the same per agent. Cache hit is the share of input tokens served from the cache. `failed` counts every
- * run whose outcome is not completed, including one with no recognised outcome; `outcomes` counts each outcome.
+ * run whose outcome is not completed, including one with no recognised outcome, except `infrastructure_failed`: a
+ * broken runner is not a game or agent failure, and it has its own section (runner health). `outcomes` counts each outcome.
  */
 export function summarize(runs) {
   const roll = (rs) => {
@@ -145,7 +156,7 @@ export function summarize(runs) {
     return {
       runs: rs.length, calls: sum(rs.map((r) => r.calls)), cost: r2(sum(rs.map((r) => r.cost))), wall_s: Math.round(sum(rs.map((r) => r.wall_s))),
       turns: sum(rs.map((r) => r.turns)), tokens_out: sum(rs.map((r) => r.tout)), cache_hit: input ? Math.round((100 * sum(rs.map((r) => r.cread))) / input) : null,
-      failed: rs.filter((r) => !isCompleted(r.outcome)).length,
+      failed: rs.filter((r) => !isCompleted(r.outcome) && normalizeOutcome(r.outcome) !== 'infrastructure_failed').length,
       outcomes: countOutcomes(rs),
     };
   };
@@ -238,7 +249,7 @@ export function aggregate(items) {
   const total = summarize(all);
   return {
     items: items.length, runs: all.length, total: total.total, byAgent: total.byAgent,
-    outcomes: total.total.outcomes, failed_publications: failedPublications(items),
+    outcomes: total.total.outcomes, failed_publications: failedPublications(items), runner_health: runnerHealth(all),
     merged: merged.length, cost_per_merged_pr: merged.length ? r2(sum(merged.map(cost)) / merged.length) : null,
     human_commits_per_merged_pr: merged.length ? r2(sum(merged.map((i) => (i.facts.commits ?? []).filter((c) => !c.bot).length)) / merged.length) : null,
     threads: threadStats(items.flatMap((i) => i.ledger.threads ?? [])),
@@ -259,6 +270,14 @@ export function renderReport(agg) {
   if (failed.length) {
     L.push('', `Failed publications (${failed.length}): the saved work did not reach GitHub.`);
     for (const f of failed) L.push(`- ${f.kind} #${f.number}: \`${f.outcome}\`, run ${f.run}${f.at ? ` (${f.at})` : ''}${f.republished ? ', republished' : ', not yet republished'}`);
+  }
+  const health = agg.runner_health ?? [];
+  if (health.length) {
+    L.push('', 'Runner health (preflight and infrastructure failures, not counted as agent failures):', '', '| Runner | Slot | Preflights | Infra failures | Cleaned | Retries landed | Time lost | Last healthy |', '|---|---|--:|---|--:|--:|--:|---|');
+    for (const h of health) {
+      const fails = Object.entries(h.failures).map(([c, n]) => `${c} ×${n}`).join(', ') || '–';
+      L.push(`| ${h.runner} | ${h.slot ?? '–'} | ${h.preflights} | ${fails} | ${h.cleaned} | ${h.retries_landed} | ${h.time_lost_s} s | ${h.last_healthy ?? '–'} |`);
+    }
   }
   return L.join('\n');
 }

@@ -395,6 +395,30 @@ export function route(event, payload, ctx = {}) {
     const p = payload.client_payload ?? {};
     if (payload.action === 'factory.reconcile') return routeReconcile(p, ctx);
     const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
+    if (payload.action === 'infra.retry') {
+      // The one automatic retry of an infrastructure failure (finalize.mjs): the same agent, the same hop and round,
+      // on another runner. It spends no hop and no fix round; cli.mjs keeps the hop and round it finds here.
+      const orig = p.wake && typeof p.wake === 'object' ? p.wake : {};
+      if (Number(p.infra_attempt) !== 2) return { wake: [], ignore: 'infra.retry must carry infra_attempt 2' };
+      if (!ROSTER[orig.agent]) return { wake: [], ignore: 'infra.retry names no known agent' };
+      if (!Number.isInteger(orig.hop) || orig.hop < 1 || orig.hop > MAX_HOPS) return { wake: [], ignore: 'infra.retry carries no valid hop' };
+      if (!Number.isInteger(orig.round ?? 0) || (orig.round ?? 0) < 0) return { wake: [], ignore: 'infra.retry carries no valid round' };
+      const exclude = typeof p.exclude_runner === 'string' && p.exclude_runner.length <= 60 ? p.exclude_runner : null;
+      // The wake may be minutes old: it is checked against the live pull request, as every other dispatch that names one.
+      // cli.mjs reads ctx.pr for infra.retry from this same subject (infraRetryPr). A missing read refuses.
+      const s = orig.subject;
+      if (s?.type === 'pr') {
+        const why = livePrRefusal({ pr: Number(s.number), head_ref: s.headRef, head_sha: s.headSha }, ctx.pr);
+        if (why) return { wake: [], ignore: why };
+      }
+      // The retry keeps the lane the failed wake had. nit-sweeper's Source/ group runs on Windows (wake()), and the
+      // roster's hosted lane must not overwrite that. The roster fills only what the payload does not carry.
+      const lane = orig.lane === 'windows' || orig.lane === 'hosted' ? orig.lane : ROSTER[orig.agent].lane;
+      const base = { ...orig };
+      delete base.runs_on;
+      const retry = { ...ROSTER[orig.agent], ...base, agent: orig.agent, lane, infra_attempt: 2, exclude_runner: exclude, event: 'infra.retry' };
+      return { wake: [lane === 'windows' ? { ...retry, runs_on: runsOn(orig.agent) } : retry] };
+    }
     // The probe (cli dependency-probe) found the Lore workspace matches lore-manifest.json. No model runs.
     if (payload.action === 'dependency.cleared') {
       if (!p.pr) return { wake: [], ignore: 'dependency.cleared without a pull request' };
@@ -405,6 +429,7 @@ export function route(event, payload, ctx = {}) {
       return { wake: [], clearDependency: { issue: p.pr, headSha: p.head_sha, reason: String(p.reason ?? 'the Lore workspace matches lore-manifest.json').slice(0, 200) } };
     }
     if (payload.action === 'build.failed') {
+      if (p.infra) return { wake: [], ignore: 'build.failed for an infrastructure failure: the runner is at fault, not the build' };
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };

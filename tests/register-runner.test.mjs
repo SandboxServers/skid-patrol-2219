@@ -14,7 +14,7 @@ test('register-runner only writes the Lore line when the variable is set', () =>
 });
 
 test('register-runner keeps the editor MCP port and does not gate Lore on role', () => {
-  assert.match(src, /if \(\$Role -eq 'editor'\) \{ \$envLines \+= "SKID_MCP_PORT=\$\(8000 \+ \$Slot\)" \}/);
+  assert.match(src, /if \(\$Role -eq 'editor'\) \{ \$envLines \+= "SKID_MCP_PORT=\$\(8000 \+ \$Slot\)"; \$envLines \+= "SKID_RUNNER_SLOT=\$Slot" \}/);
   const loreLine = src.split('\n').find(l => l.includes('SKID_LORE_WORKSPACE=$lore'));
   assert.ok(!/\$Role/.test(loreLine), 'build runners need the Lore workspace too');
 });

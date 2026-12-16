@@ -12,6 +12,7 @@ import { decideOutcome, describe, isCompleted, isPreserved, normalizeOutcome, sa
 import { marker } from './hop.mjs';
 import { validate, stripUnknown } from './validate.mjs';
 import { recordRun } from './scorecard-gh.mjs';
+import { CHECK_CLASS, INFRA_CLASSES, describeClass, infraTelemetry, renderInfraComment, retryDecision, runnerStamp } from './infra.mjs';
 import { execute } from './github.mjs';
 import { STATUS } from './config.mjs';
 
@@ -59,6 +60,47 @@ function resultIsValid(agent, value) {
 }
 
 /**
+ * The infrastructure facts for this run: a preflight classification (out/infra.json, written by `cli.mjs infra`), or
+ * the check id a mid-run failure recorded (recorded.mjs). Returns the classification or undefined. A failure with no infra
+ * signature keeps its game or agent outcome.
+ */
+export function infraFacts({ outDir, failure, wake = {} }) {
+  const pre = readOptional(join(outDir, 'infra.json'));
+  // The runner is the one that ran the job, recorded by the job itself (runner.json or infra.json). The apply job's
+  // RUNNER_NAME is a different machine (GitHub-hosted), so it is never used here.
+  const who = runnerFacts(outDir);
+  if (pre && INFRA_CLASSES.includes(pre.class)) return { ...pre, runner: pre.runner ?? who?.runner ?? null };
+  // Stage 0 (the inline check before checkout) writes the raw check, not a class: { check, detail, runner, slot, infra_attempt, stage }.
+  const attempt = Number(pre?.infra_attempt ?? wake.infra_attempt) || 1;
+  if (pre && typeof pre.check === 'string' && CHECK_CLASS[pre.check]) {
+    return describeClass(CHECK_CLASS[pre.check], {
+      check: pre.check, runner: pre.runner ?? who?.runner ?? null, slot: pre.slot ?? who?.slot ?? null, infraAttempt: attempt,
+    });
+  }
+  // A mid-run failure carries only the check id (recorded.mjs), so the class comes from the same table as preflight.
+  // It is marked midRun: no clean runs at finalization, and decideOutcome lets it win only when nothing was saved.
+  const check = typeof failure?.infra_check === 'string' ? failure.infra_check : null;
+  return check && CHECK_CLASS[check]
+    ? describeClass(CHECK_CLASS[check], {
+      check, runner: who?.runner ?? null, slot: who?.slot ?? null, infraAttempt: who?.infraAttempt ?? attempt, midRun: true,
+    })
+    : undefined;
+}
+
+/**
+ * Which runner ran this job, from the healthy preflight's out/runner.json (`cli.mjs infra`). Null when the job did
+ * not run a preflight (a hosted runner, or a run that failed before it).
+ */
+export function runnerFacts(outDir) {
+  const r = readOptional(join(outDir, 'runner.json'));
+  if (!r || r.ok !== true || !r.runner) return null;
+  return {
+    runner: String(r.runner), slot: r.slot ?? null, infraAttempt: Number(r.infra_attempt) || 1,
+    recovery: r.recovery === 'cleaned' ? 'cleaned' : null,
+  };
+}
+
+/**
  * What the finalizer can see: out/ files plus the three step outcomes and the job status. Returns the state
  * decideOutcome reads. Every field is a fact, never a guess; unknown facts are left out.
  */
@@ -73,8 +115,11 @@ export function readState({ wake = {}, outDir, env = {} }) {
   const resultValid = hasResult ? (result !== null && resultIsValid(agent, result)) : undefined;
   const publishFailed = env.PUSH_OUTCOME === 'failure' || env.APPLY_OUTCOME === 'failure' || env.JOB_STATUS === 'failure';
   const cls = failure?.error_class;
+  const infra = infraFacts({ outDir, failure, env, wake });
   return {
     cancelled: env.JOB_STATUS === 'cancelled',
+    infra,
+    infraMidRun: infra?.mid_run === true,
     stopped: stop !== null,
     agent: normalizeOutcome(run?.outcome) === 'agent_failed' ? 'failed' : 'ok',
     agentReport: resultValid && result?.status === 'blocked' ? 'blocked' : undefined,
@@ -150,10 +195,34 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
     const pushed = readOptional(join(outDir, 'pushed.json'));
     const preserve = isPreserved(outcome);
     const runUrl = env.GITHUB_RUN_ID ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : null;
-    const fx = describe(outcome, {
+    let fx = describe(outcome, {
       agent, detail: detailFor(outcome, { run, stop, failure, pushed }), expires: preserve ? expiryDate(now) : null,
     });
-    const telemetry = telemetryFor({ wake: w, run, outcome, env, now });
+    let telemetry = telemetryFor({ wake: w, run, outcome, env, now });
+
+    // Every self-hosted run carries its runner, slot and attempt, healthy or not (#93), so the scorecard's runner
+    // health counts the runs that passed as well as the ones that failed. A hosted run has no runner.json: no stamp.
+    const who = runnerFacts(outDir) ?? (state.infra?.runner
+      ? { runner: state.infra.runner, slot: state.infra.slot, infraAttempt: state.infra.infra_attempt } : null);
+    if (who) telemetry = { ...telemetry, ...runnerStamp({ runner: who.runner, slot: who.slot, infraAttempt: who.infraAttempt, recovery: who.recovery ?? null }) };
+
+    // An infrastructure failure: one automatic retry on another runner, when the table allows it. The retry carries
+    // the same hop and round (routes.mjs), so it never spends a hop or a fix round.
+    if (outcome === 'infrastructure_failed' && state.infra) {
+      const cls = state.infra;
+      const decision = retryDecision({ class: cls.class, infraAttempt: cls.infra_attempt ?? 1, runner: cls.runner });
+      let retried = false;
+      if (decision.retry && gh && w.agent) {
+        try {
+          await execute(gh, [{ op: 'dispatch', type: 'infra.retry', payload: { wake: { ...w, infra_attempt: 2 }, exclude_runner: decision.exclude, infra_attempt: 2 } }]);
+          retried = true;
+          note('infra.retry');
+        } catch (e) { note('infra.retry', e); }
+      }
+      fx = { head: renderInfraComment({ agent, cls, retried }), next: null };
+      // A mid-run failure keeps the spend the run.json recorded: the model ran before the step failed.
+      telemetry = { ...telemetry, ...infraTelemetry(cls, { runner: cls.runner, slot: cls.slot, run }) };
+    }
 
     // out/run.json carries the outcome, so the artifact and the ledger agree.
     try { writeFileSync(join(outDir, 'run.json'), `${JSON.stringify(telemetry, null, 2)}\n`); note('run.json'); }

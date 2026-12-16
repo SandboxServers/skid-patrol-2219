@@ -50,6 +50,7 @@ import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
+import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -90,6 +91,16 @@ export function dispatchPrNumber(event, payload) {
   }
   const pr = payload.client_payload?.pr;
   return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+}
+
+/**
+ * The pull request an infra.retry re-runs: the subject of the wake it carries. routes.mjs checks that PR against the
+ * live pull request (livePrRefusal), so the route job reads it live too. Undefined when the wake is not about a PR.
+ */
+export function infraRetryPr(p) {
+  const s = p?.wake?.subject;
+  const n = Number(s?.number);
+  return s?.type === 'pr' && Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
 /**
@@ -258,6 +269,7 @@ async function cmdRoute(a) {
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
+    : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
     : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
@@ -350,8 +362,11 @@ async function cmdRoute(a) {
   // A malformed round (NaN, negative, fractional) counts as 0 rather than poisoning the cap.
   const dispatchRound = rawRound === undefined ? undefined : Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : 0;
   const inRound = senderIsHuman ? 0 : dispatchRound ?? (threadNumber && gh ? latestRound(texts.length ? texts : await threadTexts(gh, threadNumber)) : 0);
-  const round = isReconcile ? Number(payload.client_payload?.round) : isFix ? inRound + 1 : inRound;
-  const hop = isReconcile ? Number(payload.client_payload?.hop) : isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
+  // An infra.retry keeps the hop and round of the run it retries (routes.mjs validated them): it spends neither.
+  const isInfraRetry = event === 'repository_dispatch' && payload.action === 'infra.retry';
+  const retryWake = isInfraRetry ? payload.client_payload?.wake ?? {} : null;
+  const round = isReconcile ? Number(payload.client_payload?.round) : isFix ? inRound + 1 : isInfraRetry ? Number(retryWake.round ?? 0) : inRound;
+  const hop = isReconcile ? Number(payload.client_payload?.hop) : isFix ? 1 : isInfraRetry ? Number(retryWake.hop) : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
 
   if (hop === null) {
     const msg = `Factory halted: this chain has run ${MAX_HOPS} agent steps without a human. Remove \`${LABELS.halted}\` and act to restart it.`;
@@ -1558,7 +1573,55 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile };
+/**
+ * `infra`: classify a preflight output file into out/infra.json (the class, check, runner, slot, attempt and the
+ * retry decision). Exit 0 when healthy (no infra.json is written), 2 when a check failed, so the workflow can stop.
+ * `--cleaned-from FILE` is the first preflight's output, given when the re-check passed after a guarded clean: the
+ * healthy runner is then stamped `recovery: cleaned` (only for a workspace_corrupt first failure), and no retry runs.
+ * `--log FILE` classifies a failed job's log instead of a preflight: exit 2 when the log carries an infrastructure
+ * signature (a locked DLL, a broken checkout), so CI does not send build.failed for it (#93). It writes nothing
+ * for a log that matches no signature, and never stamps a runner.
+ * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--slot ID] [--attempt 1] [--out out]
+ *        cli.mjs infra --log logs/ci-build-win64.log [--out out]
+ */
+async function cmdInfra(a) {
+  const logMode = a.log !== undefined;
+  const textFile = String(logMode ? a.log : (a.text ?? ''));
+  const text = textFile && existsSync(textFile) ? readFileSync(textFile, 'utf8') : '';
+  const outDir = String(a.out ?? 'out');
+  // The slot is resolved once, here, so the failure path and the healthy stamp read the same value (#93).
+  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
+  if (logMode) {
+    const hit = classifyText(text, ctx);
+    if (!hit) { console.log('infra: no infrastructure signature in the log'); return; }
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'infra.json'), JSON.stringify(hit, null, 2));
+    console.log(`infra: log matches ${hit.class} (${hit.check ?? 'no check'})`);
+    process.exitCode = 2;
+    return;
+  }
+  const cls = classifyPreflight(text, ctx);
+  mkdirSync(outDir, { recursive: true });
+  if (!cls) {
+    // Healthy: record which runner passed, so finalize stamps this run with it (runner, slot, attempt). A pass after
+    // the guarded clean is a recovery that worked: the same runner ran the job, so nothing is retried (#93).
+    const slot = ctx.slot;
+    let recovery = null;
+    if (a['cleaned-from'] && existsSync(String(a['cleaned-from']))) {
+      const first = classifyPreflight(readFileSync(String(a['cleaned-from']), 'utf8'), ctx);
+      if (first?.class === 'workspace_corrupt') recovery = 'cleaned';
+    }
+    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, slot, infra_attempt: ctx.infraAttempt, ok: true, recovery }, null, 2));
+    if (recovery) console.log('infra: preflight healthy after the clean (recovery: cleaned)');
+    console.log('infra: preflight healthy');
+    return;
+  }
+  writeFileSync(join(outDir, 'infra.json'), JSON.stringify(cls, null, 2));
+  console.log(`infra: ${cls.class} (${cls.check ?? 'no check'}), recovery ${cls.recovery}`);
+  process.exitCode = 2;
+}
+
+export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

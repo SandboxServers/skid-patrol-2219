@@ -64,6 +64,35 @@ function Find-Engine {
     throw 'No Unreal Engine install found. Install UE 5.9 from the Epic Launcher or set UE_ROOT.'
 }
 
+# The engine's Major.Minor version from Engine\Build\Build.version, or null when it cannot be read.
+function Get-EngineVersion {
+    param([string]$Root)
+    if (-not $Root) { return $null }
+    $bv = Join-Path $Root 'Engine\Build\Build.version'
+    if (-not (Test-Path -LiteralPath $bv)) { return $null }
+    try {
+        $v = Get-Content -LiteralPath $bv -Raw | ConvertFrom-Json
+        "$($v.MajorVersion).$($v.MinorVersion)"
+    } catch { $null }
+}
+
+# Is this engine root a complete install of the wanted version? Returns Ok, Version and Problems; the same test serves
+# the runner preflight and check-workstation.ps1, so they agree on what "UE 5.9 installed" means.
+function Test-EngineInstall {
+    param([string]$Root, [string]$Want = $script:PreferredEngine)
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $version = $null
+    if (-not $Root) { $problems.Add('no engine root was found') }
+    else {
+        $version = Get-EngineVersion -Root $Root
+        if (-not $version) { $problems.Add("no Engine\Build\Build.version under $Root") }
+        elseif ($version -ne $Want) { $problems.Add("the engine is $version, not $Want") }
+        if (-not (Test-Path -LiteralPath (Get-EditorCmd -Engine $Root))) { $problems.Add('UnrealEditor-Cmd.exe is missing') }
+        if (-not (Test-Path -LiteralPath (Get-BuildBat -Engine $Root))) { $problems.Add('Build.bat is missing') }
+    }
+    [pscustomobject]@{ Ok = ($problems.Count -eq 0); Version = $version; Root = $Root; Problems = @($problems) }
+}
+
 function Get-EditorCmd { param([string]$Engine) Join-Path $Engine 'Engine\Binaries\Win64\UnrealEditor-Cmd.exe' }
 function Get-BuildBat  { param([string]$Engine) Join-Path $Engine 'Engine\Build\BatchFiles\Build.bat' }
 function Get-RunUAT    { param([string]$Engine) Join-Path $Engine 'Engine\Build\BatchFiles\RunUAT.bat' }
@@ -87,4 +116,4 @@ function Get-McpPort {
     return $port
 }
 
-Export-ModuleMember -Function Get-RepoRoot, Find-Uproject, Exit-IfNoProject, Get-LauncherEngines, Find-Engine, Get-EditorCmd, Get-BuildBat, Get-RunUAT, Invoke-Native, Get-McpPort
+Export-ModuleMember -Function Get-RepoRoot, Find-Uproject, Exit-IfNoProject, Get-LauncherEngines, Find-Engine, Get-EngineVersion, Test-EngineInstall, Get-EditorCmd, Get-BuildBat, Get-RunUAT, Invoke-Native, Get-McpPort

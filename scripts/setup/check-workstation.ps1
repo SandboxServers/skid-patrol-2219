@@ -47,11 +47,14 @@ Report 'skid-factory plugin' ($enabled ? 'ok' : 'fail') ($enabled ? 'enabled in 
 # --- Unreal ---
 $engines = Get-LauncherEngines
 $ue59 = $engines | Where-Object Version -eq '5.9' | Select-Object -First 1
-if ($env:UE_ROOT) { Report 'Unreal Engine' ok "UE_ROOT=$env:UE_ROOT" }
-elseif ($ue59) { Report 'Unreal Engine 5.9' ok $ue59.Root }
+# The same install test as the runner preflight (Test-EngineInstall in UnrealCommon.psm1).
+$engineRoot = $env:UE_ROOT ? $env:UE_ROOT : $(if ($ue59) { $ue59.Root } else { $null })
+$install = Test-EngineInstall -Root $engineRoot -Want '5.9'
+if ($install.Ok -and $env:UE_ROOT) { Report 'Unreal Engine' ok "UE_ROOT=$env:UE_ROOT" }
+elseif ($install.Ok) { Report 'Unreal Engine 5.9' ok $engineRoot }
+elseif ($env:UE_ROOT) { Report 'Unreal Engine' fail "UE_ROOT=$env:UE_ROOT is not a complete 5.9 install: $($install.Problems -join '; ')" }
 elseif ($engines) { Report 'Unreal Engine 5.9' fail "not installed (have $($engines.Version -join ', ')). Epic Launcher > Unreal Engine > Library > + > 5.9 > install to F:\Unreal" }
 else { Report 'Unreal Engine 5.9' fail 'not installed. Epic Launcher > Library > + > 5.9' }
-$engineRoot = $env:UE_ROOT ? $env:UE_ROOT : $ue59.Root
 if ($engineRoot) {
     $linuxLibs = Test-Path (Join-Path $engineRoot 'Engine\Intermediate\Build\Linux')
     Report 'UE Linux target' ($linuxLibs ? 'ok' : 'warn') ($linuxLibs ? 'installed' : 'Launcher > 5.9 > Options > tick Linux')
