@@ -19,6 +19,12 @@ class SKIDPATROLSKID_API USkidHullComponent : public UActorComponent
 public:
 	USkidHullComponent();
 
+	/**
+	 * Rebuilds the state from Spec when play starts. The constructor only sees the default Spec, so without this a
+	 * Blueprint default or a per-instance Spec edit would leave State out of step with Spec.
+	 */
+	virtual void BeginPlay() override;
+
 	/** Shield and armour tuning for this skid. Defaults to shield 100 and armour 100. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Damage")
 	FSkidDamageSpec Spec;

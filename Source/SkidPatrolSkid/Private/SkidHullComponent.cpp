@@ -8,6 +8,13 @@ USkidHullComponent::USkidHullComponent()
 	State = FSkidDamageModel::MakeInitialState(Spec);
 }
 
+void USkidHullComponent::BeginPlay()
+{
+	Super::BeginPlay();
+	// Apply the final Spec (a Blueprint default or a per-instance edit) to the starting state.
+	ResetHull();
+}
+
 FSkidDamageResult USkidHullComponent::ApplyDamage(float Damage)
 {
 	if (bInvulnerable || State.bDestroyed)

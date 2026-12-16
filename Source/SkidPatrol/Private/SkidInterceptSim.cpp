@@ -108,6 +108,9 @@ FSkidDamageSpec FSkidInterceptSim::CourierDamageSpec()
 	FSkidDamageSpec Spec;
 	Spec.MaxShield = 80.f;
 	Spec.MaxArmour = 80.f;
+	// The brief's courier stops on twenty hits. Shield regen would let a pilot that breaks fire for a few seconds
+	// land extra hits, so the courier does not regenerate.
+	Spec.ShieldRegenPerSecond = 0.f;
 	return Spec;
 }
 
@@ -115,6 +118,12 @@ FSkidInterceptSimResult FSkidInterceptSim::Run(const USkidCourierRoute* Route, E
 {
 	FSkidInterceptSimResult Result;
 	if (!Route || Route->PathCm.Num() < 2 || !(FrameSeconds > 0.0))
+	{
+		return Result;
+	}
+	// A straight longer than the path would start before the courier does, and a gate with no length cannot be crossed.
+	// Either would void the lane rule or the gate, so the run does not happen.
+	if (Route->FinalStraightCm <= 0.f || Route->FinalStraightCm > Route->GetPathLengthCm() || FVector2D::DistSquared(Route->GateA, Route->GateB) <= 0.f)
 	{
 		return Result;
 	}

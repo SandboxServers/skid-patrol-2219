@@ -20,7 +20,7 @@ namespace SkidInterceptSimTestSupport
 	/**
 	 * The synthetic Harborline course, in centimetres: a 1,300 m courier line along +X, a gate at the path end, the
 	 * service lane and the main channel as the reference pilots fly them, and the 350 m final straight from 950 m.
-	 * The main channel is about 87 m longer than the service lane. Caller must RemoveFromRoot.
+	 * The main channel is about 180 m longer than the service lane. Caller must RemoveFromRoot.
 	 */
 	USkidCourierRoute* MakeSyntheticRoute()
 	{
@@ -31,14 +31,20 @@ namespace SkidInterceptSimTestSupport
 		Route->GateB = FVector2D(130000.f, 5000.f);
 		Route->ForkCm = FVector2D(30000.f, 0.f);
 		Route->CourierBranch = ESkidCourseBranch::ServiceLane;
-		Route->ServiceLanePlayerPathCm = {FVector2D(-8000.f, 0.f), FVector2D(30000.f, 0.f), FVector2D(34000.f, 1200.f), FVector2D(95000.f, 1200.f), FVector2D(95000.f, 0.f)};
-		Route->MainChannelPlayerPathCm = {FVector2D(-8000.f, 0.f), FVector2D(30000.f, -9000.f), FVector2D(95000.f, -9000.f), FVector2D(95000.f, 0.f)};
+		// Service lane: the bend at the fork, then a run at 12 m off the courier line. The clean drift covers the bend and
+		// the run to index 3, about 252 m, which saves about 3.5 s over the same run at cruise.
+		Route->ServiceLanePlayerPathCm = {FVector2D(-8000.f, 0.f), FVector2D(30000.f, 0.f), FVector2D(34000.f, 1200.f), FVector2D(55000.f, 1200.f), FVector2D(95000.f, 1200.f), FVector2D(95000.f, 0.f)};
+		// Main channel: 160 m wide, about 180 m longer than the service lane. Its pilot reaches range of the courier after
+		// the straight opens, so the fork choice changes the stop time.
+		Route->MainChannelPlayerPathCm = {FVector2D(-8000.f, 0.f), FVector2D(30000.f, -16000.f), FVector2D(95000.f, -16000.f), FVector2D(95000.f, 0.f)};
 		Route->ServiceLaneDriftStartIndex = 1;
-		Route->ServiceLaneDriftEndIndex = 2;
+		Route->ServiceLaneDriftEndIndex = 3;
 		Route->CruiseSpeedCmPerSec = 2000.f;
 		Route->StartLeadCm = 8000.f;
 		Route->FinalStraightCm = 35000.f;
-		Route->BotchedStallSeconds = 6.5f;
+		// A botched service-lane run (no drift through the bend) loses this long at the bend entry: the wall scrape and
+		// speed loss the brief describes. It must land after the main channel.
+		Route->BotchedStallSeconds = 8.f;
 		Route->ParSeconds = 50.f;
 		return Route;
 	}
@@ -88,10 +94,10 @@ bool FSkidInterceptSimMainChannelWins::RunTest(const FString& Parameters)
 	const FSkidInterceptSimResult Main = FSkidInterceptSim::Run(Route, ESkidReferencePilot::MainChannel, SkidInterceptSimTestSupport::Step);
 	TestTrue(TEXT("the main-channel pilot wins"), Main.bWon);
 
-	// The brief expects the main channel to win with less margin. Under the lane rule it does not: both pilots are
-	// within range of the courier as the straight opens, so the 87 m detour costs no time. The test asserts the
-	// observed behaviour (main is not better than service) and records the times for the PR.
-	TestTrue(TEXT("the main channel is not faster than the service lane"), Main.TerminalSeconds >= Service.TerminalSeconds - SkidInterceptSimTestSupport::Step);
+	// The brief: the main channel wins with less margin than the service lane. The service pilot is in range as the
+	// straight opens, so its stop is set by the straight. The main pilot arrives after the straight opens, so it stops later.
+	constexpr double MarginSeconds = 2.0;
+	TestTrue(TEXT("the main channel stops more than the margin after the service lane"), Main.TerminalSeconds > Service.TerminalSeconds + MarginSeconds);
 	AddInfo(FString::Printf(TEXT("service lane stops at %.3f s, main channel at %.3f s"), Service.TerminalSeconds, Main.TerminalSeconds));
 
 	Route->RemoveFromRoot();
@@ -107,6 +113,10 @@ bool FSkidInterceptSimBotchedLaneSlower::RunTest(const FString& Parameters)
 	const FSkidInterceptSimResult Botched = FSkidInterceptSim::Run(Route, ESkidReferencePilot::ServiceLaneBotched, SkidInterceptSimTestSupport::Step);
 	TestTrue(TEXT("a botched drift still wins, but later"), Botched.bWon);
 	TestTrue(TEXT("the botched run clears more than a second after the clean run"), Botched.TerminalSeconds > Clean.TerminalSeconds + 1.0);
+
+	const FSkidInterceptSimResult Main = FSkidInterceptSim::Run(Route, ESkidReferencePilot::MainChannel, SkidInterceptSimTestSupport::Step);
+	TestTrue(TEXT("the botched run clears after the main channel, as the brief requires"), Botched.TerminalSeconds > Main.TerminalSeconds);
+	AddInfo(FString::Printf(TEXT("clean %.3f s, main %.3f s, botched %.3f s"), Clean.TerminalSeconds, Main.TerminalSeconds, Botched.TerminalSeconds));
 
 	Route->RemoveFromRoot();
 	return true;
@@ -183,6 +193,12 @@ bool FSkidInterceptSimInvalidRoute::RunTest(const FString& Parameters)
 	const FSkidInterceptSimResult ZeroFrame = FSkidInterceptSim::Run(Route, ESkidReferencePilot::Idle, 0.0);
 	TestEqual(TEXT("a zero frame time never ends"), ZeroFrame.TerminalSeconds, 0.0);
 
+	// A straight longer than the path would start before the courier does, so the lane rule would mean nothing.
+	Route->FinalStraightCm = Route->GetPathLengthCm() + 100.f;
+	const FSkidInterceptSimResult LongStraight = FSkidInterceptSim::Run(Route, ESkidReferencePilot::Idle, SkidInterceptSimTestSupport::Step);
+	TestEqual(TEXT("a final straight longer than the path never ends"), LongStraight.TerminalSeconds, 0.0);
+	Route->FinalStraightCm = 35000.f;
+
 	Route->ServiceLanePlayerPathCm.Reset();
 	const FSkidInterceptSimResult NoPilotPath = FSkidInterceptSim::Run(Route, ESkidReferencePilot::ServiceLaneClean, SkidInterceptSimTestSupport::Step);
 	TestFalse(TEXT("a pilot with no path does not win"), NoPilotPath.bWon);
@@ -206,6 +222,7 @@ bool FSkidInterceptSimLaneGatedStops::RunTest(const FString& Parameters)
 		const FSkidInterceptSimResult Result = FSkidInterceptSim::Run(Route, Pilot, SkidInterceptSimTestSupport::Step);
 		TestTrue(TEXT("the pilot wins"), Result.bWon);
 		TestTrue(TEXT("no shot counts before the straight opens, so the stop is after it"), Result.TerminalSeconds > StraightOpensSeconds);
+		AddInfo(FString::Printf(TEXT("pilot %d: %d shots, %d hits, stop %.3f s"), (int32)Pilot, Result.ShotsFired, Result.HitsLanded, Result.TerminalSeconds));
 		TestEqual(TEXT("twenty hits stop the courier, no fewer"), Result.HitsLanded, 20);
 	}
 

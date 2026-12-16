@@ -54,6 +54,29 @@ bool FSkidHullDestroyedOnce::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidHullSpecEditReachesState, "SkidPatrol.Skid.Hull.SpecEditReachesState", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidHullSpecEditReachesState::RunTest(const FString& Parameters)
+{
+	USkidHullComponent* Hull = NewObject<USkidHullComponent>(GetTransientPackage());
+	Hull->AddToRoot();
+
+	// A per-instance or Blueprint Spec edit. The constructor built State from the default spec, so it is stale until a reset.
+	Hull->Spec.MaxArmour = 200.f;
+	TestEqual(TEXT("before ResetHull the state still holds the constructed armour"), Hull->GetState().Armour, 100.f);
+
+	// BeginPlay runs ResetHull. The edited spec then sets the starting state.
+	Hull->ResetHull();
+	TestEqual(TEXT("after ResetHull armour is the edited max"), Hull->GetState().Armour, 200.f);
+	TestEqual(TEXT("after ResetHull a fresh hull has lost nothing against the edited spec"), Hull->GetArmourLostFraction(), 0.f);
+
+	// The 100 shield takes the first 100; the remaining 50 comes off the 200 armour.
+	Hull->ApplyDamage(150.f);
+	TestEqual(TEXT("50 of 200 armour gives 0.25, after the shield absorbs 100"), Hull->GetArmourLostFraction(), 0.25f);
+
+	Hull->RemoveFromRoot();
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidHullResetIsInitialState, "SkidPatrol.Skid.Hull.ResetIsInitialState", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidHullResetIsInitialState::RunTest(const FString& Parameters)
 {
