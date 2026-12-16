@@ -26,7 +26,7 @@ import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
-import { validateCapture, placeEvidenceComment } from './lib/verify.mjs';
+import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
@@ -36,9 +36,10 @@ import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
-import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
+import { queuedFor, droppedFields, appliedFields, modulesOf } from './lib/recording.mjs';
+import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
-import { renderReport } from './lib/scorecard.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
@@ -497,8 +498,14 @@ async function cmdRun(a) {
   // and is filled in once the contract is resolved.
   writeFileSync(join(outDir, 'wake.json'), JSON.stringify(wakeRecord(w, { agent, round: w.round ?? 0 }), null, 2));
   writeFileSync(join(outDir, 'pins.json'), '{}\n');
+  // How long this job waited for a runner, looked up once now that the job is running. Best effort: null if unknown.
+  const queued = await queuedFor({ runId: a.offline === true ? undefined : process.env.GITHUB_RUN_ID, agent, gh: a.offline === true ? null : tryClient() });
+  // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
+  // apply adds what the change touched.
+  let work = null;
   const record = (outcome, modelCalls, stdout) => {
-    const t = telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) });
+    const t = { ...telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) }), queued_s: queued };
+    if (work) t.work = work;
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
     summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
   };
@@ -553,6 +560,7 @@ async function cmdRun(a) {
     contract = r;
   }
   writeFileSync(join(outDir, 'pins.json'), JSON.stringify(pinsRecord(contract), null, 2));
+  if (IMPLEMENTERS.includes(agent)) work = { criteria: contract?.brief ? parseCriteria(contract.brief.body ?? '').length : null, review_round: w.round ?? 0 };
 
   if (agent === 'verify') {
     // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
@@ -769,16 +777,35 @@ async function threadsAfter(gh, subject) {
 
 /** `scorecard --pr N | --issue N` publishes one card's roll-up now (it happens on close anyway); `scorecard report [--limit N] [--json]` adds them up for a retro. */
 async function cmdScorecard(a) {
+  if (a._[1] === 'report') return cmdReport(a);
   const gh = client();
-  if (a._[1] === 'report') {
-    const agg = aggregate(await collect(gh, { limit: a.limit === undefined ? 100 : Number(a.limit) }));
-    console.log(a.json ? JSON.stringify(agg, null, 2) : renderReport(agg));
-    return;
-  }
   const n = Number(a.pr ?? a.issue);
   if (!n) throw new Error('usage: scorecard --pr <n> | --issue <n> | report');
   const body = await finalizeCard(gh, { type: a.pr ? 'pr' : 'issue', number: n });
   console.log(body ?? `#${n} has no scorecard yet`);
+}
+
+/**
+ * `scorecard report`: the roll-up for a retro. With no output flag it prints to stdout (markdown, or JSON with --json).
+ * `--summary` appends the markdown to the workflow summary; `--out <dir>` writes factory-metrics.md and
+ * factory-metrics.json there; `--load <path>` reads the runner's load CSV. A missing input is reported in the
+ * output and never fails the report.
+ */
+async function cmdReport(a) {
+  if (a.out === true) throw new Error('usage: scorecard report --out <dir>');
+  if (a.load === true) throw new Error('usage: scorecard report --load <path>');
+  const gh = client();
+  const items = await collect(gh, { limit: a.limit === undefined ? 100 : Number(a.limit) });
+  const outputs = reportOutputs(items, { load: readLoad(loadPath(a.load)) });
+  const writing = a.out !== undefined || a.summary === true;
+  if (a.out !== undefined) {
+    const written = writeReportFiles(String(a.out), outputs, { root: ROOT, isIgnored: ignoredIn(ROOT) });
+    console.log(`wrote ${written.join(' and ')}`);
+  }
+  if (a.summary === true) {
+    if (!appendSummary(outputs.md)) console.log('GITHUB_STEP_SUMMARY is not set: nothing appended to the workflow summary');
+  }
+  if (!writing) console.log(a.json ? outputs.json : outputs.md);
 }
 
 /**
@@ -805,11 +832,46 @@ function mergeRunJson(outDir, fields) {
   } catch (e) { console.error(`run.json not updated: ${e.message}`); }
 }
 
-/** execute, but a failure part-way records in run.json which writes had already reached GitHub. */
-async function executeRecording(gh, effects, outDir) {
+/**
+ * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
+ * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
+ */
+async function executeRecording(gh, effects, outDir, subject) {
   const landed = [];
-  try { return await execute(gh, effects, { onEffect: (e) => landed.push(e.op) }); }
-  catch (e) { mergeRunJson(outDir, { landed }); throw e; }
+  try {
+    const out = await execute(gh, effects, { onEffect: (e) => landed.push(e.op) });
+    mergeRunJson(outDir, appliedFields(effects, landed, false));
+    return out;
+  } catch (e) {
+    mergeRunJson(outDir, { landed, ...appliedFields(effects, landed, true) });
+    await scorecard(gh, subject, outDir);
+    throw e;
+  }
+}
+
+/** A client, or null when no token is set: for best-effort reads that can do without one. */
+const tryClient = () => { try { return client(); } catch { return null; } };
+
+/**
+ * What an implementer's change did, added to its run's work package: the modules and files added (against main),
+ * and whether it was unattended (its commit was pushed and published with no human step). Best effort: a git read
+ * that fails leaves those figures null, and nothing here fails the job.
+ */
+function recordPackage(outDir, pushedSha) {
+  const f = join(outDir, 'run.json');
+  try {
+    if (!existsSync(f)) return;
+    const t = readJson(f);
+    const figures = { unattended: Boolean(pushedSha), modules: null, files_added: null };
+    if (!pushedSha) { figures.modules = []; figures.files_added = 0; }
+    else {
+      try {
+        figures.modules = modulesOf(changedVsMain(pushedSha));
+        figures.files_added = git(['diff', '--name-only', '--no-renames', '--diff-filter=A', `refs/remotes/origin/main...${pushedSha}`]).split('\n').filter(Boolean).length;
+      } catch (e) { console.error(`work package files not read: ${e.message}`); }
+    }
+    writeFileSync(f, JSON.stringify({ ...t, work: { ...(t.work ?? {}), ...figures } }, null, 2));
+  } catch (e) { console.error(`work package not recorded: ${e.message}`); }
 }
 
 /** The reviewers whose findings can be non-blocking nits for the bulk-fix issue. */
@@ -827,7 +889,7 @@ function recordFindings(outDir, agent, result) {
   writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
 }
 
-async function cmdApply(a) {
+export async function cmdApply(a, { gh: given } = {}) {
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
   const resultPath = String(a.result ?? 'result.json');
@@ -840,8 +902,9 @@ async function cmdApply(a) {
   if (!existsSync(resultPath) && existsSync(stopFile)) {
     const effects = useStartComment(stopEffects(agent, readJson(stopFile), ctxBase), w.start, w.subject?.number, agent, runUrl);
     if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-    const gh0 = client();
+    const gh0 = given ?? client();
     await execute(gh0, effects);
+    mergeRunJson(outDir, { disposition: 'none' });   // stopped before a result: nothing was published
     await scorecard(gh0, w.subject, outDir);
     summary(`${agent} was stopped before starting; said why on the thread`);
     return;
@@ -864,11 +927,11 @@ async function cmdApply(a) {
     console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
     return;
   }
-  const gh = client();
+  const gh = given ?? client();
   const stale = await staleReason(gh, w.subject, pushed?.sha);
   if (stale) {
     summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
-    mergeRunJson(outDir, { dropped: stale });
+    mergeRunJson(outDir, droppedFields(stale));
     if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(agent, `result dropped: ${stale}`, runUrl) }]);
     await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
@@ -881,7 +944,8 @@ async function cmdApply(a) {
   const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
-  await executeRecording(gh, effects, outDir);
+  await executeRecording(gh, effects, outDir, w.subject);
+  if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
@@ -921,7 +985,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
     const stale = await staleReason(gh, w.subject);
     if (stale) {
       summary(`Not applying verify's result: ${stale}. The new head gets its own run.`);
-      mergeRunJson(outDir, { dropped: stale });
+      mergeRunJson(outDir, droppedFields(stale));
       if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody('verify', `result dropped: ${stale}`, runUrl) }]);
       await scorecard(gh, w.subject, outDir);
       return;
@@ -943,7 +1007,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
   const existing = dry ? null : await evidenceCommentOf(gh, n);
   const effects = placeEvidenceComment(planned, { startId: w.start, existingId: existing?.id, number: n, agent: 'verify', runUrl });
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-  await executeRecording(gh, effects, outDir);
+  await executeRecording(gh, effects, outDir, w.subject);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
   await scorecard(gh, w.subject, outDir);
   const ready = await announceIfReady(gh, n, { execute });
