@@ -185,7 +185,7 @@ export function issueBlock(c, { nonce = randomBytes(6).toString('hex'), projectO
  * `threads` is the pull request's review threads, given only for pull request subjects (reviewers and fixers
  * on a PR). Reviewers are told to close their own; fixers to answer.
  */
-export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads, dependency }) {
+export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads, dependency, incremental }) {
   const task = TASK[agent];
   if (!task) throw new Error(`no prompt for agent ${agent}`);
   const block = context ? issueBlock(context, { projectOnly, nonce, contract, amendments }) : '';
@@ -202,6 +202,8 @@ export function buildPrompt(agent, { subject, hop, event, data, context, contrac
       ? 'The docs hint applies to this pull request: make the fifth check of pass 4. Return at most one comment tagged `docs-hint`, naming a doc this change makes stale. A docs hint never blocks.'
       : '',
     threads ? threadsBlock(threads, { role, nonce, projectOnly }) : '',
+    // An incremental review round (#122): the package from review-round.mjs. Absent, the prompt is unchanged.
+    incremental ? incremental : '',
     context && contextRole === 'spec'
       ? `This pull request implements issue #${context.number}. Its brief and plan, below, are the spec ${agent === 'code-reviewer' ? 'you review against' : 'this pull request must meet'}.\n\n${block}`
       : context ? `${block}\n\nThe issue above is current; you need not fetch it again.${projectOnly ? ' Work from it; do not fetch the comments it leaves out.' : ''}` : '',
