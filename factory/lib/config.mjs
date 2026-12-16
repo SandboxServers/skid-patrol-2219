@@ -32,6 +32,8 @@ export const LABELS = {
   awaitingLore: 'awaiting:lore',
   // Set on a parent issue once its work packages became sub-issues (decompose.mjs). A tracker: it closes with its children.
   decomposed: 'factory:decomposed',
+  // On the weekly line-review report issue. Never agent-applied: the report is opened and upserted by apply. Never triaged.
+  lineReview: 'factory:line-review',
 };
 
 export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];

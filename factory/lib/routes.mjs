@@ -32,6 +32,8 @@ export const ROSTER = {
   'verify':               { lane: 'windows', model: 'sonnet', effort: 'medium' },
   // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
   'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
+  // Reads the week's run telemetry and proposes prompt or lens changes to the factory (issue #73). Sonnet, not Haiku: judgement over evidence.
+  'line-reviewer':        { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
 };
 
 /** A sweep runs one group per area, biggest first, up to this many; a backlog under NIT_SPLIT_AT is one group. */
@@ -351,6 +353,8 @@ function routeWake(event, payload, ctx = {}) {
     if (issue.pull_request) return { wake: [], ignore: 'pull request, not an issue' };
     // The bulk-fix checklist is the factory's own bookkeeping: triage must never run on it.
     if (labels.includes(LABELS.nits)) return { wake: [], ignore: 'the bulk-fix nits issue is not triaged' };
+    // The weekly line-review report is the factory's own bookkeeping: no agent wakes on it (issue #73).
+    if (labels.includes(LABELS.lineReview)) return { wake: [], ignore: 'the line-review report is not triaged' };
     const subject = { type: 'issue', number: issue.number };
 
     // A sub-issue made by the decompose step (#92) is planned already: triage and spec-writer never run over it.
