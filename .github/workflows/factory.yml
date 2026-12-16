@@ -301,3 +301,18 @@ jobs:
           APPLY_OUTCOME: ${{ steps.apply.outcome }}
           JOB_STATUS: ${{ job.status }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+      # Kept 30 days when a human must decide what to do with the saved bundle (publication_failed,
+      # permission_denied): `factory/cli.mjs republish --run <id>` reads it. Never the transcript.
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.finalize.outputs.preserve == 'true'
+        with:
+          name: factory-${{ matrix.wake.agent }}-preserved
+          retention-days: 30
+          if-no-files-found: warn
+          path: |
+            out/result.json
+            out/branch.bundle
+            out/wake.json
+            out/pins.json
+            out/base.json
+            out/failure.json
