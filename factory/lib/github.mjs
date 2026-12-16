@@ -2,7 +2,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
-import { factoryBotLogin } from './config.mjs';
+import { factoryBotLogin, DOCS_BRANCH } from './config.mjs';
 import { blockingOpen, diffIndex, foldSection, inlineComment, normalizeThread, partitionComments, resolvable } from './threads.mjs';
 import { setClosingLine } from './closing.mjs';
 import { isFactoryBranch } from './effects.mjs';
@@ -253,6 +253,17 @@ async function postReview(gh, e) {
   await send('COMMENT', verdictPrefix + all, []);
 }
 
+/**
+ * The open pull requests from factory/docs. Every docs decision reads them through this one query shape (route facts,
+ * the push guard, apply, republish and the duplicate check), so they all see the same answer. Throws when GitHub
+ * cannot be read or GITHUB_REPOSITORY is unset; callers turn that into "unknown", which never writes.
+ */
+export async function openDocsPrs(gh) {
+  const owner = (process.env.GITHUB_REPOSITORY ?? '').split('/')[0];
+  if (!owner) throw new Error('GITHUB_REPOSITORY is not set');
+  return gh.req('GET', `/repos/{repo}/pulls?state=open&head=${owner}:${DOCS_BRANCH}`);
+}
+
 /** Execute planned effects in order. Returns a log of what happened. */
 export async function execute(gh, effects, { dryRun = false, onEffect = null } = {}) {
   const log = [];
@@ -304,6 +315,15 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
         } catch (err) {
           // A second run (new tests for the same PR) pushes to the branch of a PR that is already open.
           if (!/422/.test(err.message) || !/already exists/i.test(err.message)) throw err;
+          if (e.head === DOCS_BRANCH) {
+            // The docs batch's pull request is the one open on factory/docs: it is adopted, and this run's body is not
+            // posted into another batch's pull request. Its commits already replaced the branch before this point.
+            const [docs] = await openDocsPrs(gh);
+            if (!docs) throw err;
+            e.result = docs;
+            note(`docs-keeper: pull request #${docs.number} from ${DOCS_BRANCH} is open; this run's body was not added to it`);
+            break;
+          }
           const owner = gh.repo.split('/')[0];
           const [open] = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
           if (!open) throw err;
@@ -325,6 +345,19 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
         if (next === current) { e.skipped = 'body already says it'; break; }
         await gh.req('PATCH', `/repos/{repo}/pulls/${e.pr}`, { body: next });
         note(`PR #${e.pr} body now says ${e.closes === false ? 'Refs' : 'Closes'} #${e.issue}`);
+        break;
+      }
+      case 'closePr': {
+        // Closes a duplicate docs pull request the factory opened. Only factory/docs is closed here, whatever the plan
+        // said: the head and the author are read live before anything is written.
+        if (e.head !== DOCS_BRANCH) throw new Error(`closePr refuses head "${e.head}": only ${DOCS_BRANCH} is closed here`);
+        const pr = await gh.req('GET', `/repos/{repo}/pulls/${e.pr}`);
+        if (pr.head?.ref !== DOCS_BRANCH) throw new Error(`closePr: #${e.pr} is not from ${DOCS_BRANCH}; left open`);
+        if (pr.user?.login !== factoryBotLogin()) throw new Error(`closePr: #${e.pr} was not opened by the factory; left open`);
+        if (pr.state !== 'open') { e.skipped = 'not open'; break; }
+        if (e.body) await gh.req('POST', `/repos/{repo}/issues/${e.pr}/comments`, { body: e.body });
+        await gh.req('PATCH', `/repos/{repo}/pulls/${e.pr}`, { state: 'closed' });
+        note(`closed duplicate docs pull request #${e.pr}; #${e.keep} stays open`);
         break;
       }
       case 'recordNits':
