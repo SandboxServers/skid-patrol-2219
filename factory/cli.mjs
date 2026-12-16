@@ -55,7 +55,7 @@ import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended 
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { decompose, blockersOf } from './lib/decompose.mjs';
-import { packageMarkerOf } from './lib/packages.mjs';
+import { packageMarkerOf, planIsDecomposed } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
 import { captureCheckpoint, committedRunMetadata } from './lib/checkpoint-capture.mjs';
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
@@ -592,12 +592,26 @@ async function issueInfo(gh, number) {
     const events = await gh.paged(`/repos/{repo}/issues/${number}/events`);
     const approval = events.filter((e) => e.event === 'labeled' && e.label?.name === LABELS.specApproved).pop();
     const prs = await gh.paged('/repos/{repo}/pulls?state=open');
+    // The shared eligibility rule (#176) needs what the approval route sees: the labels, the bot's package marker, the
+    // live blockers of a work package, and whether the pinned plan is decomposed. The comments are read only when approved.
+    const bot = factoryBotLogin();
+    const pkg = packageMarkerOf(i.body, i.user?.login, bot);
+    let planDecomposed = false;
+    if (labels.includes(LABELS.specApproved)) {
+      const comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+      const spec = findSpec({ comments: comments.map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, association: c.author_association, body: c.body ?? '' })) }, { bot });
+      planDecomposed = planIsDecomposed(spec.plan, bot);
+    }
     return {
       open: i.state === 'open',
       halted: labels.includes(LABELS.halted),
       approved: labels.includes(LABELS.specApproved),
       approvedBy: approval ? (classifySender(approval.actor) === 'human' ? 'human' : (approval.actor?.login ?? null)) : null,
       openPr: prs.some((p) => linkedIssueNumber(p.body, p.head?.ref) === number),
+      labels,
+      package: pkg,
+      planDecomposed,
+      blockers: pkg ? await blockersOf(gh, number) : undefined,
     };
   } catch (e) { console.error(`could not read issue #${number}: ${e.message}`); return undefined; }
 }

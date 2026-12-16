@@ -3,7 +3,7 @@
 // re-validates the pinned plan before it refuses or sends work to the decompose step, and decompose.mjs trusts
 // nothing it did not validate here.
 
-import { DECOMPOSITION } from './config.mjs';
+import { DECOMPOSITION, LABELS } from './config.mjs';
 
 export const PACKAGE_ID_RE = /^WP[0-9]+$/;
 const BLOCK_RE = /<!-- skid-factory:work-packages (\{[\s\S]*?\}) -->/g;
@@ -184,4 +184,48 @@ export function parsePackageMarker(text) {
 export function packageMarkerOf(body, author, bot) {
   if (!bot || author !== bot) return null;
   return parsePackageMarker(body);
+}
+
+/**
+ * Whether a plan comment's hidden block says the parent is decomposed. Only a block the factory's bot wrote counts
+ * (planBlockOf). A plan that is decomposed but invalid still counts: its work lives in sub-issues, so it is never an
+ * implementer's to start. The approval route refuses it with the reason; reconcile just leaves it alone.
+ */
+export function planIsDecomposed(comment, bot) {
+  const { block } = planBlockOf(comment, bot);
+  if (!block?.execution) return false;
+  return validatePlan(block.execution, block.work_packages).decomposed === true;
+}
+
+/**
+ * The one rule for whether an approved issue may start work (#176). The approval route, the reconcile planner and the
+ * live check on a reconcile dispatch all call it, so they cannot drift apart. Pure: no network, no clock.
+ *
+ * - A decomposed parent (the factory:decomposed label, or planDecomposed) is never eligible: its work is in sub-issues.
+ * - Any other issue is eligible unless it is a work package (packageMarker, already read as bot-authored only).
+ * - A work package is eligible only when its blockers were read and none is open. A failed or missing read fails
+ *   closed. `error` is set when the read itself failed.
+ *
+ * @param {object} p
+ * @param {string[]} [p.labels] the issue's label names
+ * @param {object|null} [p.packageMarker] the parsed marker of a bot-authored child, or null
+ * @param {{ open: number[] } | { error: string } | undefined} [p.blockers] native blockers read for a work package
+ * @param {boolean} [p.planDecomposed] whether the pinned plan's bot-written block validates as decomposed
+ * @returns {{ ok: true } | { ok: false, kind: 'decomposed-parent' | 'blocked' | 'blockers-unreadable', reason: string, open?: number[], error?: string }}
+ */
+export function approvalEligibility({ labels = [], packageMarker = null, blockers, planDecomposed = false } = {}) {
+  if (planDecomposed === true || (labels ?? []).includes(LABELS.decomposed)) {
+    return { ok: false, kind: 'decomposed-parent', reason: `is a decomposed parent (${LABELS.decomposed}): its work is in sub-issues` };
+  }
+  if (!packageMarker) return { ok: true };
+  if (blockers?.error) {
+    return { ok: false, kind: 'blockers-unreadable', reason: `has blockers that could not be read (${blockers.error})`, error: String(blockers.error) };
+  }
+  if (!blockers || !Array.isArray(blockers.open)) {
+    return { ok: false, kind: 'blockers-unreadable', reason: 'has blockers not read' };
+  }
+  if (blockers.open.length) {
+    return { ok: false, kind: 'blocked', reason: `blocked by ${blockers.open.map((n) => `#${n}`).join(', ')} (open)`, open: blockers.open };
+  }
+  return { ok: true };
 }

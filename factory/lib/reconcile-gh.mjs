@@ -9,7 +9,9 @@ import { factoryBotLogin, autofixOn, LABELS } from './config.mjs';
 import { parseMarkers } from './hop.mjs';
 import { findSpec } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
-import { windowFor, parseWatermark, atWakePoint, deliveredPr, MERGED_LOOKUP_CAP } from './reconcile.mjs';
+import { windowFor, parseWatermark, atWakePoint, deliveredPr, MERGED_LOOKUP_CAP, BLOCKER_LOOKUP_CAP } from './reconcile.mjs';
+import { blockersOf } from './decompose.mjs';
+import { packageMarkerOf, planIsDecomposed } from './packages.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Apply artifacts are kept 14 days; failed apply runs older than this are not worth a report. */
@@ -49,6 +51,10 @@ async function readIssues(gh, env, trackingIssue) {
       number: i.number, state: i.state, labels, bot: isBot(i.user), member: memberOf(i.user?.login, i.author_association, env),
       fork: false, texts: [i.body ?? '', ...comments.map((c) => c.body)], comments,
       approvedAt: null, approvedBot: false, hasBrief: false, hasPlan: false,
+      // A work package is a child the factory's bot created (#176): a human's copy of the marker does not count.
+      package: packageMarkerOf(i.body, i.user?.login, factoryBotLogin(env)),
+      // A decomposed parent: labelled, or its pinned plan's bot-written block is decomposed (approved issues only).
+      decomposed: labels.includes(LABELS.decomposed),
     };
     if (labels.includes(LABELS.specApproved)) {
       const events = await gh.paged(`/repos/{repo}/issues/${i.number}/events`);
@@ -58,6 +64,7 @@ async function readIssues(gh, env, trackingIssue) {
       const spec = findSpec({ comments: raw.map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, association: c.author_association, body: c.body ?? '' })) }, { bot: factoryBotLogin(env) });
       item.hasBrief = Boolean(spec.brief);
       item.hasPlan = Boolean(spec.plan);
+      if (planIsDecomposed(spec.plan, factoryBotLogin(env))) item.decomposed = true;
     }
     out.push(item);
   }
@@ -137,6 +144,20 @@ async function readMergedPrs(gh, issues, prs, now) {
       note(`reconcile: could not read the merged pull requests of #${i.number}: ${e.message}`);
     }
   }
+}
+
+/**
+ * Sets `blockers` on the approved work packages at the wake point, for the planner's blocked check (#176). Only a
+ * package the planner would otherwise wake is read (not decomposed, not delivered), at most BLOCKER_LOOKUP_CAP of
+ * them, lowest number first. A package past the cap keeps `blockers` undefined and is held, never woken. blockersOf
+ * reports a failed read as { error }; it never throws.
+ */
+async function readBlockers(gh, issues, prs, now) {
+  const candidates = issues
+    .filter((i) => i.package && !i.decomposed && atWakePoint(i, prs, now) && deliveredPr(i, prs) === null)
+    .sort((a, b) => a.number - b.number)
+    .slice(0, BLOCKER_LOOKUP_CAP);
+  for (const i of candidates) i.blockers = await blockersOf(gh, i.number);
 }
 
 /** One page of runs created in [from, to] (epoch ms). */
@@ -324,6 +345,7 @@ export async function readSnapshot(gh, { env = process.env, root = process.cwd()
   const issues = await readIssues(gh, env, tracking);
   const prs = await readPrs(gh, env);
   await readMergedPrs(gh, issues, prs, now);
+  await readBlockers(gh, issues, prs, now);
   const runs = await readRuns(gh, [...issues, ...prs], { since: window.since, until: now });
   const applyFailures = await readApplyFailures(gh, runs, now);
   const milestone = await readMilestone(gh, root, log);
