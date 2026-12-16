@@ -1154,7 +1154,7 @@ function docsOpened(effects) {
  * Closes any factory/docs duplicate the factory opened, keeping the lowest-numbered one (docsDuplicateEffects). A
  * failure is logged, not thrown: the pull request this run opened is already published.
  */
-async function closeDocsDuplicates(gh) {
+export async function closeDocsDuplicates(gh) {
   try {
     const fx = docsDuplicateEffects(await openDocsPrs(gh), factoryBotLogin());
     if (fx.length) await execute(gh, fx);

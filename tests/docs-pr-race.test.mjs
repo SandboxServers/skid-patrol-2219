@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { planEffects, docsDuplicateEffects } from '../factory/lib/effects.mjs';
 import { execute, openDocsPrs } from '../factory/lib/github.mjs';
-import { openDocsPrNumber, docsPushRefusal, pushBundle } from '../factory/cli.mjs';
+import { openDocsPrNumber, docsPushRefusal, pushBundle, closeDocsDuplicates } from '../factory/cli.mjs';
 import { DOCS_BRANCH, DOCS_WATERMARK, factoryBotLogin } from '../factory/lib/config.mjs';
 
 // Issue #150: two docs batches could both read "no open docs pull request" and both push and open one.
@@ -281,4 +281,33 @@ test('docs/factory.md states the three checks and the residual window (#150)', (
   assert.match(section, /After opening/);
   assert.match(section, /Residual window/);
   assert.ok(DOCS_WATERMARK, 'watermark path is configured');
+});
+
+// --- gaps: re-list failure, workflow concurrency ------------------------------------------------------------
+
+test('closeDocsDuplicates closes the newer duplicate with a comment naming the kept one', async () => {
+  await withEnv({ GITHUB_REPOSITORY: 'owner/repo', GITHUB_STEP_SUMMARY: undefined }, async () => {
+    const gh = fakeGh({ prs: [openPr(30), openPr(31)] });
+    await quiet(() => closeDocsDuplicates(gh));
+    assert.deepEqual(gh.prs.map((p) => [p.number, p.state]), [[30, 'open'], [31, 'closed']]);
+    const comment = gh.calls.find((c) => c.method === 'POST' && c.path.endsWith('/issues/31/comments'));
+    assert.match(comment.body.body, /#30/);
+  });
+});
+
+test('closeDocsDuplicates: a failed re-list is logged, does not throw, and closes nothing', async () => {
+  await withEnv({ GITHUB_REPOSITORY: 'owner/repo', GITHUB_STEP_SUMMARY: undefined }, async () => {
+    const gh = fakeGh({ prs: [openPr(30), openPr(31)], unreadable: true });
+    const { logged } = await quiet(() => closeDocsDuplicates(gh));
+    assert.ok(logged.some((l) => /docs duplicate check/.test(l)));
+    assert.equal(gh.calls.some((c) => c.method === 'PATCH'), false);
+    assert.deepEqual(gh.prs.map((p) => p.state), ['open', 'open']);
+  });
+});
+
+test('factory.yml has no workflow-level concurrency and no docs group cancels in progress', () => {
+  const yml = readFileSync(join(ROOT, '.github', 'workflows', 'factory.yml'), 'utf8');
+  assert.doesNotMatch(yml, /^concurrency:/m);
+  assert.doesNotMatch(yml, /cancel-in-progress: true/);
+  assert.match(yml, /cancel-in-progress: false/);
 });
