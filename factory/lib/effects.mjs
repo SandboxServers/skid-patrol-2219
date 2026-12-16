@@ -4,6 +4,7 @@
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin, DOCS_BRANCH } from './config.mjs';
 import { failureMarker } from './fingerprint.mjs';
 import { newRecord, setDependencyEffects, whoActsFor } from './dependency.mjs';
+import { fileProblems, checkCitations, limitPlan, prMarker, THRESHOLDS } from './line-review.mjs';
 
 /** The Lore wait a content-builder PR starts in: named assets, and who acts (FACTORY_REVIEWERS as the fallback). */
 function loreRecord(assets) {
@@ -44,6 +45,9 @@ export function isFactoryBranch(name) {
   return /^factory\/[A-Za-z0-9._\/-]{1,100}$/.test(name) && !name.includes('..') && !name.endsWith('.lock') && !name.endsWith('/');
 }
 
+/** The line review's branch: factory/line-review-<week>. */
+export const LINE_BRANCH = /^factory\/line-review-[0-9A-Za-z-]{1,40}$/;
+
 export const IMPLEMENTERS = ['cpp-implementer', 'content-builder', 'story-writer', 'nit-sweeper'];
 
 /**
@@ -75,6 +79,9 @@ export function pushPlan(agent, out, subject = {}) {
     local = remote = subject.type === 'pr' ? subject.headRef : out.branch;
   } else if (agent === 'review-fixer' && out.status === 'ready' && subject.autofix === true && subject.type === 'pr') {
     local = remote = subject.headRef;
+  } else if (agent === 'line-reviewer' && out.status === 'ready' && LINE_BRANCH.test(out.branch ?? '')) {
+    // The weekly line review's one branch per week: a new branch, pushed once, never fast-forwarded by anyone else.
+    local = remote = out.branch;
   } else if (agent === 'docs-keeper' && out.status === 'ready' && out.branch === DOCS_BRANCH) {
     // The docs batch has no pull request to fix: its one branch is factory/docs, and only one of its pull requests is open at a time.
     local = remote = DOCS_BRANCH;
@@ -676,6 +683,48 @@ function planEffectsRaw(agent, out, ctx) {
       const reason = String(out.reason ?? out.summary_markdown ?? 'no reason given').replace(/\s+/g, ' ').trim().slice(0, 200);
       fx.push({ op: 'comment', issue: n, body: say(`## Evidence: none captured\n\n${reason}`, auto('the ready ping goes out without screenshots; the tests still stand.')) });
       fx.push({ op: 'status', sha, context: STATUS.verify, state: 'error', description: `No evidence: ${reason}`.slice(0, 140), targetUrl: ctx.runUrl });
+      break;
+    }
+    case 'line-reviewer': {
+      // The weekly line review (#73) opens one pull request on factory/line-review-<week>, and only if the week's
+      // report is published: the report is what a person reads first. Only prompt and lens proposals that change
+      // allowed files reach the PR; route and model proposals stay in the report. Each kept proposal must cite
+      // a key of the candidates or watching items the reviewer was woken with (ctx.data), and the PR marks its classes for the cooldown.
+      if (out.status === 'blocked') {
+        fx.push({ op: 'note', message: `line-reviewer blocked: ${out.body_markdown.slice(0, 300)}` });
+        break;
+      }
+      if (!Array.isArray(ctx.data?.candidates)) throw new Error('line-reviewer: the wake carries no candidates; refusing to open a pull request');
+      if (!ctx.lineReport) throw new Error('line-reviewer: the week\'s line-review report is not published yet; refusing to open a pull request');
+      if (out.status !== 'ready' || !Array.isArray(out.proposals) || !out.proposals.length) {
+        fx.push({ op: 'note', message: 'line-reviewer: no change proposed this week; the report stands on its own' });
+        break;
+      }
+      if (ctx.pushed === false) {
+        fx.push({ op: 'note', message: `line-reviewer: \`${out.branch}\` was not pushed (the change failed its checks); no pull request. The report stands.` });
+        break;
+      }
+      if (!pushPlan(agent, out, subject)) throw new Error(`line-review branch "${out.branch}" cannot be pushed`);
+      const keys = new Set([...ctx.data.candidates, ...(ctx.data.watching ?? [])].flatMap((c) => c.citations ?? []));
+      const eligible = out.proposals.filter((p) => (p.kind === 'prompt' || p.kind === 'lens') && p.files.length && fileProblems(p.files).length === 0);
+      const cited = eligible.map((p) => checkCitations(p, keys)).filter(Boolean);
+      // The pushed change's size is read by the push step (cli.mjs cmdPush) and passed as ctx.changedLines; a dry run has none.
+      const { kept, extra, tooLarge } = limitPlan(cited, ctx.changedLines ?? 0);
+      if (tooLarge) {
+        fx.push({ op: 'note', message: `line-reviewer: the change is larger than ${THRESHOLDS.maxChangedLines} lines; no pull request. The report stands.` });
+        break;
+      }
+      if (!kept.length) {
+        fx.push({ op: 'note', message: 'line-reviewer: no proposal was allowed (file, kind or citation); no pull request. The report stands.' });
+        break;
+      }
+      const classes = kept.map((p) => p.class_key);
+      const lines = [
+        ...kept.map((p) => `- \`${p.class_key}\` (${p.kind}): ${p.summary} Evidence: ${p.evidence.join(', ')}. Files: ${p.files.join(', ')}.`),
+        ...(extra.length ? [`- ${extra.length} more proposal(s) were over the limit of three and are in the report only.`] : []),
+      ];
+      const body = [out.body_markdown, '### Proposals', ...lines, `Report: #${ctx.lineReport}.`, prMarker(classes)].join('\n\n');
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, body: signed(body, hop, agent) });
       break;
     }
     case 'docs-keeper': {

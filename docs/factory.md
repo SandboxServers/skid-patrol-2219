@@ -53,6 +53,22 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `spec:approved` added **by a human** to a parent whose pinned plan is decomposed (#92) | none: no implementer. The `decompose` job creates the sub-issues in the apply lane. An invalid decomposition is refused with the failed rules named | apply lane (`decompose`) |
 | `spec:approved` added **by a human** to a work package (a child from [decomposition](#decomposition)) with an open blocker | none: refused with "Not started: blocked by #a (open)". If the blockers cannot be read it fails closed the same way | none |
 | `issues` opened, carrying the work-package marker | none: a child made by decomposition is planned already, so triage and spec-writer do not run over it | none |
+| weekly schedule `0 10 * * 1` (the line review, after the nit sweep), or `workflow_dispatch` of `factory.yml` with `line_review` set | line-reviewer, only when the [line review](#line-review) thresholds pass and no candidate is in cooldown; a report is published either way | hosted |
+| `issues` labeled `factory:line-review` | none: the weekly report is not triaged | none |
+
+## Line review
+
+Once a week the factory reads its own run telemetry and proposes changes to its agents' prompts and lenses. The detection is pure and unit-tested (`factory/lib/line-review.mjs`); the facts come from the scorecards and the nits issue (`factory/lib/line-review-facts.mjs`).
+
+- **Schedule and dispatch.** The cron is `0 10 * * 1` (Monday 10:00 UTC, an hour after the nit sweep). A manual `workflow_dispatch` of `factory.yml` runs it when `line_review` is set. The route reads the schedule from `payload.schedule`, so the two crons do not share a route.
+- **Window and sample.** Seven days. The review needs at least five PRs and twenty runs in the window; below that it writes "not enough telemetry" and wakes nothing.
+- **Thresholds** (`THRESHOLDS` in `line-review.mjs`): a nit class repeats across three PRs (watch at two); a PR needs three or more fix rounds to count as slow; a stage costs over a quarter of the window's runs and at least five runs; a chain stalls twice on the same step. A class is a candidate only when it passes its threshold.
+- **Cooldown.** A class that a previous report proposed (its PR carries a `skid-factory:line-review` marker) is not proposed again for fourteen days. Candidates in cooldown are listed, not wakes.
+- **Reviewer.** `line-reviewer` (Sonnet, medium effort; `plugins/skid-factory/agents/line-reviewer.md`) reads the telemetry as data and returns at most three proposals, each citing run keys (`evidence`). It opens one PR on `factory/line-review-<week>`.
+- **Allowed files.** Only `plugins/skid-factory/agents/*.md` and `factory/tasks/*.md`. Any other path fails the bundle and the push. The PR may change at most 200 lines against `main`; a larger change is refused with a note.
+- **Route and model proposals are report-only.** The reviewer may describe a route or model change, but it lists no files for it and the effect drops it from the PR body's proposals. A human changes `factory/lib/routes.mjs` or `ROSTER`.
+- **Report.** An issue titled `Line review: week of <monday>` labeled `factory:line-review`. It starts with the hidden report marker, then the window, the sample, each candidate with its class key, signal and PRs, and the cooling and watching lists. A newer report for the same week replaces the body; an older open report is commented "Superseded by #N" and closed.
+- **Publish ordering.** The `line-review-publish` job writes the report (`node factory/cli.mjs line-review --publish`) in the apply lane, in parallel with the reviewer. The reviewer's apply reads the report number, and it fails closed (no PR) when the report is not there yet. The reviewer's run takes minutes, so the publish job normally finishes first.
 
 ## Decomposition
 

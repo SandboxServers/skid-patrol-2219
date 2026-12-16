@@ -323,7 +323,8 @@ test('factory.yml keeps the weekly schedule and manual dispatch, with no workflo
   const jobs = [...jobsBlock.matchAll(/^  ([a-z][a-z-]*):$/gm)].map((m) => m[1]);
   // `decompose` (#92) runs after route on approval of a decomposed parent; no agent runs in it.
   // `reconcile-watchdog` (#135) starts a reconcile run when the last one is stale; it holds only actions: write.
-  assert.deepEqual(jobs, ['route', 'reconcile-watchdog', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'decompose', 'apply']);
+  // `line-review-publish` (#73) writes the weekly line-review report on the line-review route only; it holds issues: write.
+  assert.deepEqual(jobs, ['route', 'reconcile-watchdog', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'decompose', 'line-review-publish', 'apply']);
 });
 
 test('the hosted agent job holds a read-only token and a per-agent concurrency group; apply has its own group', () => {

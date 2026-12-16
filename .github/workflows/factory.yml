@@ -20,6 +20,8 @@ on:
   # The nit-sweeper's weekly sweep of the bulk-fix checklist (Mondays, 09:00 UTC), and a sweep started by hand.
   schedule:
     - cron: '0 9 * * 1'
+    # The weekly line review (#73), Mondays 10:00 UTC: publishes the week's report and wakes line-reviewer only when a class clears its thresholds.
+    - cron: '0 10 * * 1'
   workflow_dispatch:
     inputs:
       republish_run:
@@ -30,6 +32,10 @@ on:
         description: 'The agent of that run (for example cpp-implementer); needed with republish_run'
         type: string
         default: ''
+      line_review:
+        description: 'Run the weekly line review now (publishes the report; may wake line-reviewer)'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -63,6 +69,7 @@ jobs:
       hosted: ${{ steps.route.outputs.hosted }}
       windows: ${{ steps.route.outputs.windows }}
       decompose: ${{ steps.route.outputs.decompose }}   # issue number of an approved, decomposed plan (#92); no agent
+      line_review: ${{ steps.route.outputs.line_review }}   # 'true' on the weekly line review (#73); its report job runs on it
     steps:
       - uses: actions/checkout@v4
         with:
@@ -615,6 +622,39 @@ jobs:
         run: node factory/cli.mjs decompose --issue "$ISSUE"
         env:
           ISSUE: ${{ needs.route.outputs.decompose }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+
+  # The weekly line review's report (#73): one issue per week, upserted, the older ones superseded. Its own job, beside
+  # the reviewer, so the report is in place before the reviewer's apply reads its number (the reviewer's run takes minutes).
+  # Default-branch code, the factory App token, no agent, no model output run. Its group is per job, not per thread.
+  line-review-publish:
+    needs: route
+    if: needs.route.outputs.line_review == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: factory-line-review-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted code only
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Publish the week's line-review report
+        run: node factory/cli.mjs line-review --publish --out out
+        env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
   apply:

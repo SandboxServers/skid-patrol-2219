@@ -2,6 +2,9 @@
 // factory changes with fixed rules. No network, no model: the caller supplies the evidence and does the I/O.
 // Thresholds live here, in one place (issue #73 brief, amendment 7773156938).
 
+/** The weekly cron the line review runs on (the nit sweep runs on 0 9 * * 1). A schedule event carries its cron, so routing can tell them apart. */
+export const LINE_REVIEW_CRON = '0 10 * * 1';
+
 export const THRESHOLDS = Object.freeze({
   windowDays: 7,
   repeatPrs: 3,            // repeated finding: the same nit class in 3+ distinct PRs within the window

@@ -26,7 +26,9 @@ import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { diagnosesOf } from './lib/fingerprint.mjs';
 import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
-import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
+import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor, isLineReviewEvent, routeLineReview } from './lib/routes.mjs';
+import { lineReviewFacts, renderReport, publishReport, reportNumber } from './lib/line-review-facts.mjs';
+import { fileProblems, THRESHOLDS } from './lib/line-review.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
 import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect } from './lib/effects.mjs';
@@ -317,6 +319,8 @@ async function cmdRoute(a) {
   if (gh) await settleSweep(gh, event, payload);
   // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
   const nits = (event === 'schedule' || event === 'workflow_dispatch') && gh ? await openNits(gh) : undefined;
+  // The weekly line review reads the window's telemetry and the open nits; only its own run reads them (#73).
+  const lineReview = gh && isLineReviewEvent(event, payload) ? await lineReviewFacts(gh) : undefined;
   // The docs batch's facts are read only when a docs decision can follow (see needsDocsFacts); offline, none are read.
   const docs = gh && needsDocsFacts(event, payload) ? await docsFacts(gh) : undefined;
   // A PR's dependency and earlier diagnoses are read live only where a route can act on them.
@@ -327,7 +331,7 @@ async function cmdRoute(a) {
   const mergeOnly = event === 'pull_request' && payload.action === 'synchronize' && gh && payload.pull_request
     ? await gatherMergeOnly(gh, { number: prNumber, pr: payload.pull_request, before: payload.before, after: payload.pull_request.head?.sha, baseSha: payload.pull_request.base?.sha, touchesOriginality: ORIGINALITY_TOUCHED(files) })
     : undefined;
-  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, blockers, ...depCtx });
+  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, blockers, lineReview, ...depCtx });
   // A carried review is written to the new head before anyone is told there is nothing to do. If the write fails,
   // the reviewers run instead: the check fails closed.
   if (decision.carry && gh) {
@@ -473,10 +477,31 @@ async function cmdRoute(a) {
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
   setOutput('decompose', decision.decompose ? String(decision.decompose.issue) : '');
+  setOutput('line_review', isLineReviewEvent(event, payload) ? 'true' : '');   // the weekly report is published by its own job (#73)
   if (decision.decompose) summary(`Decomposing #${decision.decompose.issue} into ${decision.decompose.count} sub-issues (no agent)`);
 }
 
 /** `decompose --issue N [--dry-run]`: create and link the sub-issues of an approved, decomposed plan (apply lane only). */
+/**
+ * The weekly line review (#73). Reads the window's telemetry and the open nits, works out what the reviewer would be
+ * woken for, and writes out/line-review.json. With --publish it also upserts the week's report issue (the publish job
+ * runs this with the App token). Without --publish it reads only: the report is printed.
+ */
+async function cmdLineReview(a) {
+  const now = a.now ? Date.parse(String(a.now)) : Date.now();
+  if (!Number.isFinite(now)) throw new Error('line-review --now must be a date');
+  const gh = client();
+  const facts = await lineReviewFacts(gh, { now });
+  const decision = routeLineReview({ lineReview: facts });
+  const body = renderReport({ week: facts.week, detected: facts.detected, cooling: facts.cooling, decision });
+  const outDir = String(a.out ?? 'out');
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, 'line-review.json'), JSON.stringify({ week: facts.week, decision, detected: facts.detected, cooling: facts.cooling }, null, 2));
+  if (!a.publish) { console.log(body); return; }
+  const number = await publishReport(gh, { week: facts.week, body });
+  summary(`line review: report for the week of ${facts.week} is #${number}; reviewer ${decision.wake?.length ? 'woken' : `not woken (${decision.ignore ?? 'nothing to do'})`}`);
+}
+
 async function cmdDecompose(a) {
   const issue = Number(a.issue);
   if (!Number.isInteger(issue) || issue < 1) throw new Error('decompose needs --issue <n>');
@@ -1229,7 +1254,9 @@ export async function cmdApply(a, { gh: given } = {}) {
     const threads = a.threads ? readJson(String(a.threads)) : [];
     // A dry docs-keeper plan takes the open docs pull request as `--open-docs-pr N` (or `none`); it is not read from GitHub here.
     const openDocsPr = agent === 'docs-keeper' ? dryOpenDocsPr(a['open-docs-pr']) : undefined;
-    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads, openDocsPr });
+    // A dry line review plans against the report number given as --line-report <n> (without it the plan refuses), and no pushed size.
+    const lineReport = agent === 'line-reviewer' ? (a['line-report'] ? Number(a['line-report']) : null) : undefined;
+    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads, openDocsPr, lineReport });
     console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
     return;
   }
@@ -1252,7 +1279,9 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A fix run that states closes reads its pull request's live body: updatePrBody is planned only if the closing line would change (#118).
   const livePr = IMPLEMENTERS.includes(agent) && w.subject?.type === 'pr' && w.subject.number && typeof result.closes === 'boolean'
     ? await readLivePr(gh, w.subject.number) : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir) });
+  // The line review's pull request links the week's report (published by the line-review publish job) and its pushed size (cmdPush).
+  const lineReport = agent === 'line-reviewer' ? await reportNumber(gh, w.subject?.week) : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir), lineReport, changedLines: pushed?.changedLines });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
@@ -1354,6 +1383,22 @@ const remoteTip = (branch) => {
  * smuggle a file past a path guard. Renames are off so both the old and the new path are listed.
  */
 const changedVsMain = (ref) => git(['diff', '--name-only', '--no-renames', `refs/remotes/origin/main...${ref}`]).split('\n').filter(Boolean);
+
+/** Lines a branch adds or removes relative to main (binary files count as 0). */
+const changedLinesVsMain = (ref) => git(['diff', '--numstat', '--no-renames', `refs/remotes/origin/main...${ref}`]).split('\n').filter(Boolean)
+  .reduce((n, row) => { const [add, del] = row.split('\t'); return n + (Number(add) || 0) + (Number(del) || 0); }, 0);
+
+/**
+ * The line review's branch (#73) changes agent and task prompts only, and at most THRESHOLDS.maxChangedLines lines.
+ * Checked where the branch is bundled and again where it is pushed: the trusted side never trusts the agent's side.
+ */
+function checkLineReview(ref) {
+  const bad = fileProblems(changedVsMain(ref));
+  if (bad.length) throw new Error(`line-reviewer may only change plugins/skid-factory/agents/*.md and factory/tasks/*.md; refused: ${bad.join(', ')}`);
+  const lines = changedLinesVsMain(ref);
+  if (lines > THRESHOLDS.maxChangedLines) throw new Error(`line-reviewer's change is ${lines} lines; the limit is ${THRESHOLDS.maxChangedLines}`);
+  return lines;
+}
 
 /** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
 const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
@@ -1477,6 +1522,7 @@ function cmdBundle(a) {
     const bad = docsPathViolations(changedVsMain(`refs/heads/${plan.local}`));
     if (bad.length) throw new Error(`docs-keeper may only change docs/, CLAUDE.md and ${DOCS_WATERMARK}; refused: ${bad.join(', ')}`);
   }
+  if (agent === 'line-reviewer') checkLineReview(`refs/heads/${plan.local}`);
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
 }
@@ -1510,7 +1556,9 @@ async function cmdPush(a) {
   const stale = await staleReason(client(), w.subject);
   if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
   const sha = pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject });
-  writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
+  // The line review's size is recorded for apply, which plans its pull request from it (effects, line-reviewer).
+  const changedLines = agent === 'line-reviewer' ? changedLinesVsMain(`refs/factory-incoming/${plan.remote}`) : undefined;
+  writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha, changedLines }, null, 2));
   summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
 
@@ -1523,6 +1571,7 @@ export function pushBundle({ bundle, plan, agent, result, subject }) {
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
   if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
+  if (agent === 'line-reviewer') checkLineReview(`refs/factory-incoming/${plan.remote}`);
   const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
   return git(['rev-parse', `refs/factory-incoming/${plan.remote}`]);
@@ -1920,7 +1969,7 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-export const COMMANDS = { route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+export const COMMANDS = { route: cmdRoute, 'line-review': cmdLineReview, decompose: cmdDecompose,republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
