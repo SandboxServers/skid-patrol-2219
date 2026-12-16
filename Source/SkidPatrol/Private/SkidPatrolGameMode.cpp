@@ -7,6 +7,7 @@
 #include "SkidPracticeDrone.h"
 #include "SkidCombatComponent.h"
 #include "SkidHoverMovementComponent.h"
+#include "Capture/SkidCaptureSubsystem.h"
 #include "Engine/PlayerStartPIE.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerStart.h"
@@ -21,10 +22,42 @@ ASkidPatrolGameMode::ASkidPatrolGameMode()
 	bStartPlayersAsSpectators = false;
 }
 
+void ASkidPatrolGameMode::InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage)
+{
+	// The request's scheme is applied before any controller possesses a skid, so the first context is the right one.
+	Super::InitGame(MapName, Options, ErrorMessage);
+	if (USkidCaptureSubsystem* Capture = USkidCaptureSubsystem::Get(this))
+	{
+		ESkidCaptureScheme Scheme = ESkidCaptureScheme::Classic;
+		if (Capture->GetRequestedScheme(Scheme))
+		{
+			ForceControlScheme(Scheme == ESkidCaptureScheme::Modern ? ESkidControlScheme::Modern : ESkidControlScheme::Classic);
+		}
+	}
+}
+
 void ASkidPatrolGameMode::StartPlay()
 {
 	Super::StartPlay();
 	SpawnPracticeDroneIfMissing();
+	if (USkidCaptureSubsystem* Capture = USkidCaptureSubsystem::Get(this))
+	{
+		Capture->AttachScriptedInput(GetWorld());
+	}
+}
+
+void ASkidPatrolGameMode::ForceControlScheme(ESkidControlScheme Scheme)
+{
+	bOverrideControlScheme = true;
+	ControlSchemeOverride = Scheme;
+}
+
+void ASkidPatrolGameMode::NotifyMissionEvent(FName EventName)
+{
+	if (USkidCaptureSubsystem* Capture = USkidCaptureSubsystem::Get(this))
+	{
+		Capture->NotifyCaptureEventName(EventName);
+	}
 }
 
 void ASkidPatrolGameMode::SpawnPracticeDroneIfMissing()

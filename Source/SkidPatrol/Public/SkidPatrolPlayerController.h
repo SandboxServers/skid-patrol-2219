@@ -32,6 +32,8 @@ struct SKIDPATROL_API FSkidFrameInput
 	bool bBoost = false;
 	/** Fire button held. Space, left mouse or the right trigger. */
 	bool bFire = false;
+	/** Reset pressed this frame. ApplyFrameInput runs the same path as the reset action before it applies the rest. */
+	bool bReset = false;
 	/** False when the cursor is outside the window or the ray could not be built. */
 	bool bCursorValid = false;
 	FVector CursorOrigin = FVector::ZeroVector;
@@ -69,6 +71,16 @@ public:
 
 	/** Applies one frame of input: the scheme's intent or throttle, then the aim. Called by PlayerTick. */
 	void ApplyFrameInput(const FSkidFrameInput& In);
+
+	/**
+	 * A scripted source supplies the frame in place of the devices (the capture hook). It returns false for a tick with no
+	 * frame; that tick is neutral. While a source is set, device input, Reset, Quit, Tab, the settings scheme and Fire taps
+	 * are ignored, so a capture run cannot be steered by hand.
+	 */
+	using FScriptedInputSource = TFunction<bool(FSkidFrameInput&)>;
+	void SetScriptedInputSource(FScriptedInputSource Source);
+	void ClearScriptedInputSource();
+	bool IsScriptedInput() const;
 
 	/** Switches scheme mid-run. Keeps velocity, heading, position and boost cap; clears held input; holds the aim. */
 	UFUNCTION(BlueprintCallable, Category = "Controls")
@@ -119,6 +131,8 @@ private:
 	const ASkidPatrolGameMode* GetSkidGameMode() const;
 	FSkidFrameInput SampleFrameInput() const;
 	void OnFirePressed();
+	/** The reset path: the pawn's reset and the gun's. Shared by the reset action and a scripted reset frame. */
+	void DoReset();
 	/** Adds the gun, its feedback presenter and the step binding to the pawn. Safe to call on every possession. */
 	void EnsureCombatRig(ASkidPawn* Skid);
 	/** Registers the game mode's practice drone with the gun. Cheap and repeatable. */
@@ -167,4 +181,8 @@ private:
 	TOptional<FVector2D> LastCursorScreen;
 	/** True while the mouse is the last device to set aim. The ray is then re-evaluated every frame (the camera moves under it). */
 	bool bMouseAimActive = false;
+
+	FScriptedInputSource ScriptedSource;
+	/** Fire was held on the last scripted tick. A rising edge latches one fire tap, as the device action does. */
+	bool bScriptedFirePrev = false;
 };
