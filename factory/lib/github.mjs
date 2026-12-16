@@ -24,6 +24,13 @@ export function repoFromRemote(url) {
 const localToken = () => (process.env.CI ? '' : sh('gh', ['auth', 'token']));
 const localRepo = () => repoFromRemote(sh('git', ['remote', 'get-url', 'origin']));
 
+// GitHub's `message` is often generic ("Validation Failed"); the reason sits in `errors` (a duplicate PR says
+// "already exists" only there). Keep both, so callers can match on the reason.
+function errorText(data, text) {
+  const details = (data?.errors ?? []).map((e) => (typeof e === 'string' ? e : e?.message ?? e?.code)).filter(Boolean);
+  return [data?.message ?? text, ...details].join('; ');
+}
+
 export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || localToken(), repo = process.env.GITHUB_REPOSITORY || localRepo(), api = process.env.GITHUB_API_URL || 'https://api.github.com' } = {}) {
   if (!token) throw new Error('GH_TOKEN is not set');
   if (!repo) throw new Error('GITHUB_REPOSITORY is not set');
@@ -37,7 +44,7 @@ export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKE
     if (res.status === 204) return null;
     const text = await res.text();
     const data = text ? JSON.parse(text) : null;
-    if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${data?.message ?? text}`);
+    if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}: ${errorText(data, text)}`);
     return data;
   }
   async function paged(path) {

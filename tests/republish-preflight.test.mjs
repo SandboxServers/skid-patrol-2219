@@ -1,11 +1,11 @@
 // `republish` pre-flight: each check refuses with a named outcome and makes no GitHub write.
 // Runs a copy of factory/ inside a throwaway git repo (so git sees a local origin, never the real one) against a
-// stub GitHub API on localhost that records every request.
+// stub GitHub API on localhost that records every request. No token leaves the test: the stub accepts any.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, cpSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, cpSync, rmSync, chmodSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, resolve, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -16,6 +16,7 @@ const sha = (s) => createHash('sha256').update(s).digest('hex');
 const BRIEF = 'Design brief body';
 const PLAN = 'Module plan body';
 const BOT = 'skid-patrol-factory[bot]';   // the stub's bot; the CLI under test is told the same login, not the runner's ambient one
+const PR_HEAD = 'a'.repeat(40);           // the head a PR-subject wake pinned
 
 let sandbox; let origin; let repo; let server; let base; let apiUrl;
 let api = {};          // what the stub answers, replaced per test
@@ -66,16 +67,32 @@ before(async () => {
     const bot = { login: BOT, type: 'Bot' };
     if (req.method === 'GET') {
       if (path === '/repos/o/r/issues/88') return send(200, { title: 't', state: api.state ?? 'open', user: { login: 'h' }, labels: (api.labels ?? ['spec:approved']).map((name) => ({ name })), body: '' });
-      if (path === '/repos/o/r/issues/88/comments') return send(200, [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: bot, created_at: '2026-01-01T00:00:00Z' })));
+      if (path === '/repos/o/r/issues/88/comments') return send(200, [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: c.user ?? bot, created_at: '2026-01-01T00:00:00Z' })));
       if (path === '/repos/o/r/issues/comments/11') return send(200, { id: 11, body: api.startBody ?? '', user: bot, created_at: '2026-01-01T00:00:00Z' });
+      if (path === '/repos/o/r/pulls/97') return send(200, api.pr ?? { state: 'open', body: 'Closes #88', head: { sha: api.liveHead ?? PR_HEAD, ref: 'factory/issue-88' } });
+      if (path === '/repos/o/r/pulls') return send(200, api.openPrs ?? []);   // the open-PR lookup a duplicate create falls back to
       return send(404, { message: `no stub for ${path}` });
     }
+    // GraphQL is how review threads are read: an empty thread list, so nothing is replied to.
+    if (req.method === 'POST' && path === '/graphql') return send(200, { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
     // Writes are recorded and answered, so a publish can finish against the stub.
-    if (req.method === 'POST' && path === '/repos/o/r/pulls') return send(201, { number: 97, html_url: 'https://example.test/pull/97', body: '' });
+    if (req.method === 'POST' && path === '/repos/o/r/pulls') {
+      if (api.prExists) return send(422, { message: 'Validation Failed', errors: [{ resource: 'PullRequest', code: 'custom', message: 'A pull request already exists for o:factory/issue-88.' }] });
+      return send(201, { number: 97, html_url: 'https://example.test/pull/97', body: '' });
+    }
     if (req.method === 'POST' && path === '/repos/o/r/issues/88/comments') {
       const c = { id: 1000 + (api.posted ?? []).length, body: JSON.parse(body || '{}').body ?? '' };
       api.posted = [...(api.posted ?? []), c];
       return send(201, c);
+    }
+    if (req.method === 'PATCH' && path.startsWith('/repos/o/r/issues/comments/')) {
+      // A later read must see what was written: the start comment, and a scorecard card the republish updates.
+      const id = Number(path.split('/').pop());
+      const text = JSON.parse(body || '{}').body ?? '';
+      if (id === 11) api.startBody = text;
+      const edit = (list) => list?.map((c) => (c.id === id ? { ...c, body: text } : c));
+      api = { ...api, comments: edit(api.comments), posted: edit(api.posted) };
+      return send(200, { id, body: text });
     }
     return send(201, {});
   });
@@ -92,11 +109,12 @@ const goodComments = [{ id: 1, body: BRIEF }, { id: 2, body: PLAN }];
 
 let n = 0;
 // run: the preserved run.json (publication_failed for run 123 by default); null leaves it out.
-function artifact({ res = result, bundle = 'good.bundle', pin = pins, run = { outcome: 'publication_failed', run_id: 123 } } = {}) {
+// wakeOf: the wake.json to preserve (a PR-subject or later-round wake).
+function artifact({ res = result, bundle = 'good.bundle', pin = pins, run = { outcome: 'publication_failed', run_id: 123 }, wakeOf = wake } = {}) {
   const out = join(sandbox, `out${n++}`);
   mkdirSync(out);
   const w = (f, v) => writeFileSync(join(out, f), typeof v === 'string' ? v : JSON.stringify(v));
-  w('wake.json', wake); w('result.json', res); w('pins.json', pin); w('base.json', { remote: 'factory/issue-88', tip: null });
+  w('wake.json', wakeOf); w('result.json', res); w('pins.json', pin); w('base.json', { remote: 'factory/issue-88', tip: null });
   if (run) w('run.json', run);
   if (bundle === 'good.bundle' || bundle === 'wf.bundle') cpSync(join(sandbox, bundle), join(out, 'branch.bundle'));
   else w('branch.bundle', 'not a bundle');
@@ -108,7 +126,7 @@ function republish(out, { dry = false, env = {} } = {}) {
   return new Promise((resolveRun) => {
     const p = spawn(process.execPath, [join(repo, 'factory', 'cli.mjs'), 'republish', '--run', '123', '--out', out, ...(dry ? ['--dry-run'] : [])], {
       cwd: repo,
-      env: { ...process.env, FACTORY_BOT_LOGIN: BOT, FACTORY_CAN_WRITE_WORKFLOWS: '', GITHUB_ACTOR: 'octocat', GH_TOKEN: 'x', GITHUB_REPOSITORY: 'o/r', GITHUB_API_URL: apiUrl, GITHUB_RUN_ID: '', GITHUB_STEP_SUMMARY: '', ...env },
+      env: { ...process.env, FACTORY_BOT_LOGIN: BOT, FACTORY_CAN_WRITE_WORKFLOWS: '', GITHUB_ACTOR: 'octocat', GH_TOKEN: 'x', GITHUB_REPOSITORY: 'o/r', GITHUB_API_URL: apiUrl, GITHUB_RUN_ID: '', GITHUB_RUN_ATTEMPT: '1', GITHUB_STEP_SUMMARY: '', ...env },
     });
     let stdout = ''; let stderr = '';
     p.stdout.on('data', (d) => { stdout += d; });
@@ -117,7 +135,8 @@ function republish(out, { dry = false, env = {} } = {}) {
   });
 }
 
-const noWrites = () => assert.deepEqual(requests.filter((r) => r.method !== 'GET'), [], 'a refusal must not write to GitHub');
+// GraphQL is a read (review threads), so it is not a write.
+const noWrites = () => assert.deepEqual(requests.filter((r) => r.method !== 'GET' && r.url !== '/graphql'), [], 'a refusal must not write to GitHub');
 async function refuses(out, outcome, reason) {
   const r = await republish(out);
   assert.equal(r.status, 1, r.stderr);
@@ -250,4 +269,89 @@ test('--dry-run publishes nothing: no write to GitHub and no branch on the remot
 test('a preserved run without run.json is refused: its publish outcome is unknown', async () => {
   reset();
   await refuses(artifact({ run: null }), 'validation_failed', 'the run kept no run.json');
+});
+
+// --- Coverage added for the review: a moved PR head, round and hop kept, no label or merge, no claude run,
+// --- the scorecard entry, and an open PR updated rather than duplicated.
+
+const prWake = (headSha = PR_HEAD) => ({ ...wake, subject: { type: 'pr', number: 97, headRef: 'factory/issue-88', headSha } });
+
+test('a pull request whose head moved since the run started is stale, with no write', async () => {
+  reset({ liveHead: 'b'.repeat(40) });
+  await refuses(artifact({ wakeOf: prWake() }), 'stale', 'pull request #97 moved from aaaaaaaaaaaa to bbbbbbbbbbbb while the agent ran');
+});
+
+test('a pull request whose head still matches the run passes the stale check', async () => {
+  reset(); dropRemoteBranch();
+  const r = await republish(artifact({ wakeOf: prWake() }), { dry: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).branch, 'factory/issue-88');
+  noWrites();
+});
+
+test('a republish keeps the run\'s hop and round: the PR, the start comment and the record all carry them', async () => {
+  reset(); dropRemoteBranch();
+  const out = artifact({ wakeOf: { ...wake, round: 2 } });
+  const r = await republish(out);
+  assert.equal(r.status, 0, r.stderr);
+  const marker = '<!-- skid-factory:hop=2 agent=cpp-implementer round=2 -->';
+  const [pr] = posts('/repos/o/r/pulls');
+  assert.ok(JSON.parse(pr.body).body.includes(marker), 'the PR body carries the hop marker with the round');
+  const start = requests.find((q) => q.method === 'PATCH' && q.url === '/repos/o/r/issues/comments/11');
+  assert.ok(JSON.parse(start.body).body.includes(marker), 'the start comment carries the same marker');
+  const rec = JSON.parse(readFileSync(join(out, 'republish', 'run.json'), 'utf8'));
+  assert.equal(rec.hop, 2, 'the hop is not incremented');
+});
+
+test('a republish never adds spec:approved and never merges', async () => {
+  reset(); dropRemoteBranch();
+  const r = await republish(artifact());
+  assert.equal(r.status, 0, r.stderr);
+  const labelPosts = requests.filter((q) => q.method === 'POST' && /\/issues\/\d+\/labels$/.test(q.url));
+  for (const q of labelPosts) assert.doesNotMatch(q.body, /spec:approved/, `labels written: ${q.body}`);
+  assert.equal(requests.filter((q) => /merge/i.test(q.url)).length, 0, 'no merge request');
+  assert.equal(requests.filter((q) => q.method === 'PUT').length, 0, 'no PUT (merge and similar)');
+});
+
+test('a republish never runs claude: a claude shim on PATH and in CLAUDE_BIN is never called', async () => {
+  reset(); dropRemoteBranch();
+  const shimDir = mkdtempSync(join(sandbox, 'shim-'));
+  const marker = join(shimDir, 'called');
+  const shim = join(shimDir, 'claude');
+  writeFileSync(shim, `#!/bin/sh\necho called >> "${marker}"\nexit 99\n`);
+  chmodSync(shim, 0o755);
+  const r = await republish(artifact(), { env: { CLAUDE_BIN: shim, PATH: `${shimDir}${delimiter}${process.env.PATH}` } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(existsSync(marker), false, 'republish ran claude');
+});
+
+test('the republish adds its own run to the scorecard; the original publication_failed entry is left as it was', async () => {
+  const seed = '<!-- skid-factory:scorecard {"v":1,"runs":[{"key":"123:1:cpp-implementer:2","agent":"cpp-implementer","hop":2,"outcome":"publication_failed","calls":3,"cost":0.42}],"threads":[]} -->';
+  reset({ comments: [...goodComments, { id: 500, user: { login: BOT, type: 'Bot' }, body: `**Scorecard**\n\n${seed}` }] });
+  dropRemoteBranch();
+  const r = await republish(artifact(), { env: { GITHUB_RUN_ID: '999' } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /scorecard not updated/);
+  const cardWrites = requests.filter((q) => q.method === 'PATCH' && q.url === '/repos/o/r/issues/comments/500');
+  assert.ok(cardWrites.length >= 1, 'the existing card is updated, not replaced');
+  assert.ok(posts('/repos/o/r/issues/88/comments').every((p) => !p.body.includes('skid-factory:scorecard')), 'no second card');
+  const ledger = JSON.parse(/<!-- skid-factory:scorecard (\{[\s\S]*?\}) -->/.exec(JSON.parse(cardWrites.at(-1).body).body)[1]);
+  assert.equal(ledger.runs.length, 2);
+  assert.deepEqual(ledger.runs.find((x) => x.key === '123:1:cpp-implementer:2'), { key: '123:1:cpp-implementer:2', agent: 'cpp-implementer', hop: 2, outcome: 'publication_failed', calls: 3, cost: 0.42 });
+  const rep = ledger.runs.find((x) => x.key === '999:1:cpp-implementer:2');
+  assert.ok(rep, 'the republish has its own entry');
+  assert.equal(rep.republished_from, 123);
+  assert.equal(rep.outcome, 'completed');
+  assert.equal(rep.calls, 0);
+  assert.equal(rep.cost, 0);
+});
+
+test('a republish whose PR is already open adds a comment to that PR instead of opening a second one', async () => {
+  reset({ prExists: true, openPrs: [{ number: 97, html_url: 'https://example.test/pull/97', body: '' }] });
+  dropRemoteBranch();
+  const r = await republish(artifact());
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(posts('/repos/o/r/pulls').length, 1, 'one attempt to open; GitHub refused it as a duplicate');
+  assert.equal(posts('/repos/o/r/issues/97/comments').length, 1, 'the body goes to the open PR');
+  assert.ok(posts('/repos/o/r/issues/88/comments').some((p) => JSON.parse(p.body).body === 'Pull request #97 updated.'));
 });
