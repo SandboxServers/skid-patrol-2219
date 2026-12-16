@@ -211,3 +211,17 @@ test('the repo milestone.json reads as delivered: every linked brief is opened, 
   for (const i of linked) assert.deepEqual([items[i.file].opened, items[i.file].merged], [true, true], i.file);
   assert.deepEqual([items['08-playtest-build.md'].opened, items['08-playtest-build.md'].merged], [false, false]);
 });
+
+test('docs describe the milestone link step, and milestone.json keeps the keys other readers use', async () => {
+  const fs = await import('node:fs');
+  const factoryDoc = fs.readFileSync(join(ROOT, 'docs', 'factory.md'), 'utf8');
+  const m1 = fs.readFileSync(join(ROOT, 'docs', 'milestones', 'M1.md'), 'utf8');
+  assert.match(factoryDoc, /milestone\.json/);
+  assert.match(factoryDoc, /items/);
+  assert.match(m1, /milestone\.json/);
+  assert.match(m1, /items|link/i);
+  const ms = JSON.parse(fs.readFileSync(join(ROOT, 'factory', 'milestone.json'), 'utf8'));
+  assert.equal(typeof ms.id, 'string');
+  assert.equal(typeof ms.name, 'string');
+  assert.ok(Array.isArray(ms.items));
+});
