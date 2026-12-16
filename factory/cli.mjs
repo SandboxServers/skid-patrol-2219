@@ -58,7 +58,9 @@ import { packageMarkerOf } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
 import { captureCheckpoint } from './lib/checkpoint-capture.mjs';
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
-import { resolveForSubject, postPointer } from './lib/checkpoint-gh.mjs';
+import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
+import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
+import { tmpdir } from 'node:os';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
@@ -663,6 +665,32 @@ export function telemetry({ agent, w, model, effort, started, stdout, outcome, m
 }
 
 /** `gh` may be injected (tests); otherwise the job's own client is used. */
+/**
+ * Resume an implementer from its checkpoint (#91, part 2b-ii): restore the resolver's pick into the checkout, or say why
+ * not. Returns the run.json fields and the restore's context for the prompt. A checkpoint is evidence only: this
+ * publishes nothing, and any failure leaves the checkout as it was, so the run starts fresh.
+ */
+export function resumeImplementer({ resolutionPath, subject, repo }) {
+  const fresh = { resumed_from: null, checkpoint_skipped: [], resume_saved_commits: null, resume: null };
+  if (!existsSync(resolutionPath)) return fresh;
+  let res;
+  try { res = JSON.parse(readFileSync(resolutionPath, 'utf8')); }
+  catch { return { ...fresh, checkpoint_skipped: [{ run: null, step: 'resolve', reason: 'the checkpoint resolution could not be read' }] }; }
+  const skipped = Array.isArray(res.skipped) ? res.skipped.map((s) => ({ run: s.run ?? null, step: String(s.step ?? 'resolve'), reason: String(s.reason ?? '').slice(0, 300) })) : [];
+  if (!res.chosen) return { ...fresh, checkpoint_skipped: skipped };
+  const chosen = chosenFromResolution({ chosen: res.chosen });
+  if (!chosen) return { ...fresh, checkpoint_skipped: [...skipped, { run: res.chosen.run ?? null, step: 'integrity', reason: 'the checkpoint artifact no longer verifies: starting fresh' }] };
+  const r = restoreCheckpoint({ chosen, subject, repo });
+  if (!r.ok) return { ...fresh, checkpoint_skipped: [...skipped, { run: chosen.pointer.runId, step: r.step, reason: String(r.reason).slice(0, 300) }] };
+  return {
+    resumed_from: r.resumed,
+    checkpoint_skipped: skipped,
+    resume_saved_commits: r.saved_commits,
+    // `prior` is the checkpointed run's own account (#91). It goes into the prompt only, never into run.json.
+    resume: { ...r.resumed, saved_commits: r.saved_commits, patch: r.patch, prior: r.prior },
+  };
+}
+
 export async function cmdRun(a, { gh: given } = {}) {
   const started = Date.now();
   const w = parseWake(a);
@@ -684,10 +712,13 @@ export async function cmdRun(a, { gh: given } = {}) {
   let work = null;
   // The review round's fields (review_mode, triggers, changed paths, audit), set once a code-reviewer round is planned.
   let roundFields = null;
+  // The resume fields (#91): what a checkpoint restore did, or why none happened. Implementers only.
+  let resumeFields = {};
   const record = (outcome, modelCalls, stdout) => {
     const t = { ...telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) }), queued_s: queued };
     if (work) t.work = work;
     if (roundFields) Object.assign(t, roundFields);
+    Object.assign(t, resumeFields);
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
     summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
   };
@@ -743,6 +774,15 @@ export async function cmdRun(a, { gh: given } = {}) {
   }
   writeFileSync(join(outDir, 'pins.json'), JSON.stringify(pinsRecord(contract), null, 2));
   if (IMPLEMENTERS.includes(agent)) work = { criteria: contract?.brief ? parseCriteria(contract.brief.body ?? '').length : null, review_round: w.round ?? 0 };
+  // Resume (#91): an implementer's validated checkpoint goes back into the checkout before the model runs. `--resume`
+  // names the resolution file; by default it is the one the resolve step wrote beside the run's output.
+  let resume;
+  if (IMPLEMENTERS.includes(agent)) {
+    const r = resumeImplementer({ resolutionPath: String(a.resume ?? join(outDir, 'checkpoint-resolution.json')), subject: w.subject ?? {}, repo: process.cwd() });
+    resume = r.resume ?? undefined;
+    resumeFields = { resumed_from: r.resumed_from, checkpoint_skipped: r.checkpoint_skipped, resume_saved_commits: r.resume_saved_commits };
+    summary(r.resume ? `resumed from checkpoint ${r.resume.run} (${r.resume.action})` : `starting fresh${r.checkpoint_skipped.length ? `: ${r.checkpoint_skipped.map((s) => s.reason).join('; ')}` : ''}`);
+  }
 
   if (agent === 'verify') {
     // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
@@ -826,7 +866,7 @@ export async function cmdRun(a, { gh: given } = {}) {
       console.error(`incremental review: this round runs in full; the plan could not be made: ${e.message}`);
     }
   }
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental });
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental, resume });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -1367,18 +1407,21 @@ const briefReason = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 200);
 async function cmdCheckpointResolve(a) {
   const w = parseWake(a);
   const subject = w.subject ?? {};
+  const agent = a.agent ?? w.agent;
+  // Only implementers resume (#91). Anyone else exits before any GitHub call.
+  if (!IMPLEMENTERS.includes(agent)) { summary(`checkpoint: none for ${agent ?? 'unknown agent'} (only implementers resume)`); return; }
   const out = String(a.out ?? 'out');
-  const artifactsDir = String(a.artifacts ?? join(out, 'checkpoint-artifacts'));
-  const tip = spawnSync('git', ['rev-parse', '--verify', '-q', 'origin/main'], { cwd: ROOT, encoding: 'utf8' });
+  const artifactsDir = String(a.artifacts ?? join(process.env.RUNNER_TEMP || tmpdir(), 'checkpoint-artifacts'));
+  const tip = spawnSync('git', ['rev-parse', '--verify', '-q', 'origin/main'], { cwd: process.cwd(), encoding: 'utf8' });
   const defaultTip = tip.status === 0 ? tip.stdout.trim() : null;
   let r;
   try {
-    r = await resolveForSubject({ gh: client(), subject, artifactsDir, deps: gitDeps(ROOT), defaultTip });
+    r = await resolveForSubject({ gh: client(), subject, artifactsDir, deps: gitDeps(process.cwd()), defaultTip, download: ghRunDownload });
   } catch (e) {
     r = { chosen: null, skipped: [{ run: null, step: 'resolve', reason: briefReason(e) }] };
   }
   const chosen = r.chosen
-    ? { run: r.chosen.pointer.runId, artifact: r.chosen.pointer.artifact, action: r.chosen.action, changed: r.chosen.changed, drift: r.chosen.drift, reason: r.chosen.reason }
+    ? { run: r.chosen.pointer.runId, artifact: r.chosen.pointer.artifact, dir: r.chosen.dir, action: r.chosen.action, changed: r.chosen.changed, drift: r.chosen.drift, reason: r.chosen.reason }
     : null;
   mkdirSync(out, { recursive: true });
   const body = { v: 1, subject: { type: subject.type ?? null, number: subject.number ?? null }, chosen, skipped: r.skipped };

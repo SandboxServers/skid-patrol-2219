@@ -7,8 +7,9 @@ import { parsePointers, planRetention, resolveCheckpoint, supersededBody, gitDep
 import { findAmendments, isAmendment, resolveContract } from './contract.mjs';
 import { factoryBotLogin, LABELS } from './config.mjs';
 import { issueContext, linkedIssueNumber, resolveAmendPermissions } from './github.mjs';
-import { existsSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { basename, dirname, join } from 'node:path';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -27,16 +28,45 @@ export function normaliseComment(c) {
   };
 }
 // An artifact name is one directory name: no separators, no parent references, nothing a path could escape with.
-const SAFE_ARTIFACT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-/** The artifact directory a pointer names, inside `dir`, or null when the name is unsafe or nothing was downloaded there. */
-export function artifactDir(dir, artifact) {
-  if (typeof artifact !== 'string' || !SAFE_ARTIFACT.test(artifact) || artifact.includes('..')) return null;
-  const path = join(dir, artifact);
-  return existsFile(join(path, 'manifest.json')) ? path : null;
-}
+export const SAFE_ARTIFACT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const existsFile = (p) => { try { return existsSync(p) && statSync(p).isFile(); } catch { return false; } };
+
+/**
+ * The directory one run's artifact is downloaded to: `<artifactsDir>/<run id>/<artifact>`. Each run has its own
+ * directory, so two runs that share an artifact name (every implementer run uses the same one) never share a path.
+ * Null when the run id or the artifact name is not safe to use as a path.
+ */
+export function checkpointDir(artifactsDir, runId, artifact) {
+  if (!/^\d{1,20}$/.test(String(runId ?? '')) || !SAFE_ARTIFACT.test(String(artifact ?? '')) || String(artifact).includes('..')) return null;
+  return join(artifactsDir, String(runId), String(artifact));
+}
+
+/**
+ * The directory holding a pointer's checkpoint, or null. A directory already holding a manifest is used as it is;
+ * otherwise `download(runId, artifact, dir)` fills it, and the directory counts only if the manifest is there after.
+ */
+export function loadCheckpointDir(artifactsDir, pointer, download = null) {
+  const dir = checkpointDir(artifactsDir, pointer?.runId, pointer?.artifact);
+  if (!dir) return null;
+  if (existsFile(join(dir, 'manifest.json'))) return dir;
+  if (!download) return null;
+  download(String(pointer.runId), String(pointer.artifact), dir);
+  return existsFile(join(dir, 'manifest.json')) ? dir : null;
+}
+
+/**
+ * The real download: `gh run download <run> --name <artifact> --dir <dir>`, into the run's own directory. Returns
+ * whether the download succeeded. Only the GitHub CLI runs here, with the job's read-only token.
+ */
+export function ghRunDownload(runId, artifact, dir) {
+  const args = ['run', 'download', runId, '--name', artifact, '--dir', dir];
+  const repo = process.env.GITHUB_REPOSITORY ?? '';
+  if (/^[\w.-]+\/[\w.-]+$/.test(repo)) args.push('--repo', repo);
+  mkdirSync(dir, { recursive: true });
+  const r = spawnSync('gh', args, { cwd: process.cwd(), encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+  return !r.error && r.status === 0;
+}
 
 /**
  * The contract as it stands now, mapped onto the pins a checkpoint recorded (see restoreDecision). A contract that does
@@ -95,10 +125,11 @@ export async function liveCurrent(gh, subject) {
 }
 
 /**
- * Resolve the checkpoint for a subject: its bot-posted pointers (newest first), the live state, and the artifacts
- * already downloaded under `artifactsDir`. Never throws: any failure is a fresh start, recorded as the reason.
+ * Resolve the checkpoint for a subject: its bot-posted pointers (newest first), the live state, and each pointer's
+ * artifact, read from its run's directory under `artifactsDir` or downloaded there with `download`. Never throws: any
+ * failure is a fresh start, recorded as the reason.
  */
-export async function resolveForSubject({ gh, subject, artifactsDir, deps, defaultTip = null, bot = factoryBotLogin(), now = new Date() }) {
+export async function resolveForSubject({ gh, subject, artifactsDir, deps, defaultTip = null, bot = factoryBotLogin(), now = new Date(), download = null }) {
   try {
     const comments = (await gh.paged(`/repos/{repo}/issues/${subject.number}/comments`)).map(normaliseComment);
     const pointers = parsePointers(comments, { bot, now });
@@ -106,7 +137,7 @@ export async function resolveForSubject({ gh, subject, artifactsDir, deps, defau
     const current = await liveCurrent(gh, subject);
     return resolveCheckpoint({
       pointers,
-      load: (p) => artifactDir(artifactsDir, p.artifact),
+      load: (p) => loadCheckpointDir(artifactsDir, p, download),
       subject,
       defaultTip,
       current,
@@ -116,6 +147,32 @@ export async function resolveForSubject({ gh, subject, artifactsDir, deps, defau
   } catch (e) {
     return { chosen: null, skipped: [{ run: null, step: 'resolve', reason: `could not resolve: ${String(e?.message ?? e).split('\n')[0].slice(0, 200)}` }] };
   }
+}
+
+/**
+ * The resolver's pick, read back from a resolution file for `restoreCheckpoint` (#91, part 2b-ii). The artifact
+ * directory the pick names is read again and its seal checked, and its run id and artifact name must match the file.
+ * Returns the chosen shape `restoreCheckpoint` takes, or null when the artifact no longer verifies.
+ */
+export function chosenFromResolution(resolution) {
+  const c = resolution?.chosen;
+  if (!c || typeof c !== 'object' || typeof c.dir !== 'string' || !c.dir) return null;
+  const artifact = String(c.artifact ?? '');
+  const dir = c.dir;
+  const runDir = dirname(dir);
+  if (!SAFE_ARTIFACT.test(artifact) || basename(dir) !== artifact || basename(runDir) !== String(c.run)) return null;
+  if (!existsFile(join(dir, 'manifest.json'))) return null;
+  let manifest;
+  try { manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')); } catch { return null; }
+  if (!verifyManifest(manifest) || String(manifest.run_id) !== String(c.run)) return null;
+  return {
+    pointer: { runId: String(c.run), artifact },
+    dir,
+    manifest,
+    action: c.action,
+    changed: Array.isArray(c.changed) ? c.changed : [],
+    drift: Array.isArray(c.drift) ? c.drift : [],
+  };
 }
 
 /** The calendar day (UTC, YYYY-MM-DD) a pointer expires: RETENTION_DAYS after the checkpoint was made. Null if unreadable. */

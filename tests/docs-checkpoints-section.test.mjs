@@ -22,11 +22,18 @@ test('every function the Checkpoints section names is exported by checkpoint.mjs
   }
 });
 
-test('the docs say what is not built yet, so no one reads a resume into the capture or the pointers', () => {
-  assert.match(section, /Not built yet/);
-  assert.match(section, /part 2b-ii/);
-  assert.match(section, /Nothing consumes that decision yet/);
-  assert.match(section, /the next run starts fresh, as before/);
+test('the docs describe what is built: the resume outcomes, the fresh-start fallback and the run.json fields', () => {
+  assert.doesNotMatch(section, /Not built yet/);
+  assert.doesNotMatch(section, /Nothing consumes that decision yet/);
+  assert.match(section, /\*\*Resume\.\*\*/);
+  assert.match(section, /Identical pin: resume/);
+  assert.match(section, /restore-start only/);
+  assert.match(section, /refuse\.\*\*/);
+  assert.match(section, /starts fresh/);
+  assert.match(section, /`resumed_from`/);
+  assert.match(section, /`checkpoint_skipped`/);
+  assert.match(section, /`resume_saved_commits`/);
+  assert.match(section, /A resume never publishes/);
 });
 
 // The checkpoint modules that may import checkpoint.mjs directly: the pure rules, the agent-side capture, the

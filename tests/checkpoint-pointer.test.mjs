@@ -4,13 +4,14 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildManifest, pointerComment, CHECKPOINT_MARKER } from '../factory/lib/checkpoint.mjs';
 import { supersededBody } from '../factory/lib/checkpoint-resolve.mjs';
-import { artifactDir, expiryOf, postPointer, resolveForSubject } from '../factory/lib/checkpoint-gh.mjs';
+import { checkpointDir, expiryOf, loadCheckpointDir, postPointer, resolveForSubject } from '../factory/lib/checkpoint-gh.mjs';
 
 const REAL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BOT = 'factory-bot[bot]';
@@ -65,16 +66,95 @@ const botPointer = (id, runId, createdAt = '2026-12-01T00:00:00Z') => ({
 
 const writesOf = (gh) => gh.state.calls.filter((c) => c.method !== 'GET');
 
-test('artifactDir accepts one plain directory name that holds a manifest, and refuses anything a path could escape with', () => {
+test('checkpointDir gives each run its own directory, and refuses a run id or artifact name that is not a plain path', () => {
   const dir = tmp('ckpt-art-');
-  mkdirSync(join(dir, ARTIFACT));
-  writeFileSync(join(dir, ARTIFACT, 'manifest.json'), '{}');
-  assert.equal(artifactDir(dir, ARTIFACT), join(dir, ARTIFACT));
+  assert.equal(checkpointDir(dir, '101', ARTIFACT), join(dir, '101', ARTIFACT));
+  assert.notEqual(checkpointDir(dir, '101', ARTIFACT), checkpointDir(dir, '102', ARTIFACT), 'same artifact name, different runs');
   for (const bad of ['../x', 'a/b', 'a\\b', '..', 'a..b', '', '.hidden', 'x'.repeat(200), null]) {
-    assert.equal(artifactDir(dir, bad), null, `refused ${JSON.stringify(bad)}`);
+    assert.equal(checkpointDir(dir, '101', bad), null, `artifact ${JSON.stringify(bad)} refused`);
   }
-  mkdirSync(join(dir, 'empty'));
-  assert.equal(artifactDir(dir, 'empty'), null, 'no manifest, no artifact');
+  for (const bad of ['', '1/2', '../1', 'abc', '1 2', '1'.repeat(21), null]) {
+    assert.equal(checkpointDir(dir, bad, ARTIFACT), null, `run ${JSON.stringify(bad)} refused`);
+  }
+});
+
+test('loadCheckpointDir downloads into the run\'s own directory once, and uses it from then on', () => {
+  const dir = tmp('ckpt-load-');
+  const calls = [];
+  const download = (runId, artifact, target) => {
+    calls.push(target);
+    if (runId !== '101') return false;
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, 'manifest.json'), '{}');
+    return true;
+  };
+  assert.equal(loadCheckpointDir(dir, { runId: '102', artifact: ARTIFACT }, download), null, 'a failed download is no artifact');
+  assert.equal(loadCheckpointDir(dir, { runId: '101', artifact: ARTIFACT }, download), join(dir, '101', ARTIFACT));
+  assert.equal(loadCheckpointDir(dir, { runId: '101', artifact: ARTIFACT }, download), join(dir, '101', ARTIFACT));
+  assert.equal(loadCheckpointDir(dir, { runId: '101', artifact: ARTIFACT }), join(dir, '101', ARTIFACT), 'no download needed');
+  assert.deepEqual(calls, [join(dir, '102', ARTIFACT), join(dir, '101', ARTIFACT)]);
+  assert.equal(loadCheckpointDir(dir, { runId: '103', artifact: ARTIFACT }), null, 'no download, nothing there');
+});
+
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+const BASE = 'b'.repeat(40);
+const TIP = 'c'.repeat(40);
+
+/** A sealed checkpoint for one run, with the bundle bytes its manifest hashes, as the artifact directory holds them. */
+function artifactFor(runId, { truncated = false } = {}) {
+  const bundle = Buffer.from(`bundle of run ${runId}`);
+  const manifest = buildManifest({
+    runId, agent: AGENT, hop: 1, round: 0, subject: SUBJECT, baseSha: BASE, tipSha: TIP,
+    branch: 'factory/issue-91', commits: [], files: [], contract: CONTRACT, status: 'interrupted', progress: 'stopped',
+    bundleSha256: sha256(bundle), patchSha256: null, truncated,
+  });
+  return { manifest, bundle };
+}
+
+/** Git answers for the resolver's checks, as if the bundle were valid, based on the default branch and at its tip. */
+const fakeDeps = () => ({
+  defaultRef: 'origin/main',
+  isAncestor: () => true,
+  verifyBundle: () => null,
+  bundleHeader: () => ({ prerequisites: [BASE], refs: [{ ref: 'refs/heads/factory/issue-91', sha: TIP }] }),
+  fetchBundle: () => ({ sha: TIP, ref: null }),
+  commitChanges: () => ({ entries: [], text: '' }),
+  applyCheck: () => null,
+  dropRef: () => {},
+});
+
+test('two runs with the same artifact name each read their own directory, through the download path', async () => {
+  const artifactsDir = tmp('ckpt-two-');
+  const stored = { 102: artifactFor('102', { truncated: true }), 101: artifactFor('101') };
+  const downloads = [];
+  const download = (runId, artifact, dir) => {
+    downloads.push(dir);
+    const a = stored[runId];
+    if (!a) return false;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(a.manifest));
+    writeFileSync(join(dir, 'branch.bundle'), a.bundle);
+    return true;
+  };
+  const pointer = (id, runId, integrity, createdAt) => ({
+    id, body: pointerComment({ runId, artifact: ARTIFACT, integrity, expires: '2099-01-01' }),
+    user: { login: BOT, type: 'Bot' }, created_at: createdAt,
+  });
+  const gh = fakeGh([
+    pointer(8101, '101', stored[101].manifest.integrity, '2026-12-01T00:00:00Z'),
+    pointer(8102, '102', stored[102].manifest.integrity, '2026-12-02T00:00:00Z'),
+  ]);
+  const args = { gh, subject: SUBJECT, artifactsDir, deps: fakeDeps(), defaultTip: BASE, bot: BOT, download };
+  const r = await resolveForSubject(args);
+  // The newest is refused as truncated, which only holds if its own manifest was read. The older one is then read from
+  // its own directory: it gets past the truncation check and is refused at the contract step, which needs a live brief.
+  assert.equal(r.chosen, null);
+  assert.deepEqual(r.skipped.map((s) => [s.run, s.step]), [['102', 'truncated'], ['101', 'contract']], JSON.stringify(r.skipped));
+  assert.deepEqual(downloads, [join(artifactsDir, '102', ARTIFACT), join(artifactsDir, '101', ARTIFACT)]);
+  // A second resolve uses the directories it already has: nothing is downloaded again, and nothing is written.
+  await resolveForSubject(args);
+  assert.equal(downloads.length, 2);
+  assert.deepEqual(writesOf(gh), []);
 });
 
 test('postPointer posts one bot pointer for a kept checkpoint and writes nothing else', async () => {
