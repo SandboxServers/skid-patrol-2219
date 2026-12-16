@@ -35,7 +35,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | issue opened | triage | hosted |
 | `needs-spec` added | spec-writer | hosted |
 | `needs-plan` added | architect | hosted |
-| `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), `kind:systems`/`bug`/`chore` cpp-implementer (Windows). Refused, with a comment saying why, unless the issue has exactly one kind, no `blocker`, a design brief, and (systems) a module plan | |
+| `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), `kind:systems`/`bug`/`chore` cpp-implementer (Windows). Refused, with a comment saying why, unless the issue has exactly one kind, a design brief, and (systems) a module plan. Re-adding it on an issue carrying `blocker` is the retry: the route removes `blocker` with the dispatch and the start comment says so (no hand removal). | |
 | PR opened / ready | test-engineer (Windows; hosted when every changed file is harness: `factory/`, `plugins/`, `tests/`, `docs/`, `.github/`, non-Unreal `scripts/`, root `.md`/`.json`; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
 | PR pushed | code-reviewer; originality-reviewer when story or art-brief files change. A [merge-only push](#merge-only-pushes) (the PR's own change is unchanged; only `main` was merged in) wakes neither: their last verdicts are carried to the new head, and the skip is logged with the SHA it carried from | hosted |
 | `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
@@ -185,7 +185,13 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 
 The check runs in its own `ready` job after apply (`factory/lib/ready.mjs`, `node factory/cli.mjs ready`). That job is serialized per PR by the concurrency group `factory-ready-pr-<n>` in `.github/workflows/factory.yml`, so two reviewers that finish together never race: the group has no agent in its key. The check posts the ping first, then re-reads the PR's comments; the lowest comment id carrying this head SHA's marker wins, and a losing post deletes itself and sends no reviewer request or label. It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
-After a [merge-only push](#merge-only-pushes), Factory CI, perf and this check still run on the new head. A carried review is still a pass on the new head, so the check can ping. If the old head already pinged, the new head gets a quiet marker comment only (`<!-- skid-factory:ready sha=… -->` with a note that the review of the earlier commit still stands): no review request, no label, no @mention, so nobody is notified twice for the same change.
+**The `factory:ready` label.** A ping also adds the label `factory:ready` to the PR, so `is:open label:factory:ready` lists the pull requests waiting on a person. It is set in two ways:
+- with the ping, after the review request and the comment;
+- as a label-only re-add, when the head was already announced but the label is missing (for example, a red signal took it off and the same head went green again). That posts no comment, no request and no @mention.
+
+The factory removes it on any red signal on the head it was set for: a new head commit (`synchronize`), the PR closing, a non-success status (code-review, perf, verify, or a blocking review that sets code-review to failure), a red Factory CI run, `factory:halted`, or a head that moved while the label was being written. Only the factory sets or removes it. It is outside the agent allowlist, so an agent result can't add it, and the `factory:labels` setup step creates it (see Repository setup).
+
+After a [merge-only push](#merge-only-pushes), Factory CI, perf and this check still run on the new head. A carried review is still a pass on the new head, so the check can ping. If the old head already pinged, the new head gets a quiet marker comment only (`<!-- skid-factory:ready sha=… -->` with a note that the review of the earlier commit still stands): no review request and no @mention, so nobody is notified twice for the same change. The `factory:ready` label is added again if it is missing.
 
 ## Acting on reviews
 
@@ -294,7 +300,7 @@ Before the model is called, the run checks each pinned comment still exists and 
 
 Agent checkouts use the head SHA the event named, not whatever the branch points at by the time the job starts; `git switch -C` then gives a branch to commit on. Before `push` or `apply` acts on a pull request, it re-reads the PR: if it is closed, or its head has moved to a commit that isn't the reviewed one (or the factory's own push from this run), the result is dropped with a note in the job summary. A review of an old commit never lands on a new one.
 
-An implementer that reports `ready` but pushed no commits gets a "Blocked" comment and `blocker`, not an empty pull request.
+An implementer that reports `ready` but pushed no commits gets a "Blocked" comment and `blocker`, not an empty pull request. Re-adding `spec:approved` retries the run and clears `blocker`.
 
 ## Schema rollout
 
@@ -354,7 +360,7 @@ Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcom
 | Outcome | Meaning | What happens next |
 |---|---|---|
 | `completed` | The result was validated and published. | Nothing. |
-| `blocked` | The factory stopped before the work could finish (a pinned contract was edited, a prerequisite was missing, or the agent reported a blocker). | A human fixes the named cause. For a pinned contract change, edit the contract, then remove and re-add `spec:approved`. |
+| `blocked` | The factory stopped before the work could finish (a pinned contract was edited, a prerequisite was missing, or the agent reported a blocker). | A human fixes the named cause. For a pinned contract change, edit the contract, then remove and re-add `spec:approved`. Re-adding `spec:approved` also clears `blocker` (no hand removal). |
 | `rejected` | The factory refused the request itself (a non-human approval, an issue with no single kind). | A human corrects the issue and re-applies the label. |
 | `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped (`disposition: dropped`). Such a run used to be recorded as `result`; it is now always `stale`. | None; the new head gets its own run. |
 | `cancelled` | The Actions run was cancelled. | Re-trigger the event, or re-add the label. |
@@ -416,7 +422,7 @@ Models and reasoning effort per agent are in `ROSTER` and in each agent's frontm
 - **Forks never reach the Windows box**: `route` ignores fork PRs and the self-hosted jobs repeat the check.
 - **Reconcile never touches gates or spends model time.** It never adds or removes `spec:approved`, never adds a label outside the allowlist, and its only wake is a `factory.reconcile` dispatch that `route` re-checks. Its job that holds write access reads only the plan artifact from the scan job, not GitHub. A bot-added `spec:approved` is still refused by `route` and reported by reconcile.
 - **Reconcile loops are cut.** The factory workflow has no `unlabeled` trigger, so reconcile's own label edits wake nothing. Each repair carries the hop marker (`agent=reconcile`) and is capped at 2 attempts per item per state. Its hop and round are checked against the same caps as any agent wake.
-- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label. `factory:nits` is not on the list: only the factory sets it, on the bulk-fix issue it creates.
+- **Label allowlist**: agents may add `kind:`, `area:`, `priority:`, `severity:`, `blocker`, `playtest`; never a gate label. `factory:nits` and `factory:ready` are not on the list: only the factory sets them (`factory:nits` on the bulk-fix issue it creates, `factory:ready` on a PR once its checks are green and a person is pinged). The factory also removes `blocker` when a human re-approves the issue.
 - **One run per thread and agent**: the agent and apply jobs carry `concurrency` keyed on the issue or PR and the agent, so runs of one agent on one thread queue in order. There is no workflow-level group: GitHub keeps only one pending run per group and cancels the others, which dropped the `needs-spec` wake when triage added three labels at once.
 - **Review fixes stay on factory branches**: `review.changes` is ignored unless the PR is from this repository (not a fork: a dispatch skips the workflow's fork check, so `route` repeats it), open, not halted, still at the reviewed commit (so a second reviewer's feedback on an old push doesn't wake the implementer again), on a `factory/` branch, and opened by an implementer.
 
@@ -517,7 +523,7 @@ Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes p
 
 1. `node factory/setup-app.mjs` creates the factory bot as a GitHub App from a manifest. It opens your browser; you click *Create GitHub App*, then *Install* (choose this repository only). It asks for Contents, Issues, Pull requests and Commit statuses read/write, plus Metadata read, with no webhook. It then sets variable `FACTORY_APP_ID`, variable `FACTORY_BOT_LOGIN` and secret `FACTORY_APP_PRIVATE_KEY`, piping the key straight to `gh secret set` so it never touches disk.
 2. Run `claude setup-token` and store the result: `gh secret set CLAUDE_CODE_OAUTH_TOKEN`.
-3. `npm run factory:labels` creates the labels.
+3. `npm run factory:labels` creates the labels, including `factory:ready` (new with #80: run it once after pulling this change, or the ready label cannot be added).
 4. `pwsh scripts/setup/register-runner.ps1` registers the workstation as the runner (`self-hosted, windows, unreal`). It installs the latest `actions/runner` after checking its SHA-256 against GitHub's published digest, and starts it at logon from the Startup folder; use `-AsService` in an elevated shell for a Windows service instead. The repository is public, so the script also sets *require approval for all outside contributors* on fork workflows; the workflows already keep fork code off the runner.
 5. Branch protection on `main`: require a PR with one approving review and the Factory CI checks `harness` and `unreal`. Once the App is installed, also require `factory/code-review`, `factory/originality` and `factory/perf`.
 

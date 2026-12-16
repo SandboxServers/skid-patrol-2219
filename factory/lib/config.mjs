@@ -18,6 +18,8 @@ export const LABELS = {
   specApproved: 'spec:approved',
   inPr: 'factory:in-pr',
   halted: 'factory:halted',
+  /** Set only by the factory when every check is green and a human is pinged; removed on any red signal or new head. */
+  ready: 'factory:ready',
   autofix: 'factory:autofix',
   noAutofix: 'factory:no-autofix',
   duplicate: 'duplicate',

@@ -25,7 +25,7 @@ import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDep
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown } from './lib/validate.mjs';
-import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
 import { findingCounts, judgeFindings } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
@@ -312,6 +312,10 @@ async function cmdRoute(a) {
     }
   }
   if (decision.reviewNote) summary(decision.reviewNote);
+  // A new head, a closed PR or a failed CI run: the PR is no longer ready for review until the ready check says so again.
+  if (decision.readyOff && gh) {
+    try { await execute(gh, [readyOffEffect(decision.readyOff.pr)]); } catch (err) { console.error(`could not remove ${LABELS.ready} from #${decision.readyOff.pr}: ${err.message}`); }
+  }
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
   if (decision.clearDependency && gh) {
@@ -338,6 +342,7 @@ async function cmdRoute(a) {
       await execute(gh, [
         { op: 'removeLabel', issue: threadNumber, label: LABELS.specApproved },
         { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+        readyOffEffect(threadNumber),
         { op: 'comment', issue: threadNumber, body: `Factory halted: ${decision.gateViolation}.` },
       ]);
     }
@@ -351,6 +356,7 @@ async function cmdRoute(a) {
     summary(msg);
     if (gh && threadNumber) await execute(gh, [
       { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+      readyOffEffect(threadNumber),
       { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', MAX_FIX_ROUNDS)}` },
     ]);
     setOutput('wake', []);
@@ -390,6 +396,7 @@ async function cmdRoute(a) {
     summary(msg);
     if (gh && threadNumber) await execute(gh, [
       { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+      readyOffEffect(threadNumber),
       { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', round)}` },
     ]);
     setOutput('wake', []);
@@ -398,6 +405,10 @@ async function cmdRoute(a) {
   }
 
   let wake = decision.wake.map((w) => ({ ...w, hop, round, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
+  // Re-approval after a block is the retry: the blocker label goes now that the run is dispatched. A run that blocks again sets it again.
+  if (decision.clearBlocker && gh) {
+    try { await execute(gh, [{ op: 'removeLabel', issue: decision.clearBlocker.issue, label: LABELS.blocker }]); } catch (err) { console.error(`could not clear ${LABELS.blocker} on #${decision.clearBlocker.issue}: ${err.message}`); }
+  }
   if (approving && spec?.brief) {
     // Pin what the human approved, amendments included. Later runs on this issue and its PRs verify against this comment.
     const bot = factoryBotLogin();
@@ -727,7 +738,7 @@ export async function cmdRun(a, { gh: given } = {}) {
     if (m.error) return stop(`could not run scripts/unreal/ensure-mcp.ps1: ${m.error.message}`);
     if (m.status !== 0) {
       const why = /^REASON: (.+)$/m.exec(m.stdout ?? '')?.[1] ?? `ensure-mcp.ps1 exited ${m.status}`;
-      return stop(`Unreal MCP is not available: ${why}. Start the editor with -ModelContextProtocolStartServer (or fix the above), remove the \`blocker\` label, then remove and re-add \`spec:approved\`.`);
+      return stop(`Unreal MCP is not available: ${why}. Start the editor with -ModelContextProtocolStartServer (or fix the above), then remove and re-add \`spec:approved\` (this clears \`blocker\`).`);
     }
   }
 

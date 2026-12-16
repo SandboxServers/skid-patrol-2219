@@ -8,6 +8,7 @@ export const LABEL_SPECS = [
   { name: LABELS.specApproved, color: '1d76db', description: 'Human gate: starts the build (humans only)' },
   { name: LABELS.inPr, color: 'c5def5', description: 'A factory pull request is open' },
   { name: LABELS.halted, color: 'b60205', description: 'Hop limit or gate violation; a human must act' },
+  { name: LABELS.ready, color: 'a2eeef', description: 'Ready for review: every factory check is green and the reviewers were pinged. Set and removed by the factory only' },
   { name: LABELS.noAutofix, color: 'b60205', description: 'Opt out: the factory leaves this PR\'s review comments and builds to a human' },
   { name: LABELS.autofix, color: '0e8a16', description: 'Opted in: the factory fixes review comments and failing builds on this PR\'s branch' },
   { name: LABELS.duplicate, color: 'cfd3d7', description: 'Duplicate of another issue' },

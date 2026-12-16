@@ -604,6 +604,7 @@ function fakeApply({ comments = [], statuses = [], release = true, files = ['Sou
       gh.statuses.push({ context: body.context, state: body.state, description: body.description });
       return {};
     }
+    if (method === 'DELETE' && /\/labels\//.test(path)) { seen(method, path); return null; }
     if (method === 'DELETE' && (m = /\/issues\/comments\/(\d+)$/.exec(path))) {
       seen(method, path);
       const i = gh.comments.findIndex((c) => c.id === Number(m[1]));
