@@ -64,13 +64,13 @@ test('route emits ready only for PR wakes of the agents cmdReady handles', () =>
   assert.deepEqual(JSON.parse(agents.replaceAll("'", '"')).sort(), ['code-reviewer', 'originality-reviewer', 'perf-sentinel', 'verify']);
 });
 
-test('the watermark moves every 20 minutes and a sweep every 20 minutes stays near the overlap window', () => {
-  assert.equal(WATERMARK_EVERY_MS, 20 * 60 * 1000);
-  assert.ok(WATERMARK_EVERY_MS < OVERLAP_MS);
+test('the watermark moves once a day, so check 5 keeps its ~25 hour apply-failure report', () => {
+  assert.equal(WATERMARK_EVERY_MS, 24 * 60 * 60 * 1000);
+  assert.ok(WATERMARK_EVERY_MS > OVERLAP_MS);
   const now = Date.parse('2026-12-14T12:00:00Z');
   const iso = (t) => new Date(t).toISOString();
-  assert.equal(watermarkDue({ stored: iso(now - 19 * 60000), next: iso(now), now }), false);
-  assert.equal(watermarkDue({ stored: iso(now - 21 * 60000), next: iso(now), now }), true);
+  assert.equal(watermarkDue({ stored: iso(now - 23 * 60 * 60000), next: iso(now), now }), false);
+  assert.equal(watermarkDue({ stored: iso(now - 25 * 60 * 60000), next: iso(now), now }), true);
 });
 
 test('cmdRun makes no Actions API call for the queue time unless SKID_QUEUE_LOOKUP=1', async () => {
