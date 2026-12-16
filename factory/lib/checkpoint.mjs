@@ -5,6 +5,8 @@
 // restored only when the contract rules below allow it. The current pin always stays authoritative.
 import { createHash } from 'node:crypto';
 import { IMPLEMENTERS } from './effects.mjs';
+import { RUNNER_CONFIG_PATHS } from './config.mjs';
+import { WORKFLOW_PATH } from './republish.mjs';
 
 export const LIMITS = Object.freeze({
   bundleBytes: 25 * 1024 * 1024,
@@ -22,13 +24,36 @@ export function shouldPreserve(agent, { commitsAhead = 0, dirty = false } = {}) 
   return IMPLEMENTERS.includes(agent) && (commitsAhead > 0 || dirty === true);
 }
 
+// Matched case-insensitively: the workstation is Windows, where `.GitHub` and `.github` are the same folder.
+const ci = (re) => new RegExp(re.source, 'i');
+const WORKFLOW = ci(WORKFLOW_PATH);
+const STORY = ci(/^Content\/Data\/Story\//);
+const BINARY = /\.(uasset|umap)$/i;
+const RUNNER_CONFIG = RUNNER_CONFIG_PATHS.map(ci);
+
+/**
+ * The repo-relative form of a path from a patch or bundle, as Windows would resolve it: backslashes become slashes,
+ * `.` and empty segments go, a trailing dot or space on a segment goes (`.github.` is `.github` there), and a
+ * `:stream` suffix goes (`x.uasset:stream` is `x.uasset`). `escapes` is true for absolute paths, drive letters,
+ * `..` (or any dots-only segment), and empty paths.
+ */
+export function normalisePath(path) {
+  const raw = String(path ?? '').replace(/\\/g, '/');
+  const segments = raw.split('/').filter((s) => s !== '' && s !== '.');
+  const escapes = raw.startsWith('/') || segments.length === 0 || /^[A-Za-z]:$/.test(segments[0])
+    || segments.some((s) => /^[. ]+$/.test(s));
+  const clean = segments.map((s) => s.split(':')[0].replace(/[. ]+$/, '')).filter((s) => s !== '');
+  return { path: clean.join('/'), escapes };
+}
+
 /** Why a path may not travel in a checkpoint patch, or null when it may. Story CSVs are refused for everyone but story-writer. */
 export function refusePath(path, agent = '') {
-  const p = String(path);
-  if (!p || p.startsWith('/') || /^[A-Za-z]:/.test(p) || p.split(/[\\/]/).includes('..')) return `path leaves the repository: ${p}`;
-  if (/^\.github\/workflows\//.test(p)) return `workflow files are never carried in a checkpoint: ${p}`;
-  if (/\.(uasset|umap)$/i.test(p)) return `binary assets are edited only in the editor: ${p}`;
-  if (/^Content\/Data\/Story\//.test(p) && agent !== 'story-writer') return `story data is written only by story-writer: ${p}`;
+  const { path: p, escapes } = normalisePath(path);
+  if (escapes) return `path leaves the repository: ${String(path)}`;
+  if (WORKFLOW.test(p)) return `workflow files are never carried in a checkpoint: ${p}`;
+  if (RUNNER_CONFIG.some((re) => re.test(p))) return `runner setup is never carried in a checkpoint: ${p}`;
+  if (BINARY.test(p)) return `binary assets are edited only in the editor: ${p}`;
+  if (STORY.test(p) && agent !== 'story-writer') return `story data is written only by story-writer: ${p}`;
   return null;
 }
 
@@ -84,27 +109,52 @@ export function pointerComment({ runId, artifact, integrity, expires }) {
   ].join('\n');
 }
 
+const isPin = (v) => typeof v === 'string' && v.length > 0;
+
+/** Amendment entries are `id:sha`. Maps each id to its sorted shas, so an edited amendment shows as changed. */
+function amendmentsById(entries) {
+  const byId = new Map();
+  for (const entry of entries ?? []) {
+    const [id, ...rest] = String(entry).split(':');
+    byId.set(id, [...(byId.get(id) ?? []), rest.join(':')].sort());
+  }
+  return byId;
+}
+
+/** Ids of amendments that were added, changed or withdrawn between the recorded and the current pin. Computed here, never supplied. */
+export function changedAmendmentIds(recorded, current) {
+  const before = amendmentsById(recorded);
+  const after = amendmentsById(current);
+  const ids = new Set([...before.keys(), ...after.keys()]);
+  return [...ids].filter((id) => (before.get(id) ?? []).join('|') !== (after.get(id) ?? []).join('|')).sort();
+}
+
 /**
  * The contract decision for restoring a checkpoint (brief §4, amendment 7757627654).
- * 1. Identical pin: resume after validation.
+ * 1. Identical pin: resume after validation. Both pins must be present and equal; a missing pin refuses.
  * 2. Brief and plan unchanged, amendments added, changed or withdrawn: restore as a starting point only, and only
- *    if every changed amendment was added by someone with triage or higher. The current pin stays authoritative.
+ *    if the caller reports every changed amendment as added by someone with triage or higher, through
+ *    `current.addedByTriagePlus` (amendment id → boolean, from the live permission check). The current pin stays
+ *    authoritative. The changed ids come from the two amendment lists, not from the caller.
  * 3. Brief or plan edited, spec:approved gone, or integrity or bundle checks failing: refuse.
  */
 export function restoreDecision({ manifest, current }) {
   if (!verifyManifest(manifest)) return { action: 'refuse', reason: 'checkpoint integrity check failed' };
   if (!current || current.specApproved !== true) return { action: 'refuse', reason: 'spec:approved is no longer set' };
-  if (current.briefSha !== manifest.pin?.brief || current.planSha !== manifest.pin?.plan) {
+  const recorded = manifest.pin;
+  if (!isPin(recorded?.brief) || !isPin(recorded?.plan) || !isPin(current.briefSha) || !isPin(current.planSha)) {
+    return { action: 'refuse', reason: 'the brief or plan pin is missing from the checkpoint or the current contract' };
+  }
+  if (current.briefSha !== recorded.brief || current.planSha !== recorded.plan) {
     return { action: 'refuse', reason: 'the brief or plan was edited since the checkpoint' };
   }
   if (current.bundleOk !== true) return { action: 'refuse', reason: 'the bundle check failed' };
-  const before = [...(manifest.pin?.amend ?? [])].sort();
-  const after = [...(current.amend ?? [])].sort();
-  if (before.join('|') === after.join('|')) return { action: 'resume', reason: 'pin unchanged' };
-  const changed = (current.changedAmendments ?? []);
-  if (changed.length === 0) return { action: 'refuse', reason: 'amendment set differs but no changed amendment is listed' };
-  if (current.changedByTriagePlus !== true) {
-    return { action: 'refuse', reason: `amendment(s) ${changed.join(', ')} were not added by triage or higher` };
+  const changed = changedAmendmentIds(recorded.amend, current.amend);
+  if (changed.length === 0) return { action: 'resume', reason: 'pin unchanged' };
+  const permitted = current.addedByTriagePlus ?? {};
+  const unpermitted = changed.filter((id) => permitted[id] !== true);
+  if (unpermitted.length > 0) {
+    return { action: 'refuse', reason: `amendment(s) ${unpermitted.join(', ')} were not added by triage or higher` };
   }
   return {
     action: 'restore-start',
