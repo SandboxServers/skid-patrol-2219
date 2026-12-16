@@ -106,8 +106,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sha = $env:HEAD_SHA
           if ($sha -notmatch '^[0-9a-f]{40}$') { Write-Host "::error::github.sha is not a full SHA: '$sha'."; exit 1 }
-          $exes = @(Get-ChildItem -LiteralPath 'Saved/Packages/Win64' -Filter 'SkidPatrol.exe' -Recurse -File -ErrorAction SilentlyContinue)
-          if ($exes.Count -ne 1) { Write-Host "::error::Expected one SkidPatrol.exe under Saved/Packages/Win64, found $($exes.Count)."; exit 1 }
+          # A UE5 staged Windows build has two SkidPatrol.exe files: the launcher stub at the stage root, and the game
+          # binary at SkidPatrol/Binaries/Win64/SkidPatrol.exe under it. The stage root is the folder whose stub has that
+          # SkidPatrol/Binaries/Win64 sibling. Exactly one such folder must exist.
+          $candidates = @(Get-ChildItem -LiteralPath 'Saved/Packages/Win64' -Filter 'SkidPatrol.exe' -Recurse -File -ErrorAction SilentlyContinue)
+          $exes = @($candidates | Where-Object { Test-Path -LiteralPath (Join-Path $_.Directory.FullName 'SkidPatrol/Binaries/Win64/SkidPatrol.exe') -PathType Leaf })
+          if ($exes.Count -ne 1) { Write-Host "::error::Expected one stage root under Saved/Packages/Win64 (a folder with SkidPatrol.exe and SkidPatrol/Binaries/Win64/SkidPatrol.exe), found $($exes.Count) of $($candidates.Count) SkidPatrol.exe files."; exit 1 }
           $stage = $exes[0].Directory.FullName
           & pwsh -NoProfile -File scripts/unreal/write-build-info.ps1 -OutDir $stage -GitSha $sha
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -5,8 +5,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
@@ -184,6 +186,53 @@ test('BUILD.txt and SkidPatrol/playtest-stamp.json are written beside SkidPatrol
   assert.match(stamp, /scripts\/unreal\/write-build-info\.ps1 -OutDir \$stage -GitSha \$sha/);
   assert.match(stamp, /'BUILD\.txt', 'SkidPatrol\/playtest-stamp\.json', 'SkidPatrol\.exe'/);
   assert.ok(indexOfStep('Stamp BUILD.txt and the playtest stamp') > indexOfStep('Package Win64 (E1M01 playtest)'));
+});
+
+test('the stage root is the one folder whose SkidPatrol.exe has a SkidPatrol/Binaries/Win64 sibling; exactly one is required', (t) => {
+  const text = stepText('Stamp BUILD.txt and the playtest stamp');
+  assert.match(text, /Where-Object \{ Test-Path -LiteralPath \(Join-Path \$_\.Directory\.FullName 'SkidPatrol\/Binaries\/Win64\/SkidPatrol\.exe'\) -PathType Leaf \}/);
+  assert.match(text, /if \(\$exes\.Count -ne 1\) \{ Write-Host "::error::Expected one stage root/);
+  assert.doesNotMatch(text, /if \(\$exes\.Count -ne 1\) \{ Write-Host "::error::Expected one SkidPatrol\.exe/, 'the old first-match check is gone');
+
+  const probe = spawnSync('pwsh', ['-NoProfile', '-Command', 'exit 0']);
+  if (probe.error || probe.status !== 0) { t.skip('pwsh is not installed'); return; }
+  // Run the selection lines of the step (from $candidates to $stage) against fake UE5 staged trees.
+  const body = text.split('\n').map((l) => l.replace(/^ {10}/, ''));
+  const start = body.findIndex((l) => l.startsWith('$candidates ='));
+  const end = body.findIndex((l) => l.startsWith('$stage = $exes[0]'));
+  assert.ok(start >= 0 && end > start, 'selection lines found in the stamp step');
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    ...body.slice(start, end + 1),
+    'Write-Output "STAGE=$stage"',
+  ].join('\n');
+  const stub = (dir) => {
+    mkdirSync(join(dir, 'SkidPatrol', 'Binaries', 'Win64'), { recursive: true });
+    writeFileSync(join(dir, 'SkidPatrol.exe'), 'stub');
+    writeFileSync(join(dir, 'SkidPatrol', 'Binaries', 'Win64', 'SkidPatrol.exe'), 'game');
+  };
+  const run = (layout) => {
+    const tree = mkdtempSync(join(tmpdir(), 'pp-stage-tree-'));
+    const scriptDir = mkdtempSync(join(tmpdir(), 'pp-stage-script-'));
+    const scriptPath = join(scriptDir, 'select.ps1');
+    writeFileSync(scriptPath, script);
+    layout(join(tree, 'Saved', 'Packages', 'Win64'));
+    return spawnSync('pwsh', ['-NoProfile', '-File', scriptPath], { cwd: tree, encoding: 'utf8', timeout: 120000 });
+  };
+
+  // The UE5 layout: the launcher stub at the stage root, the game binary below it. The stage root is Windows/.
+  const ok = run((pkg) => { mkdirSync(join(pkg, 'Windows'), { recursive: true }); stub(join(pkg, 'Windows')); });
+  assert.equal(ok.status, 0, `${ok.stdout}${ok.stderr}`);
+  assert.match(ok.stdout, /STAGE=.*[\\/]Windows\s*$/m, 'the stage is the folder with the stub, not the Binaries folder');
+
+  // Two stage roots: refuse.
+  const two = run((pkg) => { stub(join(pkg, 'Windows')); stub(join(pkg, 'Other')); });
+  assert.equal(two.status, 1, `${two.stdout}${two.stderr}`);
+  assert.match(`${two.stdout}${two.stderr}`, /Expected one stage root/);
+
+  // Only the nested game binary, no stub beside it: refuse.
+  const none = run((pkg) => { mkdirSync(join(pkg, 'Windows', 'SkidPatrol', 'Binaries', 'Win64'), { recursive: true }); writeFileSync(join(pkg, 'Windows', 'SkidPatrol', 'Binaries', 'Win64', 'SkidPatrol.exe'), 'game'); });
+  assert.equal(none.status, 1, `${none.stdout}${none.stderr}`);
 });
 
 test('the artifact is SkidPatrol2219-playtest-Win64-<sha8>, the staged folder, 30-day retention and an error on no files', () => {
