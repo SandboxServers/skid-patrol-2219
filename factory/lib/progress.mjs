@@ -5,6 +5,7 @@
 export const startBody = (w, runUrl) =>
   `⏳ **${w.agent}** started${runUrl ? ` · [watch the run](${runUrl})` : ''}\n\n`
   + `| | |\n|---|---|\n| Model | ${w.model ?? '?'} |\n| Reasoning | ${w.effort ?? '?'} |\n| Lane | ${w.lane ?? '?'} |\n| Triggered by | \`${w.event ?? '?'}\` |\n| Hop | ${w.hop} |\n\n`
+  + (w.clearedBlocker ? `Cleared \`blocker\`: this run is the retry. It is set again if the run blocks.\n\n` : '')
   + `<sub>skid-factory · this comment is replaced with the result</sub>`;
 
 /**

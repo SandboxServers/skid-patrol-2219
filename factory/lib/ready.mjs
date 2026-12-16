@@ -14,13 +14,16 @@
 // (GitHub Mobile pushes both). A marker per head commit keeps it to one signal per commit.
 
 import { STATUS, LABELS, ORIGINALITY_PATHS, FACTORY_PATHS, CI_WORKFLOW_NAME, VERIFY_ENABLED, autofixOn } from './config.mjs';
-import { isFactoryBranch } from './effects.mjs';
+import { isFactoryBranch, readyOffEffect } from './effects.mjs';
 import { verifyStatusOk, flaggedLines, evidenceMarker } from './verify.mjs';
 import { readThreads } from './github.mjs';
 import { blockingOpen } from './threads.mjs';
 import { carriedFromOf, carriedAnnouncedOf, pingedBefore } from './merge-only.mjs';
 
 export const readyMarker = (sha) => `<!-- skid-factory:ready sha=${sha} -->`;
+
+/** The ready label as an effect: set only here, by the factory, after the ping (or on a label-only re-add). */
+const readyLabelEffect = (n) => ({ op: 'addLabels', issue: n, labels: [LABELS.ready] });
 
 /** Reviewers to notify, from FACTORY_REVIEWERS ("alice, bob"): GitHub logins without the @. */
 export function reviewersFrom(env = process.env) {
@@ -52,7 +55,10 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   if (unrealPending) return no(`${STATUS.unreal} is pending (waiting on an external dependency)`);
   if (!reviewers.length) return no('FACTORY_REVIEWERS is not set');
   const sha = pr.head.sha;
-  if (comments.some((b) => String(b).includes(readyMarker(sha)))) return no(`already announced for ${sha.slice(0, 12)}`);
+  // Announced already for this head: the ping is never repeated. The conditions below still decide whether the label
+  // (factory:ready) belongs on the PR now; if it is missing, it is re-added with no comment and no notification.
+  const announced = comments.some((b) => String(b).includes(readyMarker(sha)));
+  const labelled = (pr.labels ?? []).some((l) => (l.name ?? l) === LABELS.ready);
   const by = new Map(statuses.map((s) => [s.context, s]));
   const need = [STATUS.codeReview, STATUS.perf];
   if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) need.push(STATUS.originality);
@@ -65,6 +71,10 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   if (open.length) return no(`blocking review thread open (${open.length}): ${open.map((t) => `${t.path}:${t.line ?? '?'}`).slice(0, 3).join(', ')}`);
   if (!ci) return no(`no ${CI_WORKFLOW_NAME} run for ${sha.slice(0, 12)}`);
   if (ci.conclusion !== 'success') return no(`${CI_WORKFLOW_NAME} on ${sha.slice(0, 12)} is ${ci.conclusion ?? ci.status ?? 'not finished'}`);
+  if (announced) {
+    if (labelled) return no(`already announced for ${sha.slice(0, 12)}`);
+    return { ready: true, labelOnly: true, effects: [readyLabelEffect(pr.number)] };
+  }
   // A merge-only push carried the review of a head that was already announced: the reviewers were asked then, so this
   // is a quiet marker with no review request and no mention. The carry says "(announced)" when any earlier head in the
   // chain was announced (the flag is sticky along the chain); pingedBefore covers carries made before that flag existed.
@@ -75,7 +85,7 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
     return { ready: true, effects: [{ op: 'comment', issue: pr.number, body: [
       `Merge-only push to \`${sha.slice(0, 12)}\`: the pull request's own change is unchanged, so the review of \`${carriedFrom.slice(0, 7)}\` still stands and the reviewers' earlier request still applies. Factory CI passed on this commit. No new notification is sent.`,
       readyMarker(sha),
-    ].join('\n\n') }] };
+    ].join('\n\n') }, readyLabelEffect(pr.number)] };
   }
   const unmeasured = /^Not measured/.test(by.get(STATUS.perf)?.description ?? '');
 
@@ -96,6 +106,7 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
     ...(factoryFiles.length && !(pr.labels ?? []).some((l) => (l.name ?? l) === LABELS.factoryChanges) ? [{ op: 'addLabels', issue: pr.number, labels: [LABELS.factoryChanges] }] : []),
     { op: 'requestReviewers', pr: pr.number, reviewers },
     { op: 'comment', issue: pr.number, body },
+    readyLabelEffect(pr.number),
   ] };
 }
 
@@ -109,6 +120,15 @@ export function verifyLine(s) {
 /** The newest run of one workflow among runs for a commit (a re-run counts as newer). */
 export function latestRun(runs, name) {
   return runs.filter((r) => r.name === name).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)) || (b.run_attempt ?? 0) - (a.run_attempt ?? 0))[0] ?? null;
+}
+
+/**
+ * The label was written for `sha`; if the head moved while the judgement was being made, the label describes a commit
+ * nobody reviewed. Take it off again: the new head's own run sets it when that head is ready.
+ */
+export async function clearIfMoved(gh, number, sha, execute) {
+  const now = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
+  if (now.head?.sha !== sha) await execute(gh, [readyOffEffect(number)]);
 }
 
 /** Fetch what readyPlan needs and announce if ready. Never throws: a missed signal must not fail apply. */
@@ -130,6 +150,11 @@ export async function announceIfReady(gh, number, { env = process.env, execute, 
     // Layer 2: post first, then decide the winner from a fresh read. The lowest comment id
     // carrying this SHA's marker wins; a loser deletes its own comment and sends no reviewer
     // request or label, so a bypassed PR lock still yields one ping per SHA.
+    if (plan.labelOnly) {
+      await execute(gh, plan.effects);
+      await clearIfMoved(gh, number, pr.head.sha, execute);
+      return plan;
+    }
     const post = plan.effects.find((e) => e.op === 'comment');
     const rest = plan.effects.filter((e) => e !== post);
     await execute(gh, [post]);
@@ -142,6 +167,7 @@ export async function announceIfReady(gh, number, { env = process.env, execute, 
       return { ready: false, reason: `already announced for ${pr.head.sha.slice(0, 12)}` };
     }
     await execute(gh, rest);
+    await clearIfMoved(gh, number, pr.head.sha, execute);
     return plan;
   } catch (e) {
     console.error(`ready check for #${number} failed: ${e.message}`);

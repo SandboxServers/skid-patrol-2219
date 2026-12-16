@@ -369,8 +369,15 @@ function stopEffectsRaw(agent, stop, ctx) {
  *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent)
  */
 export function planEffects(agent, out, ctx) {
-  return stamp(planEffectsRaw(agent, out, ctx), ctx.round);
+  const fx = stamp(planEffectsRaw(agent, out, ctx), ctx.round);
+  const n = ctx.subject?.number;
+  // Any red signal (a failed or pending status, a changes request, a halt) takes the ready label off in the same plan.
+  const red = fx.some((e) => (e.op === 'status' && e.state !== 'success') || e.op === 'dispatch' && e.type === 'review.changes' || (e.op === 'addLabels' && e.labels?.includes(LABELS.halted)));
+  return red && Number.isInteger(n) && ctx.subject?.type === 'pr' ? [...fx, readyOffEffect(n)] : fx;
 }
+
+/** The factory's own ready-label removal: the PR is no longer ready for review (see ready.mjs). */
+export const readyOffEffect = (n) => ({ op: 'removeLabel', issue: n, label: LABELS.ready });
 
 function planEffectsRaw(agent, out, ctx) {
   const { hop, subject } = ctx;
@@ -428,14 +435,14 @@ function planEffectsRaw(agent, out, ctx) {
         break;
       }
       if (out.status === 'blocked') {
-        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:**\n\n${out.body_markdown}`, human(`resolve what is blocking (answer here or fix the brief), remove \`${LABELS.blocker}\`, then remove and re-add \`${LABELS.specApproved}\` to retry.`)) });
+        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:**\n\n${out.body_markdown}`, human(`resolve what is blocking (answer here or fix the brief), then remove and re-add \`${LABELS.specApproved}\` to retry; re-adding it clears \`${LABELS.blocker}\`.`)) });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         break;
       }
       if (!isFactoryBranch(out.branch)) throw new Error(`branch "${out.branch}" is not a factory/ branch`);
       // Ready with no commits (a content run that only saved binaries, say) is not a pull request.
       if (ctx.pushed === false) {
-        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:** the run reported ready, but \`${out.branch}\` has no new commits, so there is nothing to open a pull request from.${loreAssetsNote(out, ctx)}\n\n${out.body_markdown}`, human(`check why nothing was committed, remove \`${LABELS.blocker}\`, then remove and re-add \`${LABELS.specApproved}\` to retry.`)) });
+        fx.push({ op: 'comment', issue: n, body: say(`**Blocked:** the run reported ready, but \`${out.branch}\` has no new commits, so there is nothing to open a pull request from.${loreAssetsNote(out, ctx)}\n\n${out.body_markdown}`, human(`check why nothing was committed, then remove and re-add \`${LABELS.specApproved}\` to retry; re-adding it clears \`${LABELS.blocker}\`.`)) });
         fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         break;
       }

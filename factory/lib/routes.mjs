@@ -307,6 +307,23 @@ function routeComment(payload, sender) {
  * @returns {{ wake: object[], ignore?: string, gateViolation?: string, amend?: object }}
  */
 export function route(event, payload, ctx = {}) {
+  const decision = routeWake(event, payload, ctx);
+  const pr = readyOffFor(event, payload);
+  // A red signal or a new head takes the factory:ready label off, whatever else the event does (no wake of its own).
+  return pr ? { ...decision, readyOff: { pr } } : decision;
+}
+
+/** The PR whose ready label this event takes off: a new head, a closed PR, or a failed Factory CI run. */
+function readyOffFor(event, payload) {
+  if (event === 'pull_request' && ['synchronize', 'closed'].includes(payload.action)) return payload.pull_request?.number ?? null;
+  if (event === 'workflow_run') {
+    const run = payload.workflow_run;
+    if (run?.name === CI_WORKFLOW_NAME && run.conclusion && run.conclusion !== 'success') return run.pull_requests?.[0]?.number ?? null;
+  }
+  return null;
+}
+
+function routeWake(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
   const sender = classifySender(payload.sender, env);
   // The tracking issue holds the reconcile summary; its edits and comments must never wake an agent or loop.
@@ -339,7 +356,6 @@ export function route(event, payload, ctx = {}) {
       const refuse = (why) => ({ wake: [], ignore: why, notice: `Not started: ${why}. Fix that, then remove and re-add \`${LABELS.specApproved}\`.` });
       const kinds = kindsOf(labels);
       if (kinds.length !== 1) return refuse(kinds.length ? `the issue has ${kinds.length} kinds (${kinds.map((k) => `kind:${k}`).join(', ')}); it needs exactly one` : `the issue has no kind label (one of ${KINDS.map((k) => `kind:${k}`).join(', ')})`);
-      if (labels.includes(LABELS.blocker)) return refuse(`the issue has an open \`${LABELS.blocker}\``);
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
       if (ctx.amend?.overLimit) return refuse(ctx.amend.overLimit);
@@ -348,7 +364,11 @@ export function route(event, payload, ctx = {}) {
       // agents can write area: labels and approval does not pin them. If the implementer edits Source/ on this lane,
       // require-tests skips Unreal tests off Windows and the unreal CI job reports it later.
       const pureCode = labels.some((l) => HOSTED_AREAS.includes(l)) && implementer === 'cpp-implementer';
-      return { wake: [wake(implementer, subject, pureCode ? { lane: 'hosted' } : {})] };
+      // Re-approval is the retry after a block: it clears `blocker` (cli.mjs removes it once the run is dispatched).
+      const clearing = labels.includes(LABELS.blocker);
+      const w = wake(implementer, subject, pureCode ? { lane: 'hosted' } : {});
+      if (clearing) w.clearedBlocker = true;
+      return { wake: [w], ...(clearing ? { clearBlocker: { issue: issue.number } } : {}) };
     }
     return { wake: [], ignore: `label ${added} wakes no one` };
   }
