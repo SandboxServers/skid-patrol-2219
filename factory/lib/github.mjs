@@ -34,16 +34,45 @@ function errorText(data, text) {
   return [data?.message ?? text, ...details].join('; ');
 }
 
+// Per-process tally of API calls, by method and path shape, so a run can say where the rate budget goes (#195).
+// Printed once at exit (stderr, plus the step summary when set). SKID_API_USAGE=0 turns it off.
+const usage = { calls: new Map(), remaining: null, limit: null };
+export function apiUsage() {
+  return { total: [...usage.calls.values()].reduce((n, v) => n + v, 0), remaining: usage.remaining, limit: usage.limit, calls: Object.fromEntries([...usage.calls].sort((x, y) => y[1] - x[1])) };
+}
+export function shapeOf(method, path) {
+  const p = String(path).split('?')[0].replace(/^https?:\/\/[^/]+/, '').replace(/\/\d+(?=\/|$)/g, '/{n}').replace(/\/[0-9a-f]{40}(?=\/|$)/g, '/{sha}');
+  return `${method} ${p}`;
+}
+let usageHooked = false;
+function hookUsage() {
+  if (usageHooked || process.env.SKID_API_USAGE === '0') return;
+  usageHooked = true;
+  process.on('exit', () => {
+    const u = apiUsage();
+    if (!u.total) return;
+    const top = Object.entries(u.calls).slice(0, 8).map(([k, v]) => `  ${v}  ${k}`).join('\n');
+    const line = `api-usage: ${u.total} calls${u.remaining == null ? '' : `, ${u.remaining}/${u.limit} left`}\n${top}`;
+    process.stderr.write(`${line}\n`);
+    if (process.env.GITHUB_STEP_SUMMARY) { try { appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n<details><summary>${line.split('\n')[0]}</summary>\n\n\`\`\`\n${top}\n\`\`\`\n</details>\n`); } catch { /* summary is best effort */ } }
+  });
+}
+
 export function client({ token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || localToken(), repo = process.env.GITHUB_REPOSITORY || localRepo(), api = process.env.GITHUB_API_URL || 'https://api.github.com' } = {}) {
   if (!token) throw new Error('GH_TOKEN is not set');
   if (!repo) throw new Error('GITHUB_REPOSITORY is not set');
+  hookUsage();
   async function req(method, path, body) {
+    const shape = shapeOf(method, path);
+    usage.calls.set(shape, (usage.calls.get(shape) ?? 0) + 1);
     const url = path.startsWith('http') ? path : `${api}${path.replace('{repo}', repo)}`;
     const res = await fetch(url, {
       method,
       headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'skid-factory' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    const left = res.headers?.get?.('x-ratelimit-remaining');
+    if (left != null) { usage.remaining = Number(left); usage.limit = Number(res.headers.get('x-ratelimit-limit')); }
     if (res.status === 204) return null;
     const text = await res.text();
     const data = text ? JSON.parse(text) : null;
