@@ -466,7 +466,8 @@ Rates in the report show their sample sizes (`n/d`). The runner-load section is 
 - **Escalation by trigger.** Decided reviews that took the full path because a trigger fired, by trigger. The rate is over decided reviews only.
 - **Audit of incremental review.** The rows described under The audit (#165): sampled rounds, audits completed, skipped, escalated and dropped, the miss rate (`– (0/N incremental round(s))` when no audit completed), misses in unchanged files, misses by lens and by path area, and the audit cost. Shadow runs are counted here and left out of the review-round figures (review cost by mode, the review verdicts and the per-PR review counts), so a shadow is never read as a review of the PR.
 - **Time to acceptance.** Hours from the first review to the last review that did not block, and from the first commit (a proxy for the first push) to merge. Each is shown with its sample size.
-- **Escaped defects.** Always shown as unknown; it is never shown as zero. Part 1 of #72 (see Escape check) adds the attribution helper, but nothing feeds the scorecard from it yet.
+- **Escaped defects.** Shown as unknown when no triage run recorded an escape check; it is never shown as zero. Triage runs write an `escape` block to run.json (see Escape check), and `scorecard report --json` lists them under `escapes`. The outcome stays `pending` until part 3 wires `/escape` replies.
+- **API usage.** Each process that uses the GitHub client counts its calls by method and path shape (ids replaced with `{n}`, SHAs with `{sha}`) and prints the total, the rate limit left and the top 8 shapes to stderr at exit, and to the step summary when one is set (#195). `SKID_API_USAGE=0` turns it off.
 
 Old ledgers, and entries written before these fields existed, read as `–`, never as zero. A `–` with a count in brackets, such as `– (0/3 merged PR(s))`, means the figure has no data yet and shows how many items it was computed over.
 

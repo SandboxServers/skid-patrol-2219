@@ -27,7 +27,7 @@ Gameplay is C++ in small modules under `Source/`; Blueprints only for mission sc
 
 | Module | Owns |
 |---|---|
-| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, false sign and wayfinding cues, HUD and results screen, capture-hook game adapter (`Private/Capture/`) |
+| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, false sign and wayfinding cues, scene flow (pre- and post-scene, holds the run), HUD, scene panel and results screen, capture-hook game adapter (`Private/Capture/`) |
 | `SkidPatrolCore` | Shared types, data assets, save game, settings (incl. mature-content toggle), capture-hook types (`Capture/`) |
 | `SkidPatrolSkid` | Hoverskid movement: thrust, boost-drift, collision, damage, hull component |
 | `SkidPatrolWeapons` | Weapons, projectiles, loadouts |
