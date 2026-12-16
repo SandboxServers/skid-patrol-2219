@@ -10,6 +10,7 @@ import { runnerHealth } from './infra.mjs';
 
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
+const REPAIR_EVENT_RE = /(^|\.)factory\.reconcile$/;
 const MAX_RUNS = 100;
 /** Review threads kept per ledger: a thread is a short record, so this bounds the card well under MAX_BODY. */
 export const MAX_THREADS = 150;
@@ -49,8 +50,13 @@ export function runEntry(t) {
     entry.slot = t.infra?.slot ?? t.slot ?? null;
   }
   if (t.work != null) entry.work = t.work;
+  // A run woken by factory.reconcile is a repair, not first-time work: tagged, so the roll-up can say what repairs cost.
+  if (REPAIR_EVENT_RE.test(entry.event ?? '')) entry.repair = true;
   return entry;
 }
+
+/** A run woken by a reconcile repair dispatch. Old ledgers have no tag, so the event is checked too. */
+export const isRepair = (r) => r.repair === true || REPAIR_EVENT_RE.test(r.event ?? '');
 
 /**
  * The entry a republish writes: its own run, with no model calls and no cost, linked to the run whose bundle it
@@ -153,11 +159,14 @@ export function threadStats(threads = []) {
 export function summarize(runs) {
   const roll = (rs) => {
     const input = sum(rs.map((r) => r.tin + r.cread + r.cwrite));
+    const repairs = rs.filter(isRepair);
     return {
       runs: rs.length, calls: sum(rs.map((r) => r.calls)), cost: r2(sum(rs.map((r) => r.cost))), wall_s: Math.round(sum(rs.map((r) => r.wall_s))),
       turns: sum(rs.map((r) => r.turns)), tokens_out: sum(rs.map((r) => r.tout)), cache_hit: input ? Math.round((100 * sum(rs.map((r) => r.cread))) / input) : null,
       failed: rs.filter((r) => !isCompleted(r.outcome) && normalizeOutcome(r.outcome) !== 'infrastructure_failed').length,
       outcomes: countOutcomes(rs),
+      // Runs woken by factory.reconcile, and their estimated cost: how much of the spend was repair rather than first-time work.
+      repairs: repairs.length, repair_cost: r2(sum(repairs.map((r) => r.cost))),
     };
   };
   const by = {};
@@ -200,7 +209,7 @@ export function render({ ledger, facts, subject }) {
   const ts = threadStats(ledger.threads ?? []);
   const lines = [`## Scorecard`, ''];
   const t = s.total;
-  lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) not completed` : ''}.`, '');
+  lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) not completed` : ''}${t.repairs ? `, repair dispatches: ${t.repairs} (est. ${usd(t.repair_cost)})` : ''}.`, '');
   if (Object.keys(t.outcomes).length) lines.push(`Outcomes: ${outcomeText(t.outcomes)}.`, '');
   if (s.byAgent.length) {
     lines.push('| Agent (model/effort) | Runs | Calls | Cost | Agent time | Turns | Cache hit | Failed |', '|---|--:|--:|--:|--:|--:|--:|--:|');
@@ -260,6 +269,7 @@ export function aggregate(items) {
 export function renderReport(agg) {
   const L = ['# Factory scorecard report', '', `${agg.items} item(s), ${agg.runs} run(s), ${agg.total.calls} model call(s), est. ${usd(agg.total.cost)}.`, ''];
   if (Object.keys(agg.outcomes ?? {}).length) L.push(`Outcomes: ${outcomeText(agg.outcomes)}.`, '');
+  if (agg.total?.repairs) L.push(`Repair dispatches: ${agg.total.repairs} (runs woken by factory.reconcile), est. ${usd(agg.total.repair_cost)} of agent cost.`, '');
   if (agg.merged) L.push(`Merged PRs: ${agg.merged}. Cost per merged PR: ${usd(agg.cost_per_merged_pr)}. Human commits per merged PR: ${agg.human_commits_per_merged_pr}.`, '');
   const ts = agg.threads;
   if (ts?.opened) L.push(`Review threads (factory): ${ts.opened} opened, ${ts.resolved} resolved, ${ts.reopened} reopened, ${ts.left_open} still open${roundsNote(ts)}.`, '');

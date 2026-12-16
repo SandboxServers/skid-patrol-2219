@@ -37,7 +37,7 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
-import { reconcile, renderTracking, scanNote, trackingSignature } from './lib/reconcile.mjs';
+import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
@@ -1325,12 +1325,19 @@ async function reconcileScan(dir) {
   const snapshot = await readSnapshot(client(), { env: process.env, root: ROOT, now });
   const plan = reconcile(snapshot, now);
   const prev = snapshot.tracking?.body ?? null;
-  const { sig, body } = renderTracking({ findings: plan.findings, repairs: plan.repairs, prev, now });
-  const changed = trackingSignature(prev) !== sig;
+  // The watermark is only kept in the tracking comment, so without one nothing is stored. It moves to the scan's
+  // start (held back to the oldest run still open) at most once a day; a quiet repo does not edit the comment.
+  const trackingIssue = snapshot.trackingIssue;
+  const stored = snapshot.runWindow?.watermark ?? null;
+  const next = nextWatermark({ scanStart: now, runs: snapshot.runs });
+  const due = Boolean(trackingIssue) && watermarkDue({ stored, next, now });
+  const watermark = trackingIssue ? (due ? next : stored) : null;
+  const { sig, body, dispatches } = renderTracking({ findings: plan.findings, repairs: plan.repairs, prev, now, watermark });
+  const changed = trackingSignature(prev) !== sig || due;
   writeFileSync(join(dir, 'findings.json'), JSON.stringify(plan.findings, null, 2));
   writeFileSync(join(dir, 'repairs.json'), JSON.stringify(plan.repairs, null, 2));
-  writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: snapshot.trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig }, null, 2));
-  summary(`${body}\n\n${scanNote({ trackingIssue: snapshot.trackingIssue, changed })}`);
+  writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig, watermark }, null, 2));
+  summary(`${body}\n\n${scanNote({ trackingIssue, changed, window: snapshot.runWindow, dispatches })}`);
   console.log(`reconcile: ${plan.findings.length} finding(s), ${plan.repairs.length} repair(s), summary ${changed ? 'changed' : 'unchanged'}`);
 }
 
