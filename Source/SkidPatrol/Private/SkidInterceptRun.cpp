@@ -3,6 +3,7 @@
 #include "SkidInterceptRun.h"
 #include "SkidCombatComponent.h"
 #include "SkidCourier.h"
+#include "SkidFalseSign.h"
 #include "SkidCourierRoute.h"
 #include "SkidGateMarker.h"
 #include "SkidHoverMovementComponent.h"
@@ -42,6 +43,9 @@ bool USkidInterceptRun::InitRun(USkidCourierRoute* InRoute, UWorld* World, TSubc
 		return false;
 	}
 
+	// A run replaced by a new InitRun leaves no sign behind.
+	DestroyFalseSign();
+
 	WorldRef = World;
 	FTransform StartTransform;
 	const bool bHasStart = FindStartTransform(StartTransform);
@@ -74,6 +78,9 @@ bool USkidInterceptRun::InitRun(USkidCourierRoute* InRoute, UWorld* World, TSubc
 		Markers.Add(World->SpawnActor<ASkidGateMarker>(MarkerToSpawn.Get(), Route->MarkerTransforms[Index], Params));
 	}
 
+	// The false sign at the fork, placed from the route. Cosmetic: the run feeds it progress and it never touches the objective.
+	FalseSign = World->SpawnActor<ASkidFalseSign>(ASkidFalseSign::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+
 	ResetObjective();
 	LocalStep = 0;
 	SimSeconds = 0.0;
@@ -83,7 +90,17 @@ bool USkidInterceptRun::InitRun(USkidCourierRoute* InRoute, UWorld* World, TSubc
 	Result = FSkidMissionResult();
 	bHasRun = true;
 	ReconfigureMarkers();
+	ReconfigureFalseSign();
 	return true;
+}
+
+void USkidInterceptRun::DestroyFalseSign()
+{
+	if (FalseSign)
+	{
+		FalseSign->Destroy();
+		FalseSign = nullptr;
+	}
 }
 
 void USkidInterceptRun::BindToSkid(ASkidPawn* InSkid, USkidCombatComponent* InCombat, ASkidPatrolPlayerController* InController)
@@ -232,6 +249,15 @@ void USkidInterceptRun::HandleFixedStep(float StepSeconds, int64 /*MovementStepI
 	{
 		Courier->StepFixed(StepSeconds);
 	}
+	// The false sign reads the skid's approach to the fork. Cosmetic: it never changes the objective.
+	if (FalseSign && Route)
+	{
+		if (ASkidPawn* SkidPawn = Skid.Get())
+		{
+			const FVector Position = SkidPawn->GetActorLocation();
+			FalseSign->SetProgress(Route->GetFalseSignProgress(FVector2D(Position.X, Position.Y)));
+		}
+	}
 	Objective->SettleStep(LocalStep);
 	++LocalStep;
 	// The clock stops at the terminal step: the result's seconds come from the objective's terminal step, and nothing after
@@ -338,12 +364,13 @@ void USkidInterceptRun::RestartRun()
 	SecondsSinceTerminal = 0.0;
 	Result = FSkidMissionResult();
 
-	// 7. Input comes back; the markers show the route again.
+	// 7. Input comes back; the markers show the route again, and the false sign is rebuilt unflipped.
 	if (ASkidPatrolPlayerController* PC = Controller.Get())
 	{
 		PC->SetGameplayInputLocked(false);
 	}
 	ReconfigureMarkers();
+	ReconfigureFalseSign();
 
 	// 8. Counted for tests.
 	++RestartCount;
@@ -368,6 +395,14 @@ void USkidInterceptRun::ReconfigureMarkers()
 		{
 			Marker->Configure(Route->CourierBranch, Route->MarkerTransforms[Index]);
 		}
+	}
+}
+
+void USkidInterceptRun::ReconfigureFalseSign()
+{
+	if (Route && FalseSign)
+	{
+		FalseSign->Configure(Route->CourierBranch, Route->GetFalseSignTransform(), Route->FalseSignFlipShare);
 	}
 }
 

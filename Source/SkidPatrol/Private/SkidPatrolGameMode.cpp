@@ -102,6 +102,7 @@ bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
 	if (InterceptRun)
 	{
 		InterceptRun->UnbindFromSkid();
+		InterceptRun->DestroyFalseSign();
 	}
 	InterceptRun = NewRun;
 

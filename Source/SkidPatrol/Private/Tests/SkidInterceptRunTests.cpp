@@ -7,6 +7,7 @@
 #include "SkidCombatComponent.h"
 #include "SkidCourier.h"
 #include "SkidCourierRoute.h"
+#include "SkidFalseSign.h"
 #include "SkidFixedStepClock.h"
 #include "SkidGameTestWorld.h"
 #include "SkidGateMarker.h"
@@ -128,10 +129,11 @@ namespace SkidInterceptRunTestSupport
 		int32 Skids = 0;
 		int32 Markers = 0;
 		int32 PracticeDrones = 0;
+		int32 FalseSigns = 0;
 
 		bool operator==(const FActorCounts& Other) const
 		{
-			return Couriers == Other.Couriers && Skids == Other.Skids && Markers == Other.Markers && PracticeDrones == Other.PracticeDrones;
+			return Couriers == Other.Couriers && Skids == Other.Skids && Markers == Other.Markers && PracticeDrones == Other.PracticeDrones && FalseSigns == Other.FalseSigns;
 		}
 	};
 
@@ -153,6 +155,10 @@ namespace SkidInterceptRunTestSupport
 		for (TActorIterator<ASkidPracticeDrone> It(World); It; ++It)
 		{
 			++Counts.PracticeDrones;
+		}
+		for (TActorIterator<ASkidFalseSign> It(World); It; ++It)
+		{
+			++Counts.FalseSigns;
 		}
 		return Counts;
 	}
@@ -803,6 +809,7 @@ bool FSkidInterceptRunTwentyRestarts::RunTest(const FString& Parameters)
 	TestEqual(TEXT("the first run has one skid"), FirstCounts.Skids, 1);
 	TestEqual(TEXT("the first run has two markers"), FirstCounts.Markers, 2);
 	TestEqual(TEXT("the first run has no practice drone"), FirstCounts.PracticeDrones, 0);
+	TestEqual(TEXT("the first run has one false sign"), FirstCounts.FalseSigns, 1);
 
 	// Each cycle plays one of three outcomes in turn: a courier stop (win), a gate crossing (escape), and a wreck. Each
 	// run is stepped the same number of steps before its event, so its result is the same every time it occurs.
@@ -819,6 +826,14 @@ bool FSkidInterceptRunTwentyRestarts::RunTest(const FString& Parameters)
 		{
 			Run->StepForTest(StepSeconds);
 		}
+		// Flip the false sign before each event, so every restart rebuilds a sign that has already flipped.
+		ASkidFalseSign* Sign = Run->GetFalseSign();
+		if (!TestNotNull(FString::Printf(TEXT("cycle %d has a false sign"), Cycle), Sign))
+		{
+			return false;
+		}
+		Sign->SetProgress(1.f);
+		TestTrue(FString::Printf(TEXT("cycle %d: the sign flipped before the restart"), Cycle), Sign->IsFlipped());
 		switch (Kind)
 		{
 			case 0:
@@ -867,6 +882,11 @@ bool FSkidInterceptRunTwentyRestarts::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("cycle %d: objectives match a first run"), Cycle), Fresh.ObjectivesComplete, FirstState.ObjectivesComplete);
 		TestTrue(FString::Printf(TEXT("cycle %d: result is empty as on a first run"), Cycle), Fresh.bPrimaryComplete == FirstState.bPrimaryComplete);
 		TestTrue(FString::Printf(TEXT("cycle %d: no leftover hull loss"), Cycle), FMath::IsNearlyEqual(Fresh.HullLost, FirstState.HullLost));
+
+		// The false sign: the same actor, rebuilt unflipped with its flip count cleared.
+		TestTrue(FString::Printf(TEXT("cycle %d: the sign is the same actor"), Cycle), Run->GetFalseSign() == Sign);
+		TestFalse(FString::Printf(TEXT("cycle %d: the rebuilt sign is unflipped"), Cycle), Sign->IsFlipped());
+		TestEqual(FString::Printf(TEXT("cycle %d: the rebuilt sign has no flips counted"), Cycle), Sign->GetFlipCount(), 0);
 
 		// Actors: the same courier, skid and markers as the first run, and no practice drone at any point.
 		const FActorCounts Counts = CountActors(World);
