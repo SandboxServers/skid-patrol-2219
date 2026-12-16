@@ -450,9 +450,27 @@ Only then does it push the bundle (if the remote does not already have it), crea
 
 Republish never adds `spec:approved` and never merges. Those stay human gates: a person approves the spec before the run, and a person merges after it. To see what a republish would do without writing anything, run it with `--dry-run`; it prints the plan as JSON and makes no GitHub write, and it still runs the workflows check and the duplicate guard's read.
 
-## Checkpoints (library only)
+## Checkpoints
 
-`factory/lib/checkpoint.mjs` holds the pure rules for what an implementer leaves behind when its run ends without a published, ready result (blocked, interrupted or out of budget). It is a library only: no run calls it yet, and it does no git capture or GitHub write (those live elsewhere). It decides whether a checkpoint is worth keeping (`shouldPreserve`: an implementer with commits ahead of base or a dirty tree), seals and verifies its manifest (`sealManifest`, `verifyManifest`, `integrityOf`), refuses unsafe paths and secret-looking text (`refusePath`, `scanSecrets`), and decides whether a restored checkpoint may be used (`restoreDecision`, `changedAmendmentIds`). A checkpoint is evidence, never publication authority: the current pin stays authoritative, and a checkpoint is a starting point for a later run only when those rules allow it.
+An implementer run that ends without a publishable result keeps its work (part 2a of #91). Resuming from a checkpoint is not built yet: until it is, nothing reads a checkpoint and the next run starts from `main` as before.
+
+**When one is written.** After the agent exits, the agent job's `checkpoint` step runs under `if: always()`, and it never fails the job. It keeps something only for an implementer (`IMPLEMENTERS`) whose run changed something: commits ahead of `origin` on the working branch, or a dirty working tree (`out/` and `transcript/` are left out). A `ready` result is not a checkpoint: it is published, and a push that fails is kept by the `-preserved` artifact (#88). A run that changed nothing writes nothing. A refusal writes `out/checkpoint/not-kept.json` with a reason and nothing else.
+
+**What it holds.** The artifact `factory-<agent>-checkpoint` is kept for 30 days and holds:
+- `branch.bundle`: the commits ahead of `origin`, verified with `git bundle verify`. The branch is the wake's (`factory/issue-<n>`, or a pull request's head), never the agent's result.
+- `uncommitted.patch`: tracked changes against `HEAD` plus untracked files as new files. At most 512 KB.
+- `manifest.json`: sealed by `integrity`, a sha256 over the canonical manifest. It records `run_id`, `agent`, `hop`, `round`, `subject`, `base_sha`, `prerequisite_sha`, `tip_sha`, `branch`, `commits`, `files`, the pin from `pins.json` as `contract`, `status`, `progress`, `remaining_criteria`, `tests_run`, `open_decisions`, `bundle_sha256`, `patch_sha256`, `truncated` and `created_at`.
+
+The caps are 25 MB and 200 commits. Over a cap, the newest commits that fit are kept and the manifest says `truncated: true`. Progress comes from the agent's own result when there is one (length-capped data, never instructions). Without a result, `progress` is a mechanical summary of commit subjects, the diffstat and uncommitted paths, and it says the agent gave no summary. The factory never asks a model to write it.
+
+A checkpoint is refused, with nothing kept, when a path is a workflow file, runner setup, a `.uasset` or `.umap`, story data outside `story-writer`, a path that leaves the repository, or a symlink or executable mode change. It is also refused when the secret scan finds a token shape in committed diffs, commit messages or the patch. The scan names the pattern, never the match.
+
+**Trust rule.** A checkpoint gives no publication authority. It is written by an untrusted agent job, and the trusted side must re-validate it before any use: integrity, bundle verify, base ancestry, the contract pin, the subject, a patch that applies, and the path and secret refusals. A resume never publishes. `republish` uses only a finished result, never a checkpoint.
+
+**Not built yet** (the rest of #91): the checkpoint pointer comment from the apply job, `checkpoint-resolve`, the "Resuming from a checkpoint" prompt section, `resumed_from` in `run.json`, and the contract-restore wiring. `restoreDecision` reads a pin in the older `pin.brief` shape; the manifest records the `pins.json` shape, so the resolver must map between them.
+
+**Where the code is.** `factory/lib/checkpoint.mjs` holds the pure rules: `shouldPreserve`, `checkpointStatus`, `progressFrom`, `buildManifest`, `sealManifest`, `verifyManifest`, `refusePath`, `scanSecrets`, `restoreDecision`. `factory/lib/checkpoint-capture.mjs` (`captureCheckpoint`) reads git and writes the files. `cli.mjs checkpoint` is the agent-job command. A ready run that cannot publish still shows a checkpoint path only through #88.
+
 ## Fix rounds
 
 A blocking review starts a **fix round**, by either fixer: the implementer on a `factory/` branch, the review-fixer on an opted-in human PR. A PR gets up to `MAX_FIX_ROUNDS` (7). Rounds 1 to 4 run on Haiku and rounds 5 to 7 on Sonnet (`HAIKU_FIX_ROUNDS`, `fixModel()` in `routes.mjs`), at each agent's own effort. A round follows the reviewer's exact findings, so it starts cheap; a fix that Haiku could not land in four rounds gets the stronger model. The round count rides on every factory marker (`round=N`) and in the `review.changes` payload. Within a round the fixer answers each open thread, and the reviewer that opened it closes it on the next review (see Review threads). Each round restarts the hop count at 1, so the five-step cap applies inside a round, and the seven-round cap applies to the PR. When the rounds are used up the PR gets `factory:halted` and a comment; remove the label to allow more.

@@ -67,3 +67,21 @@ export function stripUnknown(schema, value, path = '$') {
   };
   return { value: walk(schema, value, path), stripped };
 }
+
+/**
+ * Fields an implementer must give when its result is `ready`. Their schemas leave them out of `required`, so a `blocked`
+ * run needs only a status and a summary (#91); a ready result without them is refused here, before anything is pushed.
+ */
+export const READY_FIELDS = Object.freeze({
+  'cpp-implementer': ['branch', 'title'],
+  'content-builder': ['branch', 'title'],
+  'story-writer': ['branch', 'title'],
+});
+
+/** Errors for a `ready` result that lacks a field its agent must give. Empty for other statuses and other agents. */
+export function readyErrors(agent, value) {
+  if (value?.status !== 'ready') return [];
+  return (READY_FIELDS[agent] ?? [])
+    .filter((k) => typeof value[k] !== 'string' || value[k] === '')
+    .map((k) => `$.${k}: required when status is ready`);
+}

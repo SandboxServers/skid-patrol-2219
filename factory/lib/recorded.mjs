@@ -60,3 +60,20 @@ export function failureRecord(step, e) {
   if (infra) rec.infra_check = infra.check;
   return rec;
 }
+
+/**
+ * run-end.json: how a run that produced no result ended, for the checkpoint (#91). The subtype (for example
+ * error_max_turns) and the exit code. Never the transcript: only these facts go in the artifact.
+ */
+export function runEndRecord(stdout, exit) {
+  let final = {};
+  try {
+    const output = JSON.parse(stdout);
+    final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
+  } catch { /* no JSON: the subtype stays null */ }
+  return {
+    subtype: typeof final.subtype === 'string' ? final.subtype.slice(0, 60) : null,
+    exit: Number.isInteger(exit) ? exit : null,
+    turns: Number.isInteger(final.num_turns) ? final.num_turns : null,
+  };
+}
