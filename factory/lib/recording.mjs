@@ -64,6 +64,16 @@ export async function queuedFor({ runId, agent, gh, timeoutMs = QUEUE_TIMEOUT_MS
   }
 }
 
+/**
+ * Whether an implementer finished with no human step: it reported ready, its commit was pushed and published, and
+ * nothing it made needs a human. Binary assets listed under `lore_assets` are submitted to Lore by a human from the
+ * editor before merging, so a run that listed any is not unattended, however cleanly its commit went in.
+ */
+export function finishedUnattended(pushedSha, result = {}) {
+  const lore = Array.isArray(result?.lore_assets) ? result.lore_assets : [];
+  return Boolean(pushedSha) && result?.status === 'ready' && lore.length === 0;
+}
+
 /** The modules a change touched: the directory under Source/ for each path. */
 export function modulesOf(paths = []) {
   return [...new Set(paths.map((p) => /^Source\/([^/]+)\//.exec(p)?.[1]).filter(Boolean))].sort();

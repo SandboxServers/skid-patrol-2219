@@ -38,7 +38,7 @@ import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
-import { queuedFor, droppedFields, appliedFields, modulesOf } from './lib/recording.mjs';
+import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
@@ -856,15 +856,15 @@ const tryClient = () => { try { return client(); } catch { return null; } };
 
 /**
  * What an implementer's change did, added to its run's work package: the modules and files added (against main),
- * and whether it was unattended (its commit was pushed and published with no human step). Best effort: a git read
+ * and whether it finished with no human step (see finishedUnattended: pushed, ready, and no Lore assets for a human to submit). Best effort: a git read
  * that fails leaves those figures null, and nothing here fails the job.
  */
-function recordPackage(outDir, pushedSha) {
+export function recordPackage(outDir, pushedSha, result) {
   const f = join(outDir, 'run.json');
   try {
     if (!existsSync(f)) return;
     const t = readJson(f);
-    const figures = { unattended: Boolean(pushedSha), modules: null, files_added: null };
+    const figures = { unattended: finishedUnattended(pushedSha, result), modules: null, files_added: null };
     if (!pushedSha) { figures.modules = []; figures.files_added = 0; }
     else {
       try {
@@ -947,7 +947,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
-  if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha);
+  if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
