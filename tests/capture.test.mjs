@@ -63,7 +63,7 @@ const GIF = minimalGif(640, 360);
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 
 const REQ = {
-  map: '/Game/Maps/Course/L_Harborline_Course',
+  map: '/Game/Maps/L_Harborline_Course',
   seed: 7,
   fixed_fps: 60,
   resolution: '1280x720',

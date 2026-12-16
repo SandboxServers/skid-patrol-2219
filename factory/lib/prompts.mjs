@@ -77,6 +77,7 @@ const TASK = {
   'verify': (s) => `Capture the evidence for ${subjectLine(s)}. The approved contract below lists its acceptance criteria (or the pull request's linked issue, if it has one): cover each one. Write out/verify/capture.json, run scripts/unreal/capture.ps1 as your instructions say, read every frame it lists, and return a verdict for each criterion. Copy each criterion's text verbatim. If the capture cannot run, return status \`no-evidence\` with the reason.`,
   'release-captain': (s) => `Draft the release notes and store text for ${subjectLine(s)}. Compare against the previous tag with \`git log\`.`,
   'nit-sweeper': (s, d) => (s.type === 'pr' ? fixReview(s, d) : sweep(s, d)),
+  'docs-keeper': (s, d) => `Update the docs for the code merged to main since the last docs batch. Why this batch ran: ${d?.reason ?? 'unknown'}. The diff runs from ${d?.base?.sha ?? 'unknown'} (${d?.base?.mode ?? 'unknown'}: ${d?.base?.reason ?? 'no reason given'}) to main at ${String(d?.head ?? 'unknown').slice(0, 40)}. Code pull requests in this batch: ${(d?.mergedPrs ?? []).map((p) => '#' + p.number).join(', ') || 'none'}. Read the diff with \`git diff ${d?.base?.sha ?? '<base>'} ${d?.head ?? '<head>'}\`. Work on branch \`factory/docs\` from main, change only docs/, CLAUDE.md and \`docs/.docs-watermark\`, commit there, and do not push. Return the structured result the schema asks for.`,
 };
 
 /**
@@ -192,6 +193,10 @@ export function buildPrompt(agent, { subject, hop, event, data, context, contrac
   return [
     `Factory event: ${event}. You are step ${hop} of at most 5 before a human must act.`,
     task(subject, data),
+    // Pass 4's fifth check, only when the route says the docs hint applies to this pull request (see docsHintApplies).
+    agent === 'code-reviewer' && data?.docsHint === true
+      ? 'The docs hint applies to this pull request: make the fifth check of pass 4. Return at most one comment tagged `docs-hint`, naming a doc this change makes stale. A docs hint never blocks.'
+      : '',
     threads ? threadsBlock(threads, { role, nonce, projectOnly }) : '',
     context && contextRole === 'spec'
       ? `This pull request implements issue #${context.number}. Its brief and plan, below, are the spec ${agent === 'code-reviewer' ? 'you review against' : 'this pull request must meet'}.\n\n${block}`

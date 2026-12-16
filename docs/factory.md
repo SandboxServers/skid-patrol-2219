@@ -44,9 +44,37 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `verify.requested` dispatch (after the reviewers, perf, tests and CI are green on a head commit). Off in this build: `VERIFY_ENABLED = false` in `factory/lib/config.mjs`, so nothing is dispatched and the route ignores one | verify (captures evidence; a route-decided skip stays on hosted and sets the status without a model) | Windows editor, or hosted when skipped |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
-| weekly schedule | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)) | cloud |
+| weekly schedule, manual `workflow_dispatch` of `factory.yml`, or a code pull request merged to `main` (`pull_request` closed and merged), when the [docs batch](#docs-batch) rules say so | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)), one batch on `factory/docs` | hosted |
 | weekly schedule or manual `workflow_dispatch` of `factory.yml`, while the `factory:nits` issue has open items | nit-sweeper, one run per area group (at most six; a group touching `Source/` runs on the Windows lane so it can compile) | hosted, or Windows |
 | `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
+
+## Docs batch
+
+docs-keeper keeps `docs/` and `CLAUDE.md` true to the merged code. It is a batch on the hosted lane: one run covers every code pull request merged since the watermark, not one run per merge. The rules live in `factory/lib/docs.mjs` and `factory/lib/routes.mjs`; the constants in `factory/lib/config.mjs`.
+
+**Triggers.** The route job gathers the facts itself (`docsFacts` in `factory/cli.mjs`), because its checkout is sparse and does not hold the history. The weekly schedule and a manual `workflow_dispatch` of `factory.yml` also wake nit-sweeper; each is decided on its own, and neither suppresses the other. A code pull request closed and merged into `main` triggers the batch too. A pull request closed without merging, one into another branch, and a docs-only merge wake nothing.
+
+**When it runs** (`docsTrigger`), checked in order:
+
+1. An open `factory/docs` pull request wins: nothing wakes until it merges or closes.
+2. A changed milestone id (`factory/milestone.json`) wakes it, even with no code pull requests.
+3. No code pull requests since the watermark: no wake and no model call.
+4. At least `DOCS_PR_THRESHOLD` (5) code pull requests wake it.
+5. Otherwise, one code pull request wakes it when the watermark is `DOCS_MAX_AGE_DAYS` (7) days old, or is missing or malformed.
+
+A code pull request is any merged change outside `docs/`, `CLAUDE.md` and the watermark file.
+
+**Watermark.** `docs/.docs-watermark` holds the full SHA of `main` that the docs were last brought up to. A batch diffs from it to the head of `main`. The watermark moves when the batch's pull request merges, so a person's merge is what advances it. A watermark counts only when it parses and `main` contains it.
+
+**First run.** A missing, malformed or unreachable watermark never diffs from the repository root. The base is the merge of the newest pull request within `DOCS_FIRST_RUN_DAYS` (14). With no merge in that window the run wakes nothing and says why. The pull request body names the first-run base and what it does not cover.
+
+**One pull request at a time.** Only one `factory/docs` pull request is open. A run that finds one open opens nothing, and `apply` refuses a second. A batch that is closed without merging leaves the watermark where it was, so its changes are part of the next batch's diff.
+
+**Watermark-only batches.** A batch with no drift still commits the watermark and opens a watermark-only pull request, so the watermark moves when a person merges it. A run whose watermark already equals the head, with nothing else to change, opens nothing.
+
+**Scope.** docs-keeper changes only `docs/`, `CLAUDE.md` and the watermark file. It never changes story data, `docs/story/`, `docs/art-briefs/`, `docs/originality/`, code or binaries; `apply` refuses the bundle when it does. Where the code contradicts a design decision, it leaves the doc alone and lists the contradiction in the pull request body.
+
+**Docs hint.** On a code pull request, code-reviewer may make one `docs-hint` comment naming a doc that the change makes stale. The hint shows once in the review body as `Docs hint: …`. It is never blocking, opens no thread, never changes the verdict or status, never triggers `review.changes` and never goes to the nits issue. It applies only to a code pull request that does not already touch `docs/` or `CLAUDE.md`, and never to a `factory/docs` pull request. A second tagged comment is dropped with a note, and a tagged `blocking` is demoted to a hint.
 
 ## What blocks a PR
 
@@ -111,7 +139,7 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 - the latest Factory CI run for that exact commit concluded `success` (checked directly, and linked in the announcement).
 - While verify is on (`VERIFY_ENABLED`), `factory/verify` is set: success, or an error whose description begins `No evidence:`. Verify is advisory, so a "No evidence" result still pings, with the reason in bold. The ping links the evidence comment and lists any `not_matched` criteria in bold (see [Verify](#verify)). While verify is off (this build), the ping does not wait for `factory/verify` and has no verify line.
 
-The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
+The check runs in its own `ready` job after apply (`factory/lib/ready.mjs`, `node factory/cli.mjs ready`). That job is serialized per PR by the concurrency group `factory-ready-pr-<n>` in `.github/workflows/factory.yml`, so two reviewers that finish together never race: the group has no agent in its key. The check posts the ping first, then re-reads the PR's comments; the lowest comment id carrying this head SHA's marker wins, and a losing post deletes itself and sends no reviewer request or label. It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
 ## Acting on reviews
 
@@ -152,7 +180,7 @@ Verify is the screenshot and GIF proof on a factory PR, posted before a human is
 
 **Tolerance for screenshots.** A future determinism check will compare two runs of one capture by their per-shot hashes (`sameSimState`). The threshold, to be confirmed on a real capture: a shot matches when its mean per-channel difference is at most 2/255 and at most 0.5% of pixels differ by more than 8/255. Nothing enforces this yet, because no capture has been run.
 
-**Game-side hook: not built.** Frame-indexed input replay and capture need a hook in the game that the factory does not yet have. `capture.ps1 -Preflight` refuses with a `REASON:` line and exits 2. With the gate on, verify would post `No evidence: <reason>` with no model call, and every PR that is not skipped would get that error. The gate keeps that from happening in this build. Building the hook is a human decision: it needs a systems issue and plan, which a human files.
+**Game-side hook: partly built.** The pure capture types (request, manifest, schedule, input state, warm-up gate, frame-step audit, SHA-256, GIF writer and sim-state hasher) now live in `SkidPatrolCore` under `Public/Capture/` (#95). The game adapter, `capture.ps1` and the determinism test are not built, so frame-indexed input replay and capture still do not run. `capture.ps1 -Preflight` refuses with a `REASON:` line and exits 2. With the gate on, verify would post `No evidence: <reason>` with no model call, and every PR that is not skipped would get that error. The gate keeps that from happening in this build. Building the hook is a human decision: it needs a systems issue and plan, which a human files.
 
 **Limits.** At most 8 files per PR, 1.5 MB per PNG, 6 MB per GIF, GIFs up to 8 s at 12 fps or slower, 640 px wide. `vetEvidence` checks the actual bytes (PNG and GIF signatures, GIF frame delays), not the file name, and names every file it drops. Files are untrusted: apply validates and uploads them and never runs them.
 
@@ -308,6 +336,7 @@ Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes p
 | perf-sentinel wakes on `check_run` success | Wakes on `workflow_run` of **Factory CI** | Check runs created by Actions do not trigger workflows. |
 | Lore for code and binaries | Binaries in Lore; code and text on GitHub, both in the same folder | The factory uses GitHub as its event bus. Agents can't submit to Lore (it has no write path that goes through `apply`), so content-builder's assets travel in the run artifact and a human submits them. |
 | perf budget: 60 fps at 1440p on a mid-range GPU | `workstation_budget_ms` 8.0 on the RTX 4090, `budget_ms` 16.67 for reference hardware | The 4090 is far above mid-range; `factory/perf-budget.json` scales the gate. |
+| docs-keeper as a weekly cloud scheduled task (Anthropic cloud, `/schedule`) that opens `factory/docs-<date>` | A hosted batch woken by the router: the weekly schedule, a manual dispatch, a merged code pull request, and the [docs batch](#docs-batch) rules. Every batch uses one `factory/docs` branch, and only one of its pull requests is open at a time. | A cloud task sits outside the factory's event bus, so it cannot see merges, the watermark or the open pull request. One branch and one open pull request keep the docs queue reviewable. |
 | One concurrency group per bulk-fix issue (`factory-nits`) | No shared group. Nits are recorded and settled by read-modify-write on the issue: re-read to check `updated_at`, write, then verify the items are present; three attempts (`factory/lib/nits.mjs`). | GitHub keeps one pending run per group and cancels the rest, so a shared group would drop nits in a burst, the fault the per-thread groups avoid. The window between the verify read and another writer's write is not closed: a nit lost there is not re-filed automatically. |
 
 ## Setting it up
