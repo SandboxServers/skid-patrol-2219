@@ -22,21 +22,36 @@ test('every function the Checkpoints section names is exported by checkpoint.mjs
   }
 });
 
-test('the docs say what is not built yet, so no one reads a resume into the capture', () => {
+test('the docs say what is not built yet, so no one reads a resume into the capture or the pointers', () => {
   assert.match(section, /Not built yet/);
-  assert.match(section, /nothing reads a checkpoint/);
+  assert.match(section, /part 2b-ii/);
+  assert.match(section, /Nothing consumes that decision yet/);
+  assert.match(section, /the next run starts fresh, as before/);
 });
 
-test('only the capture module imports checkpoint.mjs directly; the CLI reaches it through checkpoint-capture.mjs', () => {
+// The checkpoint modules that may import checkpoint.mjs directly: the pure rules, the agent-side capture, the
+// trusted-side resolver and its GitHub adapter (checkpoint-gh.mjs, which posts and reads pointers). Everything else
+// (the CLI included) reaches checkpoint.mjs through one of them.
+const MAY_IMPORT_CHECKPOINT = ['checkpoint.mjs', 'checkpoint-capture.mjs', 'checkpoint-resolve.mjs', 'checkpoint-gh.mjs'];
+
+test('only the checkpoint modules import checkpoint.mjs directly; the CLI reaches it through checkpoint-capture or checkpoint-resolve', () => {
   const dirs = ['../factory', '../factory/lib', '../plugins/skid-factory/hooks'];
   for (const d of dirs) {
     let files = [];
     try { files = readdirSync(new URL(d + '/', import.meta.url)); } catch { continue; }
-    for (const f of files.filter((x) => x.endsWith('.mjs') && x !== 'checkpoint.mjs' && x !== 'checkpoint-capture.mjs')) {
+    for (const f of files.filter((x) => x.endsWith('.mjs') && !MAY_IMPORT_CHECKPOINT.includes(x))) {
       const src = readFileSync(new URL(`${d}/${f}`, import.meta.url), 'utf8');
       assert.ok(!/['"]\.\/?(?:lib\/)?checkpoint\.mjs['"]/.test(src), `${d}/${f} imports checkpoint.mjs directly`);
     }
   }
   const cli = readFileSync(new URL('../factory/cli.mjs', import.meta.url), 'utf8');
   assert.match(cli, /from '\.\/lib\/checkpoint-capture\.mjs'/);
+  assert.doesNotMatch(cli, /from '\.\/lib\/checkpoint\.mjs'/);
+});
+
+test('checkpoint-capture.mjs no longer re-exports checkpoint.mjs; the resolver imports it directly', () => {
+  const capSrc = readFileSync(new URL('../factory/lib/checkpoint-capture.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(capSrc, /^export \{[^}]*\} from '\.\/checkpoint\.mjs'/m);
+  const resSrc = readFileSync(new URL('../factory/lib/checkpoint-resolve.mjs', import.meta.url), 'utf8');
+  assert.match(resSrc, /from '\.\/checkpoint\.mjs'/);
 });
