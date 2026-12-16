@@ -6,7 +6,7 @@ import {
   encodeRecord, escalationAllowed, globToRegExp, incrementalPackage, matchesBoundary, normalizePins, parseRecord,
   pinHashes, readRecord, recordCommentId, reviewerEscalation, RECORD_MARKER_RE, RECORD_MAX_CHARS, RECORD_SCHEMA,
 } from '../factory/lib/review-round.mjs';
-import { INCREMENTAL_LIMITS, INCREMENTAL_REVIEW_ENABLED, INCREMENTAL_THRESHOLDS, MAX_HOPS, REVIEW_BOUNDARY_PATHS } from '../factory/lib/config.mjs';
+import { INCREMENTAL_AUDIT_RATE, INCREMENTAL_LIMITS, INCREMENTAL_REVIEW_ENABLED, INCREMENTAL_THRESHOLDS, MAX_HOPS, REVIEW_BOUNDARY_PATHS } from '../factory/lib/config.mjs';
 import { validate } from '../factory/lib/validate.mjs';
 
 const BOT = 'skid-factory[bot]';
@@ -52,9 +52,13 @@ function decide(marker, opts = {}) {
 
 // ---------- the switch ----------
 
-test('the switch is off, so the default decision is always a full review', () => {
-  assert.equal(INCREMENTAL_REVIEW_ENABLED, false);
-  const out = decideReviewMode({ record: readRecord({ comments: [{ author: BOT, body: ROUND1 }], bot: BOT, pr: PR }), head: HEAD_B, ancestor: true, files: BASE });
+test('the rollout is on at an audit rate of a quarter (#122 experiment)', () => {
+  assert.equal(INCREMENTAL_REVIEW_ENABLED, true);
+  assert.equal(INCREMENTAL_AUDIT_RATE, 0.25);
+});
+
+test('with the switch off, the decision is always a full review', () => {
+  const out = decideReviewMode({ enabled: false, record: readRecord({ comments: [{ author: BOT, body: ROUND1 }], bot: BOT, pr: PR }), head: HEAD_B, ancestor: true, files: BASE });
   assert.deepEqual(out, { mode: 'full', triggers: [], changed: [], accum: null, audit: false });
 });
 

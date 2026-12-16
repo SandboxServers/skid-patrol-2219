@@ -156,10 +156,10 @@ export const PREFLIGHT_KILL_S = 60;
 
 // Incremental review (#122, docs/factory.md#incremental-review). Part 1 only defines the rules: nothing reads
 // these yet, so every review round is full and runtime behaviour is unchanged while the switch is off.
-/** Rollout switch. Off: every review round is a full review. Turned on in a separate change, after the report shows the data. */
-export const INCREMENTAL_REVIEW_ENABLED = false;
+/** Rollout switch. Off: every review round is a full review. Turned on by the owner on 2026-12-16 as a measured experiment (#122): track the first 20 PRs, compare cost and missed findings against the full-review baseline, and turn it off here if the audit shows misses. */
+export const INCREMENTAL_REVIEW_ENABLED = true;
 /** Fraction of incremental rounds that also get a shadow full review, so missed findings can be counted. 0 = none. */
-export const INCREMENTAL_AUDIT_RATE = 0;
+export const INCREMENTAL_AUDIT_RATE = 0.25;
 /**
  * Escalation sizes, measured on the PR's own change since the last full review (added plus deleted lines, changed
  * files). Starting values, not tuned: a round over any one of them is a full review.
