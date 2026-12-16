@@ -6,14 +6,15 @@ import {
 
 const WORKFLOW_REFUSAL = "! [remote rejected] factory/issue-59 -> factory/issue-59 (refusing to allow a GitHub App to create or update workflow `.github/workflows/factory.yml` without `workflows` permission)";
 
-test('the vocabulary is exactly the nine outcomes, in the brief\'s order', () => {
+test('the vocabulary is exactly the ten outcomes, in the table order (infrastructure_failed last, #93)', () => {
   assert.deepEqual([...OUTCOMES], [
     'completed', 'blocked', 'rejected', 'stale', 'cancelled', 'agent_failed', 'validation_failed', 'publication_failed', 'permission_denied',
+    'infrastructure_failed',
   ]);
   assert.equal(Object.isFrozen(OUTCOMES), true);
 });
 
-test('each of the nine outcomes is reached by decideOutcome from its own state', () => {
+test('each of the ten outcomes is reached by decideOutcome from its own state', () => {
   const cases = {
     completed: { hasResult: true, resultValid: true, bundleValid: true },
     blocked: { stopped: true },
@@ -24,6 +25,7 @@ test('each of the nine outcomes is reached by decideOutcome from its own state',
     validation_failed: { hasResult: true, resultValid: false },
     publication_failed: { hasResult: true, resultValid: true, bundleValid: true, publishFailed: true, errorText: 'fatal: unable to access the remote' },
     permission_denied: { hasResult: true, resultValid: true, bundleValid: true, publishFailed: true, errorText: WORKFLOW_REFUSAL },
+    infrastructure_failed: { infra: 'workspace_corrupt', stopped: true, agent: 'failed' },
   };
   assert.deepEqual(Object.keys(cases).sort(), [...OUTCOMES].sort());
   for (const [want, state] of Object.entries(cases)) assert.equal(decideOutcome(state), want, want);
@@ -78,7 +80,7 @@ test('the legacy ledger values map to the new names: result, stopped, failed', (
   assert.equal(normalizeOutcome('failed'), 'agent_failed');
 });
 
-test('normalizeOutcome passes the nine through and returns null for anything else', () => {
+test('normalizeOutcome passes the ten through and returns null for anything else', () => {
   for (const o of OUTCOMES) assert.equal(normalizeOutcome(o), o);
   for (const v of ['error', 'ok', '', 'Completed', undefined, null, 42]) assert.equal(normalizeOutcome(v), null, String(v));
 });
@@ -169,4 +171,19 @@ test('describe sanitizes the detail before it reaches the page, and caps it', ()
   assert.match(d.head, /\[link\]/);
   const long = describe('publication_failed', { agent: 'cpp-implementer', detail: 'word '.repeat(200) });
   assert.ok(long.head.length < 400, 'the detail is capped at the sanitize limit');
+});
+
+test('an infrastructure failure is never agent_failed, blocked or validation_failed (#93)', () => {
+  assert.equal(decideOutcome({ infra: 'disk_low', stopped: true }), 'infrastructure_failed');
+  assert.equal(decideOutcome({ infra: 'stale_process', agent: 'failed', hasResult: false }), 'infrastructure_failed');
+  assert.equal(decideOutcome({ infra: 'port_conflict', agentReport: 'blocked', hasResult: true, resultValid: true }), 'infrastructure_failed');
+  assert.equal(decideOutcome({ infra: 'lore_behind', resultValid: false, hasResult: true }), 'infrastructure_failed');
+  assert.equal(decideOutcome({ cancelled: true, infra: 'disk_low' }), 'cancelled');
+});
+
+test('infrastructure_failed is not preserved and has its own plain-words copy (#93)', () => {
+  assert.equal(isPreserved('infrastructure_failed'), false);
+  const fx = describe('infrastructure_failed', { agent: 'content-builder' });
+  assert.match(fx.head, /`infrastructure_failed`/);
+  assert.match(fx.next, /retries once on another runner/);
 });

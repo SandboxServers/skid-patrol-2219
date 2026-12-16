@@ -89,6 +89,8 @@ jobs:
       issues: read
       pull-requests: read
     outputs:
+      # Set when the runner failed Stage 0 or its preflight. report-failure then does not send build.failed (#93).
+      infra: ${{ steps.stage0.outputs.infra || steps.infra.outputs.infra }}
       waiting: ${{ steps.dep.outputs.waiting }}
       waiting_for: ${{ steps.dep.outputs.waiting_for }}
       cleared: ${{ steps.dep.outputs.cleared }}
@@ -97,6 +99,45 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # Stage 0 of the runner check (#93): inline, before checkout, so no repository file runs yet. It checks the
+      # workspace is writable, git/node/pwsh are on PATH and the disk clears the 40 GB floor (matches
+      # DISK_FLOOR_WORKSPACE_GB in factory/lib/config.mjs). A failure stops the job here and sets the infra output.
+      - name: Stage 0 runner check
+        id: stage0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t0 = [DateTime]::UtcNow
+          $floorGb = 40
+          $ws = $env:GITHUB_WORKSPACE
+          $fails = [System.Collections.Generic.List[string]]::new()
+          function Test-Stage0([string]$Id, [bool]$Ok, [string]$Detail) {
+              $clean = ($Detail -replace '[\r\n]+', ' ').Trim()
+              Write-Output "CHECK $Id $(if ($Ok) { 'ok' } else { 'fail' }) $clean"
+              if (-not $Ok) { $fails.Add("${Id}: $clean") }
+          }
+          try {
+              New-Item -ItemType Directory -Force -Path $ws | Out-Null
+              $probe = Join-Path $ws (".stage0-probe-" + [guid]::NewGuid().ToString('N'))
+              try { [System.IO.File]::WriteAllText($probe, 'probe') } finally { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+              Test-Stage0 'workspace' $true "writable: $ws"
+          } catch { Test-Stage0 'workspace' $false "the workspace is not writable: $($_.Exception.Message)" }
+          $missing = @('git', 'node', 'pwsh') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) { Test-Stage0 'tools' $false "missing on PATH: $($missing -join ', ')" }
+          else { Test-Stage0 'tools' $true 'git, node and pwsh are on PATH' }
+          try {
+              $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $ws).Path)
+              $free = [math]::Floor((New-Object System.IO.DriveInfo $root).AvailableFreeSpace / 1GB)
+              Test-Stage0 'disk' ($free -ge $floorGb) "$free GB free on $root (floor $floorGb GB)"
+          } catch { Test-Stage0 'disk' $false "free space could not be read: $($_.Exception.Message)" }
+          $elapsed = ([DateTime]::UtcNow - $t0).TotalSeconds
+          if ($elapsed -gt 5) { Test-Stage0 'workspace' $false "Stage 0 took $([math]::Round($elapsed, 1)) s, past its 5 s budget" }
+          if ($fails.Count -gt 0) {
+              "infra=true" | Add-Content -Path $env:GITHUB_OUTPUT
+              "### Runner check failed before checkout: this runner is unhealthy, so the build did not run. CI does not retry it; re-run on a healthy runner. ($($fails[0]))" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+              Write-Output "REASON: $($fails[0])"
+              exit 2
+          }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -119,6 +160,30 @@ jobs:
         run: Write-Output "::notice::Integrated Unreal checks skipped, waiting on $env:WAITING_FOR. Source-only checks ran in the harness job."
         env:
           WAITING_FOR: ${{ steps.dep.outputs.waiting_for }}
+      # Stage 1 runner health before any compile (#93). Read-only; run-preflight.ps1 stops a hang at 60 s. No editor
+      # or agent checks run here (no -EditorJob or -AgentJob). Pinned to the commit the event named. A failure
+      # stops the job here: CI does not retry it. It runs after the dependency probe, and not at all while a PR waits:
+      # the wait is the probe's (a PR's Lore submit is #62's), so a waiting PR's runner is not failed for it. Nothing
+      # compiles on a waiting run.
+      - name: Preflight (runner health)
+        id: preflight
+        if: steps.dep.outputs.waiting != 'true'
+        continue-on-error: true
+        run: |
+          $p = @{ OutFile = 'ci-preflight.txt'; WorkRoot = $env:GITHUB_WORKSPACE; ExpectedSha = $env:HEAD_SHA }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
+          exit $LASTEXITCODE
+        shell: pwsh
+        env:
+          HEAD_SHA: ${{ github.sha }}
+      - id: infra
+        name: Classify a failed preflight
+        if: steps.preflight.outcome == 'failure'
+        run: |
+          node factory/cli.mjs infra --text ci-preflight.txt --out ci-infra
+          "infra=true" | Add-Content -Path $env:GITHUB_OUTPUT
+          "### Runner preflight failed: this runner is unhealthy, so the build did not run. CI does not retry it; re-run on a healthy runner." | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          exit 2
       - name: Lore content
         if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
@@ -147,7 +212,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ci-logs
-          path: ci-*.log
+          path: |
+            ci-*.log
+            ci-preflight.txt
           retention-days: 7
 
   report-failure:
@@ -178,8 +245,29 @@ jobs:
         with:
           app-id: ${{ vars.FACTORY_APP_ID }}
           private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      # A failed log that carries an infrastructure signature (a locked DLL, a broken checkout) names a runner
+      # problem, not a build problem. The same classifier the preflight uses reads each log (#93). Exit 2 means a
+      # match; any other non-zero exit is a classifier crash, which must not hide a real build failure.
+      - name: Classify the failed logs
+        id: classify
+        run: |
+          for f in logs/*.log; do
+            [ -f "$f" ] || continue
+            rc=0
+            node factory/cli.mjs infra --log "$f" --out "$RUNNER_TEMP/ci-infra" || rc=$?
+            if [ "$rc" -eq 2 ]; then
+              echo "infra=true" >> "$GITHUB_OUTPUT"
+              echo "### A failed log matches an infrastructure signature, so build-doctor was not woken. Re-run on a healthy runner." >> "$GITHUB_STEP_SUMMARY"
+              break
+            elif [ "$rc" -ne 0 ]; then
+              echo "::warning::the log classifier failed (exit $rc); the failure is treated as a build failure"
+            fi
+          done
+      # An infrastructure failure is not a build failure: no agent is woken to fix code (#93). Only the unreal stage is
+      # gated on the infra flags: a real harness failure is a code failure and always reaches build-doctor, even when
+      # the unreal runner failed its preflight (the harness job runs on ubuntu and has no runner check).
       - name: Dispatch build.failed
-        if: steps.app.outputs.token != ''
+        if: steps.app.outputs.token != '' && (needs.harness.result == 'failure' || (needs.unreal.outputs.infra != 'true' && steps.classify.outputs.infra != 'true'))
         run: |
           STAGE=$([ "$HARNESS" = failure ] && echo harness || echo unreal)
           TAIL=$(cat logs/*.log 2>/dev/null | tail -c 6000 || true)

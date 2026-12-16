@@ -44,8 +44,11 @@ export const AGENT_LABEL_ALLOW = [/^kind:/, /^area:/, /^priority:/, /^severity:/
 /** Paths whose changes wake the originality reviewer. */
 export const ORIGINALITY_PATHS = [/^Content\/Data\/Story\//, /^docs\/art-briefs\//, /^docs\/story\//];
 
+/** Runner setup: the scripts that register the self-hosted runner. Never carried in a checkpoint (brief §4.6, #60). */
+export const RUNNER_CONFIG_PATHS = [/^scripts\/setup\//];
+
 /** Paths that change the factory itself: its code, workflows, agents, hooks and runner setup. A PR touching them is flagged for closer human review. */
-export const FACTORY_PATHS = [/^factory\//, /^\.github\//, /^plugins\/skid-factory\//, /^\.claude\//, /^scripts\/setup\//, /^tests\//, /^docs\/factory\.md$/, /^docs\/originality\//, /^package\.json$/, /^\.mcp\.json$/, /^CLAUDE\.md$/, /^AGENTS\.md$/];
+export const FACTORY_PATHS = [/^factory\//, /^\.github\//, /^plugins\/skid-factory\//, /^\.claude\//, ...RUNNER_CONFIG_PATHS, /^tests\//, /^docs\/factory\.md$/, /^docs\/originality\//, /^package\.json$/, /^\.mcp\.json$/, /^CLAUDE\.md$/, /^AGENTS\.md$/];
 
 /** Paths whose tests are node:test (npm test), not Unreal: a PR touching only these is tested on a hosted runner. */
 export const HARNESS_PATHS = [/^factory\//, /^plugins\//, /^scripts\/(?!unreal\/)/, /^tests\//, /^docs\//, /^\.github\//, /^\.claude\//, /^[^/]+\.(md|json)$/];
@@ -135,3 +138,14 @@ export const DOCS_PR_THRESHOLD = 5;
 export const DOCS_MAX_AGE_DAYS = 7;
 /** A first run (no usable watermark) diffs from the newest merged pull request within this many days. */
 export const DOCS_FIRST_RUN_DAYS = 14;
+
+// Preflight floors and budgets (#93). Read by factory/lib/infra.mjs and scripts/setup/preflight.ps1 (the PowerShell
+// copy is the one the runner reads; keep both in step). Gigabytes of free space on the workspace drive (Unreal
+// compile and derived data) and on any other drive the checks touch.
+export const DISK_FLOOR_WORKSPACE_GB = 40;
+export const DISK_FLOOR_OTHER_GB = 10;
+/** Port probe timeout, seconds: the same as ensure-mcp.ps1. */
+export const PROBE_TIMEOUT_S = 5;
+/** Stage 0 (before checkout) budget and whole-preflight budget, seconds. A preflight over the kill limit is workspace_corrupt. */
+export const PREFLIGHT_BUDGET_S = 30;
+export const PREFLIGHT_KILL_S = 60;
