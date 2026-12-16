@@ -124,6 +124,24 @@ test('a probe that fails without a usage line is not read as "unknown": finalize
   assert.doesNotMatch(r.text, /::notice::/);
 });
 
+test('apply and push are unchanged: no skip, no probe, and their command lines as they were', () => {
+  const lines = wf.split('\n');
+  const block = (id) => {
+    const at = lines.findIndex((l) => l.trim() === `- id: ${id}`);
+    assert.ok(at >= 0, `the ${id} step exists`);
+    const out = [];
+    for (let j = at + 1; j < lines.length && !lines[j].startsWith('      - '); j++) out.push(lines[j]);
+    return out.join('\n');
+  };
+  const apply = block('apply');
+  const push = block('push');
+  assert.match(apply, /run: node factory\/cli\.mjs apply --wake "\$WAKE" --result out\/result\.json --base "\$BASE"/);
+  assert.match(push, /node factory\/cli\.mjs push --wake "\$WAKE" --result out\/result\.json --bundle out\/branch\.bundle/);
+  for (const b of [apply, push]) {
+    assert.doesNotMatch(b, /--commands|::notice::|Finalize skipped|exit 0/);
+  }
+});
+
 test('the step runs the probe before finalize and carries the notice text the brief asks for', () => {
   const script = finalizeScript();
   assert.match(script, /node factory\/cli\.mjs --commands/);
