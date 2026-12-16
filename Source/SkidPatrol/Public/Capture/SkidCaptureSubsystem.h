@@ -103,6 +103,10 @@ private:
 	int32 LastFrame = 0;
 	int64 StepsAtOpen = 0;
 	double StartSeconds = 0.0;
+	/** Wall clock (FPlatformTime) at the begin callback of the current engine frame. */
+	double FrameBeginSeconds = 0.0;
+	/** Measured wall time of the last finished engine frame, in ms. Under the fixed step FApp::GetDeltaTime() is 1/60 s, so it is not used. */
+	double LastFrameWallMs = 0.0;
 	FString OutDirFull;
 	FString EngineVersion;
 	TMap<FString, FString> RenderSettingsReport;

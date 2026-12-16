@@ -91,6 +91,50 @@ test('capture.ps1 has the three modes and the five-minute timeout', () => {
   assert.match(ps, /-SkidCapture=/);
 });
 
+test('capture.ps1 preflight checks run in order: project, engine, binaries, map, then the probe', () => {
+  const ps = read('scripts/unreal/capture.ps1');
+  const at = (needle) => {
+    const i = ps.indexOf(needle);
+    assert.ok(i >= 0, `capture.ps1 has "${needle}"`);
+    return i;
+  };
+  const order = [
+    at("no .uproject in the repository yet"),
+    at("no Unreal Engine install found"),
+    at("UnrealEditor.exe not found"),
+    at("the game modules are not built"),
+    at("the reference map $MapFile is missing"),
+    at("function Invoke-Probe"),
+  ];
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  assert.ok(ps.indexOf('Invoke-Probe $setup') > ps.indexOf('function Get-Setup'));
+});
+
+test('capture.ps1 -Determinism takes -Request, -Runs (default 2) and -Out, and writes run-<i> folders', () => {
+  const ps = read('scripts/unreal/capture.ps1');
+  assert.match(ps, /\[string\]\$Request/);
+  assert.match(ps, /\[int\]\$Runs = 2/);
+  assert.match(ps, /\[string\]\$Out/);
+  assert.ok(ps.includes("'out/verify/determinism'"), 'default out folder is out/verify/determinism');
+  assert.ok(ps.includes('"run-$i"'), 'runs go into run-<i> folders');
+  assert.ok(ps.includes('-Runs must be at least 2'), 'refuses fewer than two runs');
+  assert.ok(!/run-a|run-b/.test(ps), 'no fixed run-a / run-b pair');
+});
+
+test('capture.ps1 -Determinism runs the hook whatever $HookBuilt says', () => {
+  const ps = read('scripts/unreal/capture.ps1');
+  const start = ps.indexOf('function Invoke-Determinism');
+  assert.ok(start >= 0, 'Invoke-Determinism is defined');
+  const close = /\r?\n\}\r?\n/.exec(ps.slice(start));
+  assert.ok(close, 'Invoke-Determinism has a closing brace');
+  const body = ps.slice(start, start + close.index);
+  assert.ok(!/HookBuilt|\$refusal/.test(body), 'the determinism path does not check $HookBuilt');
+  assert.ok(body.includes('Invoke-Probe $setup $OutDir'), 'the determinism path runs the probe');
+  assert.ok(body.includes('Compare-Runs $dirs'), 'the runs are compared pairwise');
+  assert.ok(ps.includes('capture-compare --a $Dirs[$i] --b $Dirs[$j]'), 'every pair goes through capture-compare');
+  assert.ok(body.includes('capture-calibrate') && body.includes('$Runs -ge 10'), 'calibrate runs at 10 or more runs');
+});
+
 test('capture.ps1 does not call the Unreal MCP server', () => {
   assert.ok(!/ModelContextProtocol|ensure-mcp|Get-McpPort/.test(read('scripts/unreal/capture.ps1')));
 });

@@ -5,14 +5,11 @@
 #include "Capture/SkidCaptureImage.h"
 #include "Capture/SkidCaptureInput.h"
 #include "Capture/SkidCaptureRenderSettings.h"
-#include "Capture/SkidSimStateHasher.h"
+#include "Capture/SkidCaptureSimState.h"
 #include "Capture/SkidCaptureConstants.h"
 #include "SkidPatrolPlayerController.h"
 #include "SkidHoverMovementComponent.h"
 #include "SkidPawn.h"
-#include "SkidCombatComponent.h"
-#include "SkidPracticeDrone.h"
-#include "SkidDamageModel.h"
 #include "Engine/GameInstance.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
@@ -33,7 +30,6 @@
 #include "UObject/UObjectGlobals.h"
 #include "UnrealClient.h"
 
-
 DEFINE_LOG_CATEGORY_STATIC(LogSkidCapture, Log, All);
 
 namespace
@@ -48,54 +44,14 @@ namespace
 		return World ? Cast<ASkidPawn>(UGameplayStatics::GetPlayerPawn(World, 0)) : nullptr;
 	}
 
-	void SampleWarmupSignals(const UWorld* World, bool bHasSkid, FSkidCaptureWarmupGate::FSignals& Signals)
+	/** WallMs is the measured wall time of the previous engine frame. The fixed-step delta is not wall time. */
+	void SampleWarmupSignals(const UWorld* World, bool bHasSkid, double WallMs, FSkidCaptureWarmupGate::FSignals& Signals)
 	{
 		Signals.bLevelLoaded = World && World->HasBegunPlay() && bHasSkid;
 		Signals.bStreamingIdle = !IsAsyncLoading() && World && !World->IsVisibilityRequestPending();
 		Signals.bNoPendingShaderCompiles = !GShaderCompilingManager || GShaderCompilingManager->GetNumRemainingJobs() == 0;
 		Signals.bNoPendingPsoCompiles = FShaderPipelineCache::NumPrecompilesRemaining() == 0;
-		Signals.WallMs = FApp::GetDeltaTime() * 1000.0;
-	}
-
-	/** Hash of the simulation at the end of a frame: the skid, the steps since the gate opened, and the drones by name. */
-	bool HashSimState(const UWorld* World, const ASkidPawn* Skid, int64 StepsSinceOpen, FString& OutHash, FString& OutError)
-	{
-		FSkidSimStateHasher Hasher;
-		const USkidHoverMovementComponent* Movement = Skid->GetSkidMovement();
-		const USkidCombatComponent* Combat = Skid->FindComponentByClass<USkidCombatComponent>();
-
-		const FVector2D Velocity = Movement->GetSkidVelocity();
-		Hasher.AddSkid(Movement->GetSimLocation(), FVector(Velocity.X, Velocity.Y, 0.f), Movement->GetHeadingDeg(),
-			Movement->IsBoosting() ? 1.f : 0.f, Combat ? Combat->GetHeat().Heat : 0.f);
-		Hasher.AddSteps(StepsSinceOpen);
-
-		TArray<ASkidPracticeDrone*> Drones;
-		for (TActorIterator<ASkidPracticeDrone> It(World); It; ++It)
-		{
-			Drones.Add(*It);
-		}
-		// Insertion sort by name: a handful of drones, and it keeps the hash independent of iteration order.
-		for (int32 I = 1; I < Drones.Num(); ++I)
-		{
-			for (int32 J = I; J > 0 && FCString::Strcmp(*Drones[J - 1]->GetName(), *Drones[J]->GetName()) > 0; --J)
-			{
-				Swap(Drones[J - 1], Drones[J]);
-			}
-		}
-
-		for (const ASkidPracticeDrone* Drone : Drones)
-		{
-			const FSkidDamageState& Damage = Drone->GetDamageState();
-			Hasher.AddActor(Drone->GetFName(), Drone->GetActorLocation(), Damage.Shield + Damage.Armour, Damage.bDestroyed ? 1 : 0);
-		}
-
-		if (Hasher.HasError())
-		{
-			OutError = Hasher.GetError();
-			return false;
-		}
-		OutHash = Hasher.HexDigest();
-		return true;
+		Signals.WallMs = WallMs;
 	}
 
 	bool WriteText(const FString& Path, const FString& Text, FString& OutError)
@@ -276,7 +232,8 @@ void USkidCaptureSubsystem::HandleBeginFrame()
 	{
 		return;
 	}
-	if (FPlatformTime::Seconds() - StartSeconds > WatchdogSeconds)
+	FrameBeginSeconds = FPlatformTime::Seconds();
+	if (FrameBeginSeconds - StartSeconds > WatchdogSeconds)
 	{
 		Fail(TEXT("watchdog: capture did not finish within 240 s"), 2);
 		return;
@@ -321,7 +278,7 @@ void USkidCaptureSubsystem::HandleBeginFrame()
 	{
 		ASkidPawn* Skid = FindSkid(World);
 		FSkidCaptureWarmupGate::FSignals Signals;
-		SampleWarmupSignals(World, Skid != nullptr, Signals);
+		SampleWarmupSignals(World, Skid != nullptr, LastFrameWallMs, Signals);
 		if (!Gate.Tick(Signals))
 		{
 			if (Gate.GetWarmupFrames() > MaxWarmupFrames)
@@ -396,6 +353,12 @@ void USkidCaptureSubsystem::HandleScreenshot(int32 Width, int32 Height, const TA
 
 void USkidCaptureSubsystem::HandleEndFrame()
 {
+	if (Phase == EPhase::Idle || Phase == EPhase::Finished)
+	{
+		return;
+	}
+	// Measured wall time of this engine frame, from its begin callback. It feeds the warm-up gate and the hitch flag.
+	LastFrameWallMs = (FPlatformTime::Seconds() - FrameBeginSeconds) * 1000.0;
 	if (Phase != EPhase::Capturing)
 	{
 		return;
@@ -419,11 +382,12 @@ void USkidCaptureSubsystem::RunGameplayEnd(UWorld* World)
 	}
 	USkidHoverMovementComponent* Movement = Skid->GetSkidMovement();
 	bHavePendingInput = false;
-	Gate.NoteGameplayWall(FApp::GetDeltaTime() * 1000.0);
+	Gate.NoteGameplayWall(LastFrameWallMs);
 
+	// A bad step count, clamp or discarded time is a failed run: exit 1, with the audit's "frame N ran K steps" text.
 	if (!StepAudit.Check(GameplayFrame, Movement->GetLastFrameStepCount(), Movement->GetClock()))
 	{
-		Fail(FString::Printf(TEXT("frame step audit: %s"), *StepAudit.GetError()), 2);
+		Fail(StepAudit.GetError(), 1);
 		return;
 	}
 
@@ -445,7 +409,7 @@ void USkidCaptureSubsystem::RunGameplayEnd(UWorld* World)
 
 		FString Hash;
 		FString Error;
-		if (!HashSimState(World, Skid, StepsSinceOpen, Hash, Error))
+		if (!SkidCapture::HashSimState(World, Skid, StepsSinceOpen, Hash, Error))
 		{
 			Fail(FString::Printf(TEXT("shot %s: sim hash: %s"), *ShotName, *Error), 2);
 			return;
