@@ -79,10 +79,11 @@ void ASkidPatrolPlayerController::BuildInput()
 	ClassicContext->MapKey(BoostAction, EKeys::LeftShift);
 
 	// Reset, quit and scheme fire once per press, never while held.
+	// One retry input per device: R, and the gamepad's left special button. Scheme toggle keeps Tab only.
 	ClassicContext->MapKey(ResetAction, EKeys::R).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(ResetAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
-	ClassicContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
 
 	// Fire is held: the value is polled each frame, and a press also latches a tap for the fixed step.
 	ClassicContext->MapKey(FireAction, EKeys::SpaceBar);
@@ -106,9 +107,9 @@ void ASkidPatrolPlayerController::BuildInput()
 
 	ModernContext->MapKey(BoostAction, EKeys::LeftShift);
 	ModernContext->MapKey(ResetAction, EKeys::R).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(ResetAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 	ModernContext->MapKey(QuitAction, EKeys::Escape).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 	ModernContext->MapKey(ToggleSchemeAction, EKeys::Tab).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
-	ModernContext->MapKey(ToggleSchemeAction, EKeys::Gamepad_Special_Left).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 
 	ModernContext->MapKey(FireAction, EKeys::SpaceBar);
 	ModernContext->MapKey(FireAction, EKeys::LeftMouseButton);

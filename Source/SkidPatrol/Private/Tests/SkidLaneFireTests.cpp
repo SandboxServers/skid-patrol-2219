@@ -16,11 +16,11 @@
 
 namespace
 {
-	constexpr float FireStartZ = 200.f;
+	constexpr float LaneFireStartZ = 200.f;
 	constexpr float MainLaneY = 0.f;
 	constexpr float ServiceLaneY = -5000.f;
 	/** Off the fire line, so the practice drone never takes a lane test's shots. */
-	const FVector DroneParkedAt(20000.f, -30000.f, FireStartZ);
+	const FVector DroneParkedAt(20000.f, -30000.f, LaneFireStartZ);
 	constexpr float HoldSeconds = 2.f;
 
 	/**
@@ -69,7 +69,7 @@ namespace
 	bool SetUpLaneFire(FSkidGameWorld& W, const USkidCourierRoute& Route, float ShooterY, bool bSpawnCourier, ASkidCourier*& OutCourier, USkidCombatComponent*& OutCombat)
 	{
 		W.SpawnFloor();
-		W.SpawnPlayerStart(FVector(0.f, 0.f, FireStartZ));
+		W.SpawnPlayerStart(FVector(0.f, 0.f, LaneFireStartZ));
 		if (!W.Start())
 		{
 			return false;
@@ -81,7 +81,7 @@ namespace
 		{
 			return false;
 		}
-		Skid->SetActorLocation(FVector(0.f, ShooterY, FireStartZ), false, nullptr, ETeleportType::TeleportPhysics);
+		Skid->SetActorLocation(FVector(0.f, ShooterY, LaneFireStartZ), false, nullptr, ETeleportType::TeleportPhysics);
 
 		for (TActorIterator<ASkidPracticeDrone> It(W.World); It; ++It)
 		{
@@ -96,7 +96,7 @@ namespace
 			{
 				return false;
 			}
-			OutCourier->ResetCourier(Route, FireStartZ);
+			OutCourier->ResetCourier(Route, LaneFireStartZ);
 			OutCombat->RegisterTarget(OutCourier);
 		}
 		return true;
@@ -295,7 +295,7 @@ bool FSkidFirePracticeDroneUngated::RunTest(const FString& Parameters)
 		return false;
 	}
 	// Put the drone on the service-lane fire line, ahead of the skid.
-	Drone->SetActorLocation(FVector(2000.f, ServiceLaneY, FireStartZ), false, nullptr, ETeleportType::TeleportPhysics);
+	Drone->SetActorLocation(FVector(2000.f, ServiceLaneY, LaneFireStartZ), false, nullptr, ETeleportType::TeleportPhysics);
 
 	FLaneFireTally Tally;
 	HoldFire(W, *Combat, Tally, 60);
