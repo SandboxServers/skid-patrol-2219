@@ -87,7 +87,7 @@ jobs:
           function Test-Stage0([string]$Id, [bool]$Ok, [string]$Detail) {
               $clean = ($Detail -replace '[\r\n]+', ' ').Trim()
               Write-Output "CHECK $Id $(if ($Ok) { 'ok' } else { 'fail' }) $clean"
-              if (-not $Ok) { $fails.Add("$Id: $clean") }
+              if (-not $Ok) { $fails.Add("${Id}: $clean") }
           }
           try {
               New-Item -ItemType Directory -Force -Path $ws | Out-Null

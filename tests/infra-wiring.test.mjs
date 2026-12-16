@@ -163,3 +163,29 @@ test('the timing constants in config.mjs match the workflows and the preflight s
   assert.match(read('scripts/setup/run-preflight.ps1'), /\[int\]\$HangSeconds = 60/);
   assert.match(read('scripts/setup/preflight.ps1'), /\[int\]\$DiskFloorGb = 40/);
 });
+
+// A parse error in Stage 0 fails the job with exit 1 before any check runs (it did on #112: `"$Id: $clean"` reads
+// `$Id:` as a scope-qualified variable). Parse every inline Stage 0 and preflight step with PowerShell's own parser.
+test('every inline Stage 0 and preflight step in the workflows parses as PowerShell', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-parse-'));
+  let checked = 0;
+  for (const f of ['.github/workflows/factory.yml', '.github/workflows/factory-ci.yml', '.github/workflows/release.yml']) {
+    const lines = read(f).split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(\s*)run: \|\s*$/);
+      if (!m) continue;
+      const ind = m[1].length;
+      const body = [];
+      for (let j = i + 1; j < lines.length && (lines[j].trim() === '' || lines[j].search(/\S/) > ind); j++) body.push(lines[j].slice(ind + 2));
+      const src = body.join('\n');
+      if (!/Test-Stage0|CHECK \$|run-preflight/.test(src)) continue;
+      const file = join(dir, `step-${checked++}.ps1`);
+      writeFileSync(file, src);
+      const probe = '$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:PARSE_TARGET,[ref]$null,[ref]$e); $e | ForEach-Object { $_.Message }';
+      const r = spawnSync('pwsh', ['-NoProfile', '-Command', probe], { encoding: 'utf8', env: { ...process.env, PARSE_TARGET: file } });
+      if (r.error) return; // pwsh is not on this machine; CI's Windows runner parses them for real.
+      assert.equal(r.stdout.trim(), '', `${f} line ${i + 1}: ${r.stdout}`);
+    }
+  }
+  assert.ok(checked >= 3, 'found the Stage 0 and preflight steps');
+});
