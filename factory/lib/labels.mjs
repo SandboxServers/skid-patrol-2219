@@ -17,6 +17,7 @@ export const LABEL_SPECS = [
   { name: LABELS.factoryChanges, color: 'b60205', description: 'Touches the factory itself: review the diff closely' },
   { name: LABELS.nits, color: 'bfd4f2', description: 'Non-blocking nits from reviews; the nit-sweeper works them in bulk' },
   { name: LABELS.decomposed, color: 'c2e0c6', description: 'Tracker: its oversized work was split into sub-issues; close it when they merge' },
+  { name: LABELS.lineReview, color: 'bfd4f2', description: 'Weekly line review report: the factory reads its own run telemetry. Not triaged; the report is upserted each week' },
   { name: LABELS.awaitingLore, color: 'd4c5f9', description: 'Waiting on a human or Lore: integrated Unreal checks are held until it clears' },
   ...KINDS.map((k) => ({ name: `kind:${k}`, color: '5319e7', description: `Kind: ${k}` })),
   ...['low', 'medium', 'high', 'critical'].map((s) => ({ name: `severity:${s}`, color: 'e99695', description: `Severity: ${s}` })),

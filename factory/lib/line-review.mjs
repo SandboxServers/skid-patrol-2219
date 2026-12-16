@@ -135,3 +135,85 @@ export function reportMarker(week) {
 export function prMarker(classes) {
   return `<!-- skid-factory:line-review ${JSON.stringify({ classes })} -->`;
 }
+
+// Only these kinds change files in the line-review PR. Route and model ideas stay in the report (brief, issue #73).
+export const PR_KINDS = Object.freeze(['prompt', 'lens']);
+
+/**
+ * Sorts the reviewer's proposals against the detector's output. Pure: no network, no files.
+ * A proposal is accepted only when: its class is a detected candidate, it is not cooling down, it is not a duplicate,
+ * it cites a run key we have, it is a prompt or lens, and every file it names passes the file guard.
+ * Route and model proposals go to `reportOnly`. Over the plan limit goes to `dropped`.
+ * The changed-line limit is checked by the caller after the edits exist (`tooLarge` is for that check).
+ */
+export function planChanges({ proposals = [], candidates = [], knownKeys, cooling = new Set(), changedLines = 0 }) {
+  const classes = new Set(candidates.map((c) => c.class_key));
+  const dropped = [];
+  const reportOnly = [];
+  const accepted = [];
+  const seen = new Set();
+  for (const p of proposals) {
+    const drop = (reason) => dropped.push({ class_key: p.class_key, reason });
+    if (seen.has(p.class_key)) { drop('duplicate'); continue; }
+    seen.add(p.class_key);
+    if (!classes.has(p.class_key)) { drop('not a detected candidate'); continue; }
+    if (cooling.has(p.class_key)) { drop('cooling down: a recent line-review PR names this class'); continue; }
+    const cited = checkCitations(p, knownKeys);
+    if (!cited) { drop('no citation from this week\'s runs'); continue; }
+    if (!PR_KINDS.includes(p.kind)) { reportOnly.push(cited); continue; }
+    if (!cited.files?.length) { drop('no files named'); continue; }
+    const bad = fileProblems(cited.files);
+    if (bad.length) { drop(`file guard refused: ${bad.join(', ')}`); continue; }
+    accepted.push(cited);
+  }
+  const { kept, extra, tooLarge } = limitPlan(accepted, changedLines);
+  for (const e of extra) dropped.push({ class_key: e.class_key, reason: 'over the plan limit' });
+  return { accepted: kept, reportOnly, dropped, tooLarge };
+}
+
+// Markdown can't carry a model's newlines or headings into the report: one line, capped.
+function oneLine(text, max = 300) {
+  return String(text ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+/**
+ * The weekly report body. Deterministic: the same evidence and plan give the same text, so the upsert is idempotent.
+ * `inProgress` maps a class key to the number of an open issue or PR already working on it.
+ */
+export function buildReport({ week, detected, plan, inProgress = new Map() }) {
+  const out = [reportMarker(week), '', `# Line review ${week}`, ''];
+  const s = detected.sample;
+  out.push(`Window: last ${s.days} days. ${s.prs} PRs with a run ledger, ${s.runs} runs.`, '');
+  if (!detected.enough) {
+    out.push(`Too little data this week: ${s.prs} PRs with a ledger (need ${THRESHOLDS.minPrs}) and ${s.runs} runs (need ${THRESHOLDS.minRuns}). No proposals.`, '');
+    return out.join('\n') + '\n';
+  }
+
+  const status = new Map();
+  for (const a of plan.accepted) status.set(a.class_key, 'proposed in this PR');
+  for (const r of plan.reportOnly) status.set(r.class_key, 'report only, see below');
+  for (const d of plan.dropped) status.set(d.class_key, `not opened: ${oneLine(d.reason, 160)}`);
+
+  out.push('## Candidates', '');
+  if (!detected.candidates.length) out.push('None this week.', '');
+  for (const c of detected.candidates) {
+    const prs = c.prs.length ? c.prs.join(', ') : 'none';
+    const state = inProgress.has(c.class_key)
+      ? `already in progress (#${inProgress.get(c.class_key)})`
+      : (status.get(c.class_key) ?? 'no proposal from the reviewer');
+    out.push(`- \`${c.class_key}\` (${c.signal}; PRs ${prs}): ${state}`);
+  }
+  if (detected.candidates.length) out.push('');
+
+  out.push('## Watching', '');
+  if (!detected.watching.length) out.push('Nothing yet.', '');
+  for (const w of detected.watching) out.push(`- \`${w.class_key}\` in PRs ${w.prs.join(', ')}`);
+  if (detected.watching.length) out.push('');
+
+  if (plan.reportOnly.length) {
+    out.push('## Report-only ideas', '', 'Route and model ideas are not opened as changes. A human decides them.', '');
+    for (const r of plan.reportOnly) out.push(`- \`${r.class_key}\` (${oneLine(r.kind, 20)}): ${oneLine(r.summary)}`);
+    out.push('');
+  }
+  return out.join('\n') + '\n';
+}

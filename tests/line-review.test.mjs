@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { THRESHOLDS, detect, checkCitations, limitPlan, fileProblems, coolingClasses, reportMarker, prMarker, inWindow } from '../factory/lib/line-review.mjs';
+import { THRESHOLDS, detect, checkCitations, limitPlan, fileProblems, coolingClasses, reportMarker, prMarker, inWindow, planChanges, buildReport } from '../factory/lib/line-review.mjs';
 
 const NOW = Date.parse('2026-12-14T09:00:00Z');
 const at = (daysAgo) => new Date(NOW - daysAgo * 86400000).toISOString();
@@ -145,4 +145,105 @@ test('idempotent: the same evidence gives the same result', () => {
 test('no candidates gives an empty result with no model work implied', () => {
   const r = detect({ prs: base(), nits: [], now: NOW });
   assert.deepEqual(r.candidates, []);
+});
+
+// Planning: the reviewer's proposals are checked against the detector's candidates, the cooldown, citations and the file guard.
+const nitRepeat = () => [{ key: 'abc123abc123', rule: 'naming', path: 'plugins/x.md', refs: [1, 2, 3].map((pr) => ({ pr, key: `${pr}-run1`, at: at(1) })) }];
+const candidatesNow = () => detect({ prs: base(), nits: nitRepeat(), now: NOW }).candidates;
+const known = () => new Set(['1-run1', '2-run1', '3-run1']);
+const prop = (over = {}) => ({ class_key: 'nit/abc123abc123', kind: 'prompt', summary: 'tighten the naming rule', files: ['plugins/skid-factory/agents/code-reviewer.md'], evidence: ['1-run1'], ...over });
+
+test('planChanges accepts a cited prompt change for a detected candidate', () => {
+  const plan = planChanges({ proposals: [prop()], candidates: candidatesNow(), knownKeys: known() });
+  assert.equal(plan.accepted.length, 1);
+  assert.deepEqual(plan.accepted[0].evidence, ['1-run1']);
+  assert.deepEqual(plan.dropped, []);
+});
+
+test('planChanges drops a class the detector did not find (the reviewer cannot invent one)', () => {
+  const plan = planChanges({ proposals: [prop({ class_key: 'nit/zzzzzzzzzzzz' })], candidates: candidatesNow(), knownKeys: known() });
+  assert.deepEqual(plan.accepted, []);
+  assert.equal(plan.dropped[0].reason, 'not a detected candidate');
+});
+
+test('planChanges drops uncited proposals and citations we do not have', () => {
+  const none = planChanges({ proposals: [prop({ evidence: [] })], candidates: candidatesNow(), knownKeys: known() });
+  assert.equal(none.dropped[0].reason, "no citation from this week's runs");
+  const unknown = planChanges({ proposals: [prop({ evidence: ['9-run9'] })], candidates: candidatesNow(), knownKeys: known() });
+  assert.equal(unknown.accepted.length, 0);
+});
+
+test('planChanges drops a class cooling down from a recent line-review PR', () => {
+  const plan = planChanges({ proposals: [prop()], candidates: candidatesNow(), knownKeys: known(), cooling: new Set(['nit/abc123abc123']) });
+  assert.equal(plan.accepted.length, 0);
+  assert.match(plan.dropped[0].reason, /cooling down/);
+});
+
+test('planChanges refuses a proposal that names a workflow, policy or Story file', () => {
+  for (const files of [['.github/workflows/factory.yml'], ['factory/lib/routes.mjs'], ['Content/Data/Story/missions.csv']]) {
+    const plan = planChanges({ proposals: [prop({ files })], candidates: candidatesNow(), knownKeys: known() });
+    assert.equal(plan.accepted.length, 0, files.join());
+    assert.match(plan.dropped[0].reason, /file guard refused/);
+  }
+});
+
+test('planChanges sends route and model ideas to the report, never to a file change', () => {
+  const plan = planChanges({ proposals: [prop({ kind: 'route', files: [] })], candidates: candidatesNow(), knownKeys: known() });
+  assert.equal(plan.accepted.length, 0);
+  assert.equal(plan.reportOnly.length, 1);
+});
+
+test('planChanges keeps at most three proposals and drops duplicates', () => {
+  const cls = (n) => ({ class_key: `nit/${n}`, kind: 'lens' });
+  const candidates = ['a', 'b', 'c', 'd'].map((n) => ({ class_key: `nit/${n}` }));
+  const proposals = [cls('a'), cls('a'), cls('b'), cls('c'), cls('d')].map((p) => ({ ...p, summary: 's', files: ['factory/tasks/docs-keeper.md'], evidence: ['1-run1'] }));
+  const plan = planChanges({ proposals, candidates, knownKeys: known() });
+  assert.equal(plan.accepted.length, THRESHOLDS.maxProposals);
+  assert.ok(plan.dropped.some((d) => d.reason === 'duplicate'));
+  assert.ok(plan.dropped.some((d) => d.reason === 'over the plan limit'));
+});
+
+test('report: too little data says so with the counts and proposes nothing', () => {
+  const detected = detect({ prs: [{ number: 1, runs: [run(1, 1)] }], nits: [], now: NOW });
+  const text = buildReport({ week: '2026-12-14', detected, plan: planChanges({ proposals: [], candidates: [], knownKeys: new Set() }) });
+  assert.match(text, /Too little data this week: 1 PRs with a ledger \(need 5\) and 1 runs \(need 20\)\. No proposals\./);
+  assert.ok(text.startsWith(reportMarker('2026-12-14')));
+});
+
+test('report: candidates show their state, including already in progress', () => {
+  const detected = detect({ prs: base(), nits: nitRepeat(), now: NOW });
+  const plan = planChanges({ proposals: [prop()], candidates: detected.candidates, knownKeys: known() });
+  const text = buildReport({ week: '2026-12-14', detected, plan });
+  assert.match(text, /`nit\/abc123abc123` \(repeated; PRs 1, 2, 3\): proposed in this PR/);
+  const busy = buildReport({ week: '2026-12-14', detected, plan, inProgress: new Map([['nit/abc123abc123', 201]]) });
+  assert.match(busy, /already in progress \(#201\)/);
+});
+
+test('report: watching list and report-only ideas appear; a candidate with no proposal says so', () => {
+  const detected = detect({ prs: base(), nits: [{ key: 'def456def456', rule: 'r', path: 'p', refs: [1, 2].map((pr) => ({ pr, key: `${pr}-run1`, at: at(1) })) }], now: NOW });
+  assert.equal(detected.watching[0].class_key, 'nit/def456def456');
+  const text = buildReport({ week: '2026-12-14', detected, plan: planChanges({ proposals: [], candidates: [], knownKeys: known() }) });
+  assert.match(text, /## Watching/);
+  assert.match(text, /`nit\/def456def456` in PRs 1, 2/);
+  const repeated = detect({ prs: base(), nits: nitRepeat(), now: NOW });
+  const cand = buildReport({ week: '2026-12-14', detected: repeated, plan: planChanges({ proposals: [], candidates: repeated.candidates, knownKeys: known() }) });
+  assert.match(cand, /no proposal from the reviewer/);
+});
+
+test('report: model text cannot inject headings or extra lines', () => {
+  const detected = detect({ prs: base(), nits: nitRepeat(), now: NOW });
+  const plan = planChanges({ proposals: [{ class_key: 'nit/abc123abc123', kind: 'route', summary: 'ok\n## Forged\n- fake', files: [], evidence: ['1-run1'] }], candidates: detected.candidates, knownKeys: known() });
+  assert.equal(plan.reportOnly.length, 1);
+  const text = buildReport({ week: '2026-12-14', detected, plan });
+  assert.ok(!text.split('\n').some((line) => line.startsWith('## Forged')));
+  assert.match(text, /ok ## Forged - fake/);
+});
+
+test('report is deterministic: the same evidence and plan give the same text (idempotent upsert)', () => {
+  const build = () => {
+    const detected = detect({ prs: base(), nits: nitRepeat(), now: NOW });
+    const plan = planChanges({ proposals: [prop()], candidates: detected.candidates, knownKeys: known() });
+    return buildReport({ week: '2026-12-14', detected, plan });
+  };
+  assert.equal(build(), build());
 });
