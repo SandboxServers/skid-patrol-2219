@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { normText } from './nits.mjs';
+
 /**
  * What blocks a PR. A finding blocks only when it names one of four reasons; everything else is a nit.
  *
@@ -71,3 +74,30 @@ export function demotionNote(judged = []) {
  * Originality nits have no lenses and file under 'nit'.
  */
 export const ruleOf = (f) => [...(f.lenses ?? [])].sort()[0] ?? f.blocking_reason ?? 'nit';
+
+/**
+ * The text a finding is keyed by. A code finding is its body. An originality finding is the same string the nits path
+ * files it under, so both reviewers feed one definition (effects.mjs uses this too).
+ */
+export const originalityText = (f = {}) => `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}`;
+export const findingText = (f = {}, reviewer = 'code-reviewer') => (reviewer === 'originality-reviewer' ? originalityText(f) : String(f.body ?? ''));
+
+/**
+ * The class key of one judged finding (#164): the same problem, whichever pull request it turns up in. The hash covers
+ * the reviewer, the rule and the normalised text. It deliberately leaves out path and line, which move between pull
+ * requests. Returns one record: reviewer, severity ('blocking' | 'nit'), reason (null for a nit), rule, hash, demoted, path.
+ * `path` is evidence only. `CLASS_VERSION` names the normalisation; bump it if the hash inputs change.
+ */
+export function findingClass(judged = {}, reviewer = 'code-reviewer') {
+  const severity = judged.severity === 'blocking' ? 'blocking' : 'nit';
+  const reason = severity === 'blocking' ? (judged.blocking_reason ?? null) : null;
+  const rule = ruleOf(judged);
+  const hash = createHash('sha1').update(`${reviewer}\n${rule}\n${normText(findingText(judged, reviewer))}`).digest('hex').slice(0, 12);
+  return { reviewer, severity, reason, rule, hash, demoted: Boolean(judged.demoted), path: judged.path ?? null };
+}
+
+/** The key #73 groups by: reviewer|reason-or-nit|rule|hash. */
+export const classKey = (c = {}) => `${c.reviewer}|${c.reason ?? 'nit'}|${c.rule}|${c.hash}`;
+
+/** The version of the class record set (run.json `finding_classes`). Bump it if normalisation or the hash inputs change. */
+export const CLASS_VERSION = 1;

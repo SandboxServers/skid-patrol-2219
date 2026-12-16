@@ -321,7 +321,9 @@ test('factory.yml keeps the weekly schedule and manual dispatch, with no workflo
   // Job ids live under the top-level `jobs:` key only (not under `on:`).
   const jobsBlock = text.slice(text.indexOf('\njobs:\n'));
   const jobs = [...jobsBlock.matchAll(/^  ([a-z][a-z-]*):$/gm)].map((m) => m[1]);
-  assert.deepEqual(jobs, ['route', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'apply']);
+  // `decompose` (#92) runs after route on approval of a decomposed parent; no agent runs in it.
+  // `reconcile-watchdog` (#135) starts a reconcile run when the last one is stale; it holds only actions: write.
+  assert.deepEqual(jobs, ['route', 'reconcile-watchdog', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'decompose', 'apply']);
 });
 
 test('the hosted agent job holds a read-only token and a per-agent concurrency group; apply has its own group', () => {
@@ -351,7 +353,8 @@ test('actionlint passes on the factory workflows when it is installed', (t) => {
 
 test('factory-reconcile.yml: scheduled, default-branch code, read-only scan, no workflow-level concurrency', () => {
   const text = readFileSync(join(ROOT, '.github/workflows/factory-reconcile.yml'), 'utf8');
-  assert.match(text, /cron: '\*\/20 \* \* \* \*'/);
+  // Off the busy :00/:20/:40 minutes, 20 minutes apart (#135).
+  assert.match(text, /cron: '7,27,47 \* \* \* \*'/);
   assert.match(text, /workflow_dispatch/);
   assert.match(text, /^permissions: \{\}$/m);
   assert.doesNotMatch(text, /^concurrency:/m, 'concurrency must not be at workflow level');

@@ -21,6 +21,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "Camera/PlayerCameraManager.h"
+#include "Framework/Application/SlateApplication.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSkidControls, Log, All);
 
@@ -78,6 +79,8 @@ void ASkidPatrolPlayerController::BuildInput()
 	QuitAction = NewInputAction(this, EInputActionValueType::Boolean);
 	ToggleSchemeAction = NewInputAction(this, EInputActionValueType::Boolean);
 	FireAction = NewInputAction(this, EInputActionValueType::Boolean);
+	AdvanceAction = NewInputAction(this, EInputActionValueType::Boolean);
+	SkipAction = NewInputAction(this, EInputActionValueType::Boolean);
 
 	// Classic: rotate-and-thrust.
 	ClassicContext = NewObject<UInputMappingContext>(this);
@@ -104,6 +107,13 @@ void ASkidPatrolPlayerController::BuildInput()
 	ClassicContext->MapKey(FireAction, EKeys::LeftMouseButton);
 	ClassicContext->MapKey(FireAction, EKeys::Gamepad_RightTriggerAxis);
 
+	// Scenes: Advance is Enter or the south face button, Skip is Backspace or the east face button. Both fire once per
+	// press, in both schemes, so a mashed key is one event each time and never holds.
+	ClassicContext->MapKey(AdvanceAction, EKeys::Enter).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(AdvanceAction, EKeys::Gamepad_FaceButton_Bottom).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(SkipAction, EKeys::BackSpace).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+	ClassicContext->MapKey(SkipAction, EKeys::Gamepad_FaceButton_Right).Triggers.Add(NewObject<UInputTriggerPressed>(ClassicContext));
+
 	// Modern: WASD or left stick gives camera-relative intent. The right stick aims. The mouse aims by cursor ray.
 	// The dead zone is applied in code (FSkidModernControls::ShapeMoveIntent), so the stick has no modifier.
 	ModernContext = NewObject<UInputMappingContext>(this);
@@ -128,6 +138,11 @@ void ASkidPatrolPlayerController::BuildInput()
 	ModernContext->MapKey(FireAction, EKeys::SpaceBar);
 	ModernContext->MapKey(FireAction, EKeys::LeftMouseButton);
 	ModernContext->MapKey(FireAction, EKeys::Gamepad_RightTriggerAxis);
+
+	ModernContext->MapKey(AdvanceAction, EKeys::Enter).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(AdvanceAction, EKeys::Gamepad_FaceButton_Bottom).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(SkipAction, EKeys::BackSpace).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
+	ModernContext->MapKey(SkipAction, EKeys::Gamepad_FaceButton_Right).Triggers.Add(NewObject<UInputTriggerPressed>(ModernContext));
 }
 
 void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* EnhancedInput)
@@ -150,6 +165,87 @@ void ASkidPatrolPlayerController::BindSkidActions(UEnhancedInputComponent* Enhan
 	EnhancedInput->BindAction(ToggleSchemeAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnToggleSchemePressed);
 	EnhancedInput->BindActionValue(FireAction);
 	EnhancedInput->BindAction(FireAction, ETriggerEvent::Started, this, &ASkidPatrolPlayerController::OnFirePressed);
+	EnhancedInput->BindAction(AdvanceAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnAdvancePressed);
+	EnhancedInput->BindAction(SkipAction, ETriggerEvent::Triggered, this, &ASkidPatrolPlayerController::OnSkipPressed);
+}
+
+void ASkidPatrolPlayerController::BeginPlay()
+{
+	Super::BeginPlay();
+	// Focus changes arrive from Slate. A headless run has no Slate application, so the delegate is only bound when it exists.
+	if (FSlateApplication::IsInitialized() && !ActivationHandle.IsValid())
+	{
+		ActivationHandle = FSlateApplication::Get().OnApplicationActivationStateChanged().AddUObject(this, &ASkidPatrolPlayerController::HandleActivationChanged);
+	}
+}
+
+void ASkidPatrolPlayerController::HandleActivationChanged(bool bActive)
+{
+	SetWindowFocused(bActive);
+}
+
+void ASkidPatrolPlayerController::SetWindowFocused(bool bFocused)
+{
+	if (bWindowFocused == bFocused)
+	{
+		return;
+	}
+	bWindowFocused = bFocused;
+	if (!bFocused)
+	{
+		// Held keys do not survive a focus change: the skid coasts and nothing fires until focus returns.
+		if (ASkidPawn* Skid = Cast<ASkidPawn>(GetPawn()))
+		{
+			Skid->GetSkidMovement()->ClearHeldInput();
+		}
+		if (USkidCombatComponent* Combat = GetCombat())
+		{
+			Combat->SetFireHeld(false);
+		}
+	}
+}
+
+void ASkidPatrolPlayerController::OnAdvancePressed()
+{
+	if (!bWindowFocused || IsScriptedInput())
+	{
+		return;
+	}
+	if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+	{
+		Mode->AdvanceScene();
+	}
+}
+
+void ASkidPatrolPlayerController::OnSkipPressed()
+{
+	if (!bWindowFocused || IsScriptedInput())
+	{
+		return;
+	}
+	if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+	{
+		Mode->SkipScene();
+	}
+}
+
+bool ASkidPatrolPlayerController::IsRunHeld() const
+{
+	const USkidInterceptRun* Run = GetActiveRun();
+	return Run && Run->IsHeld();
+}
+
+void ASkidPatrolPlayerController::RetryRun()
+{
+	if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+	{
+		if (Mode->GetInterceptRun())
+		{
+			Mode->NotifyRetry();
+			return;
+		}
+	}
+	DoReset();
 }
 
 void ASkidPatrolPlayerController::SetupInputComponent()
@@ -285,6 +381,11 @@ void ASkidPatrolPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReas
 		GetMutableDefault<USkidPatrolSettings>()->OnControlSchemeChanged.RemoveAll(this);
 		bSettingsBound = false;
 	}
+	if (ActivationHandle.IsValid() && FSlateApplication::IsInitialized())
+	{
+		FSlateApplication::Get().OnApplicationActivationStateChanged().Remove(ActivationHandle);
+	}
+	ActivationHandle.Reset();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -425,6 +526,11 @@ void ASkidPatrolPlayerController::PlayerTick(float DeltaTime)
 	{
 		Run->AdvanceRealSeconds(DeltaTime);
 	}
+	// A run that reached its end this frame starts its post-scene (a win) or nothing (a loss). Handled once per run.
+	if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+	{
+		Mode->NotifyRunEnded();
+	}
 
 	if (ScriptedSource)
 	{
@@ -457,6 +563,14 @@ void ASkidPatrolPlayerController::SetScriptedInputSource(FScriptedInputSource So
 {
 	ScriptedSource = MoveTemp(Source);
 	bScriptedFirePrev = false;
+	// Scripted input ignores the advance and skip keys, so a briefing already on screen would hold the run for good.
+	if (ScriptedSource)
+	{
+		if (ASkidPatrolGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ASkidPatrolGameMode>() : nullptr)
+		{
+			Mode->SkipScene();
+		}
+	}
 }
 
 void ASkidPatrolPlayerController::ClearScriptedInputSource()
@@ -477,19 +591,14 @@ void ASkidPatrolPlayerController::ApplyFrameInput(const FSkidFrameInput& Sampled
 	{
 		return;
 	}
-	const FSkidFrameInput In = bGameplayInputLocked ? LockedInput(Sampled) : Sampled;
+	// Input is zeroed while the run has ended, while a scene holds the run, and while the window is unfocused.
+	const bool bLocked = bGameplayInputLocked || !bWindowFocused || IsRunHeld();
+	const FSkidFrameInput In = bLocked ? LockedInput(Sampled) : Sampled;
 
 	// A scripted reset takes the same path as the reset action, before the rest of the frame applies.
 	if (In.bReset)
 	{
-		if (USkidInterceptRun* Run = GetActiveRun())
-		{
-			Run->RequestRestart();
-		}
-		else
-		{
-			DoReset();
-		}
+		RetryRun();
 	}
 
 	if (GetActiveScheme() == ESkidControlScheme::Modern)
@@ -588,12 +697,7 @@ void ASkidPatrolPlayerController::OnResetPressed()
 	}
 	// With a run, the run owns retry: it resets the skid, courier and objective together, and it is refused during the
 	// lockout. An in-place reset here would move the skid during the lockout and skip the courier reset, so it is not used.
-	if (USkidInterceptRun* Run = GetActiveRun())
-	{
-		Run->RequestRestart();
-		return;
-	}
-	DoReset();
+	RetryRun();
 }
 
 void ASkidPatrolPlayerController::DoReset()
@@ -620,6 +724,11 @@ void ASkidPatrolPlayerController::OnQuitPressed()
 TArray<UInputAction*> ASkidPatrolPlayerController::GetSkidActions() const
 {
 	return {ThrottleAction, SteerAction, MoveAction, AimStickAction, BoostAction, ResetAction, QuitAction, ToggleSchemeAction, FireAction};
+}
+
+TArray<UInputAction*> ASkidPatrolPlayerController::GetSceneActions() const
+{
+	return {AdvanceAction, SkipAction};
 }
 
 int32 ASkidPatrolPlayerController::CountBindingsFor(const UInputAction* Action) const

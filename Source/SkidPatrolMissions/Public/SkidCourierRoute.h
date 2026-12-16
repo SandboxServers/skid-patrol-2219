@@ -95,6 +95,27 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0"))
 	float BotchedStallSeconds = 6.5f;
 
+	/**
+	 * Share of the approach to the fork (0 at the start, 1 at the fork) at which the false sign flips from the decoy
+	 * branch to the true one. Must be above zero and below one. PROVISIONAL: 0.55, to be set by playtest.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0.01", ClampMax = "0.99"))
+	float FalseSignFlipShare = 0.55f;
+
+	/**
+	 * The least time, in seconds, the flip must lead the fork when the skid flies at boost speed. Checked by tests
+	 * against the boost speed. PROVISIONAL: 1.5 s.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route", meta = (ClampMin = "0"))
+	float FalseSignMinWarningSeconds = 1.5f;
+
+	/**
+	 * Lateral offset of the false sign from the fork, in centimetres, to the left of the path's direction at the fork.
+	 * The default of 18 m keeps the sign outside a player lane (see PlayerLaneHalfWidthCm). PROVISIONAL.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Route")
+	float FalseSignOffsetCm = 1800.f;
+
 	/** Total length of PathCm in centimetres. */
 	UFUNCTION(BlueprintPure, Category = "Route")
 	float GetPathLengthCm() const;
@@ -103,10 +124,32 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Route")
 	float GetFinalStraightStartCm() const;
 
+	/** Arc length along PathCm from its start to the point nearest ForkCm. Zero when the fork is at the start. */
+	UFUNCTION(BlueprintPure, Category = "Route")
+	float GetPathDistanceToForkCm() const;
+
+	/**
+	 * Approach progress for a point in course coordinates: its arc length along PathCm to the nearest path point, over
+	 * the fork's arc length, clamped to [0,1]. When the fork has no arc length the result is 1 (already at the fork).
+	 */
+	float GetFalseSignProgress(FVector2D PositionCm) const;
+
+	/**
+	 * Seconds the flip leads the fork at SpeedCmPerSec: the unflipped share of the fork's arc length over the speed.
+	 * Zero for a speed of zero or less.
+	 */
+	float GetFalseSignWarningSecondsAt(float SpeedCmPerSec) const;
+
+	/**
+	 * Where the false sign stands: at the fork, moved FalseSignOffsetCm to the left of the path's direction there, and
+	 * turned to that direction. Z is zero (the floor).
+	 */
+	FTransform GetFalseSignTransform() const;
+
 	/**
 	 * Needs at least two points, a gate segment longer than zero, a final straight that is above zero and no longer
-	 * than the path, a stall of zero or more, a player lane half-width above zero, zero to two markers, and par above
-	 * zero. OutWhy names the first failure.
+	 * than the path, a stall of zero or more, a player lane half-width above zero, a false sign flip share above zero
+	 * and below one, zero to two markers, and par above zero. OutWhy names the first failure.
 	 */
 	bool IsValidRoute(FString& OutWhy) const;
 };

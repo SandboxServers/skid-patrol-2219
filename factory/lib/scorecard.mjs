@@ -7,14 +7,22 @@
 
 import { OUTCOMES, normalizeOutcome, isCompleted, isPreserved } from './outcome.mjs';
 import { runnerHealth } from './infra.mjs';
+import { classKey } from './policy.mjs';
 
 export const SCORECARD_TAG = 'skid-factory:scorecard';
 const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
+const REPAIR_EVENT_RE = /(^|\.)factory\.reconcile$/;
+/** The review modes a reviewer run can record (run.json review_mode). Anything else is not recorded. */
+export const REVIEW_MODES = ['full', 'incremental'];
+/** Misses kept per audit in the ledger. The exact count is always kept (audit_misses); this bounds the detail (#165). */
+const AUDIT_MISS_LEDGER = 10;
 const MAX_RUNS = 100;
 /** Review threads kept per ledger: a thread is a short record, so this bounds the card well under MAX_BODY. */
 export const MAX_THREADS = 150;
 /** GitHub rejects comments over 65,536 characters; stay well under with the table and prose. */
 export const MAX_BODY = 60000;
+/** Finding classes kept per run (#164). Blocking findings are kept first, so a repeated blocker survives the cap. */
+export const MAX_CLASSES = 30;
 
 /**
  * The fields of one run worth keeping. The lifecycle fields (run_id, attempt, disposition, publish, queued_s,
@@ -38,6 +46,13 @@ export function runEntry(t) {
   if (t.publish != null) entry.publish = t.publish;
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
+  // Per-finding class keys (#164): compact [severity, reason, rule, hash] tuples, blocking first, at most MAX_CLASSES.
+  // A run from before the field existed has no `finding_classes` at all, so it reads as unknown, not as none.
+  // The CLASS_VERSION the keys were made under (#164) travels with them, so a reader can tell key versions apart.
+  if (Array.isArray(t.finding_classes)) {
+    entry.finding_classes = compactClasses(t.finding_classes);
+    if (t.finding_classes_v != null) entry.finding_classes_v = t.finding_classes_v;
+  }
   if (t.republished_from != null) entry.republished_from = t.republished_from;
   // A self-hosted run carries its runner whether it passed or failed (runnerStamp); a failed one also carries infra.
   const runner = t.infra?.runner ?? t.runner ?? null;
@@ -49,8 +64,51 @@ export function runEntry(t) {
     entry.slot = t.infra?.slot ?? t.slot ?? null;
   }
   if (t.work != null) entry.work = t.work;
+  // A reviewer's review mode (#122): full or incremental, the escalation triggers when the decision ran (else null), and
+  // the files an incremental round covered. Triggers are stored by name; the detail stays in run.json.
+  if (REVIEW_MODES.includes(t.review_mode)) {
+    entry.review_mode = t.review_mode;
+    if (Array.isArray(t.review_triggers)) entry.review_triggers = t.review_triggers.map((x) => (typeof x === 'string' ? x : x?.trigger)).filter(Boolean);
+    else entry.review_triggers = null;
+    if (t.review_mode === 'incremental' && Array.isArray(t.review_changed)) entry.review_files = t.review_changed.length;
+  }
+  // The audit of an incremental round (#165). An incremental run says whether its round was sampled (review_audit) and,
+  // when it was not audited, why (audit_skip). A shadow full review says which run it audits (audit_of), what it found
+  // and what it missed. Missing fields stay missing: a reader shows them as –, never as zero.
+  if (typeof t.review_audit === 'boolean') entry.review_audit = t.review_audit;
+  if (t.review_audit_of != null) entry.audit_of = String(t.review_audit_of);
+  if (t.audit_result != null) entry.audit_result = t.audit_result;
+  if (t.audit_skip != null) entry.audit_skip = t.audit_skip;
+  for (const k of ['audit_findings', 'audit_misses', 'audit_missed_in_unchanged']) if (Number.isInteger(t[k])) entry[k] = t[k];
+  if (Array.isArray(t.audit_miss_detail)) entry.audit_miss_detail = t.audit_miss_detail.slice(0, AUDIT_MISS_LEDGER).map((m) => ({ path: String(m.path ?? ''), lens: m.lens ?? null, changed: m.changed === true, area: m.area ?? null }));
+  // A run woken by factory.reconcile is a repair, not first-time work: tagged, so the roll-up can say what repairs cost.
+  if (REPAIR_EVENT_RE.test(entry.event ?? '')) entry.repair = true;
   return entry;
 }
+
+/** The ledger keeps the class's severity, reason, rule and hash only: never the finding text, path or line. */
+const compactClass = (c) => [c?.severity === 'blocking' ? 'blocking' : 'nit', c?.reason ?? null, c?.rule ?? 'nit', c?.hash ?? null];
+const compactClasses = (list) => [...list.filter((c) => c && typeof c.hash === 'string')]
+  .sort((a, b) => (a.severity === 'blocking' ? 0 : 1) - (b.severity === 'blocking' ? 0 : 1))
+  .slice(0, MAX_CLASSES).map(compactClass);
+
+/**
+ * The class records of one run, each with its key (#73 groups by it), or null when the run predates the field.
+ * Reads the compact tuples runEntry writes, and full records too. The reviewer is the run's agent. Each record carries
+ * `v`, the CLASS_VERSION its key was made under (null when the run has no version, i.e. it predates it).
+ */
+export function findingClassesOf(run = {}) {
+  if (!Array.isArray(run.finding_classes)) return null;
+  const v = run.finding_classes_v ?? null;
+  return run.finding_classes.map((c) => {
+    const [severity, reason, rule, hash] = Array.isArray(c) ? c : [c?.severity, c?.reason, c?.rule, c?.hash];
+    const rec = { reviewer: (Array.isArray(c) ? null : c?.reviewer) ?? run.agent, severity, reason: reason ?? null, rule, hash };
+    return { ...rec, key: classKey(rec), v };
+  });
+}
+
+/** A run woken by a reconcile repair dispatch. Old ledgers have no tag, so the event is checked too. */
+export const isRepair = (r) => r.repair === true || REPAIR_EVENT_RE.test(r.event ?? '');
 
 /**
  * The entry a republish writes: its own run, with no model calls and no cost, linked to the run whose bundle it
@@ -61,7 +119,24 @@ export function republishEntry(t, { from, outcome }) {
 }
 
 /** The ledger travels inside an HTML comment, so nothing in it may close the comment or open a tag. */
-export const ledgerMarker = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')} -->`;
+const encodeLedger = (ledger) => `<!-- ${SCORECARD_TAG} ${JSON.stringify(ledger).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')} -->`;
+
+/**
+ * The marker for a ledger, kept under MAX_BODY. The card's roll-up trims runs to fit, but a ledger-only comment has no
+ * such check, and 100 runs of 30 classes would overflow it. So when the marker is too big, the finding classes go first,
+ * oldest run first (#164); the runs and their counts stay. A run that has lost its classes reads as unknown, not none.
+ */
+export function ledgerMarker(ledger) {
+  let runs = ledger.runs;
+  let marker = encodeLedger(ledger);
+  for (let i = 0; marker.length > MAX_BODY && i < runs.length; i++) {
+    if (!runs[i].finding_classes) continue;
+    const { finding_classes: _shed, finding_classes_v: _shedV, ...rest } = runs[i];
+    runs = runs.map((r, j) => (j === i ? rest : r));
+    marker = encodeLedger({ ...ledger, runs });
+  }
+  return marker;
+}
 
 export function parseLedger(body) {
   const m = LEDGER_RE.exec(body ?? '');
@@ -108,7 +183,7 @@ export function addThreadEvents(ledger, events = []) {
   const threads = [...(ledger.threads ?? [])];
   for (const e of events) {
     const i = threads.findIndex((t) => t.id === e.id);
-    if (e.type === 'opened' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: e.round ?? 0, resolved: null, reopened: Boolean(e.reopened) });
+    if (e.type === 'opened' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: e.round ?? 0, resolved: null, reopened: Boolean(e.reopened), path: e.path ?? null, fingerprint: e.fingerprint ?? null, mode: e.mode ?? null });
     else if (e.type === 'resolved' && i < 0) threads.push({ id: e.id, agent: e.agent ?? null, opened: null, resolved: e.round ?? 0, reopened: false });
     else if (e.type === 'resolved' && threads[i].resolved == null) threads[i] = { ...threads[i], resolved: e.round ?? 0 };
   }
@@ -153,11 +228,14 @@ export function threadStats(threads = []) {
 export function summarize(runs) {
   const roll = (rs) => {
     const input = sum(rs.map((r) => r.tin + r.cread + r.cwrite));
+    const repairs = rs.filter(isRepair);
     return {
       runs: rs.length, calls: sum(rs.map((r) => r.calls)), cost: r2(sum(rs.map((r) => r.cost))), wall_s: Math.round(sum(rs.map((r) => r.wall_s))),
       turns: sum(rs.map((r) => r.turns)), tokens_out: sum(rs.map((r) => r.tout)), cache_hit: input ? Math.round((100 * sum(rs.map((r) => r.cread))) / input) : null,
       failed: rs.filter((r) => !isCompleted(r.outcome) && normalizeOutcome(r.outcome) !== 'infrastructure_failed').length,
       outcomes: countOutcomes(rs),
+      // Runs woken by factory.reconcile, and their estimated cost: how much of the spend was repair rather than first-time work.
+      repairs: repairs.length, repair_cost: r2(sum(repairs.map((r) => r.cost))),
     };
   };
   const by = {};
@@ -200,7 +278,7 @@ export function render({ ledger, facts, subject }) {
   const ts = threadStats(ledger.threads ?? []);
   const lines = [`## Scorecard`, ''];
   const t = s.total;
-  lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) not completed` : ''}.`, '');
+  lines.push(`**${t.runs} run(s), ${t.calls} model call(s), est. ${usd(t.cost)}, ${t.wall_s} s of agent time**${t.cache_hit != null ? `, cache hit ${t.cache_hit}%` : ''}${t.failed ? `, ${t.failed} run(s) not completed` : ''}${t.repairs ? `, repair dispatches: ${t.repairs} (est. ${usd(t.repair_cost)})` : ''}.`, '');
   if (Object.keys(t.outcomes).length) lines.push(`Outcomes: ${outcomeText(t.outcomes)}.`, '');
   if (s.byAgent.length) {
     lines.push('| Agent (model/effort) | Runs | Calls | Cost | Agent time | Turns | Cache hit | Failed |', '|---|--:|--:|--:|--:|--:|--:|--:|');
@@ -260,6 +338,7 @@ export function aggregate(items) {
 export function renderReport(agg) {
   const L = ['# Factory scorecard report', '', `${agg.items} item(s), ${agg.runs} run(s), ${agg.total.calls} model call(s), est. ${usd(agg.total.cost)}.`, ''];
   if (Object.keys(agg.outcomes ?? {}).length) L.push(`Outcomes: ${outcomeText(agg.outcomes)}.`, '');
+  if (agg.total?.repairs) L.push(`Repair dispatches: ${agg.total.repairs} (runs woken by factory.reconcile), est. ${usd(agg.total.repair_cost)} of agent cost.`, '');
   if (agg.merged) L.push(`Merged PRs: ${agg.merged}. Cost per merged PR: ${usd(agg.cost_per_merged_pr)}. Human commits per merged PR: ${agg.human_commits_per_merged_pr}.`, '');
   const ts = agg.threads;
   if (ts?.opened) L.push(`Review threads (factory): ${ts.opened} opened, ${ts.resolved} resolved, ${ts.reopened} reopened, ${ts.left_open} still open${roundsNote(ts)}.`, '');

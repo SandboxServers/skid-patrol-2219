@@ -30,7 +30,8 @@ export async function fetchFacts(gh, subject, bot = factoryBotLogin()) {
     const reviews = await gh.paged(`/repos/{repo}/pulls/${n}/reviews`);
     const facts = {
       kind: 'pr', created_at: pr.created_at, merged_at: pr.merged_at, closed_at: pr.closed_at,
-      commits: commits.map((c) => ({ author: c.author?.login ?? c.commit?.author?.name, bot: isFactoryCommit(c, bot) })),
+      // The commit date (not the push time: the API does not give one) is what the time-to-acceptance figure reads.
+      commits: commits.map((c) => ({ author: c.author?.login ?? c.commit?.author?.name, bot: isFactoryCommit(c, bot), at: c.commit?.committer?.date ?? null })),
       reviews: reviews.filter((r) => r.user?.login === bot).length,
       files: pr.changed_files, additions: pr.additions, deletions: pr.deletions,
     };
@@ -101,10 +102,29 @@ export async function finalizeCard(gh, subject) {
   const bot = factoryBotLogin();
   const cards = await findCards(gh, subject.number, bot);
   if (!cards.length) return null;
-  const body = rolledUp(mergeLedgers(...cards.map((c) => parseLedger(c.body))), await fetchFacts(gh, subject, bot), subject);
+  const facts = await fetchFacts(gh, subject, bot);
+  let ledger = mergeLedgers(...cards.map((c) => parseLedger(c.body)));
+  let body = rolledUp(ledger, facts, subject);
+  await publish(gh, cards, body);
+  // A writer that read the card before our PATCH can land its write after it (GitHub has no compare-and-swap on
+  // comments). Re-read: if the card now carries a run we did not publish, roll up again with both and publish once
+  // more. Best effort: a failed re-read leaves the roll-up we already published.
+  for (let pass = 0; pass < 3; pass++) {
+    const fresh = await findCards(gh, subject.number, bot).catch(() => []);
+    if (!fresh.length) break;
+    const published = new Set(ledger.runs.map((r) => r.key));
+    const merged = mergeLedgers(ledger, ...fresh.map((c) => parseLedger(c.body)));
+    if (merged.runs.every((r) => published.has(r.key))) break;
+    ledger = merged;
+    body = rolledUp(ledger, facts, subject);
+    await publish(gh, fresh, body).catch(() => {});
+  }
+  return body;
+}
+
+async function publish(gh, cards, body) {
   await gh.req('PATCH', `/repos/{repo}/issues/comments/${cards[0].id}`, { body });
   for (const extra of cards.slice(1)) await gh.req('DELETE', `/repos/{repo}/issues/comments/${extra.id}`).catch(() => {});
-  return body;
 }
 
 /** The route job's hook: a closed issue or PR gets its roll-up. Wakes no one, and failing changes nothing. */

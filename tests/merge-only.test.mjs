@@ -412,8 +412,8 @@ const carriedStatuses = [
 test('ready: a carried review whose head was already pinged gets a quiet marker only, no request and no mention', () => {
   const plan = readyPlan({ pr: readyPr(), statuses: carriedStatuses, files: ['factory/lib/x.mjs'], comments: [readyMarker(A)], reviewers: ['Cadacious'], ci: readyCi, verifyOn: false, threads: [] });
   assert.equal(plan.ready, true);
-  assert.equal(plan.effects.length, 1);
-  assert.equal(plan.effects[0].op, 'comment');
+  assert.deepEqual(plan.effects.map((e) => e.op), ['comment', 'addLabels']);
+  assert.deepEqual(plan.effects[1].labels, ['factory:ready']);
   assert.ok(plan.effects.every((e) => e.op !== 'requestReviewers'));
   const body = plan.effects[0].body;
   assert.doesNotMatch(body, /@/);

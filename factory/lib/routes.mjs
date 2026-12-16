@@ -4,11 +4,12 @@
 import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
-import { isAmendment } from './contract.mjs';
+import { isAmendment, refusalForEdges } from './contract.mjs';
 import { mergeOnlyVerdict } from './merge-only.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
 import { waitingText } from './dependency.mjs';
+import { approvalEligibility, packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -31,6 +32,8 @@ export const ROSTER = {
   'verify':               { lane: 'windows', model: 'sonnet', effort: 'medium' },
   // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
   'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
+  // Reads the week's run telemetry and proposes prompt or lens changes to the factory (issue #73). Sonnet, not Haiku: judgement over evidence.
+  'line-reviewer':        { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
 };
 
 /** A sweep runs one group per area, biggest first, up to this many; a backlog under NIT_SPLIT_AT is one group. */
@@ -129,7 +132,9 @@ export function classifySender(sender, env = process.env) {
 export const harnessOnly = (files) => files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
 /** Issue areas that are pure code: an approved issue in one of these is implemented on a hosted runner. */
 export const HOSTED_AREAS = ['area:factory'];
-const hostedLane = (files) => (harnessOnly(files) ? { lane: 'hosted' } : {});
+// Never for an editor agent: content-builder and verify drive the editor over MCP, which a hosted runner does not have, and a
+// content PR's git diff is often only lore-manifest.json and docs (the assets live in Lore), which look harness-only.
+const hostedLane = (files, agent) => (!EDITOR_AGENTS.has(agent) && harnessOnly(files) ? { lane: 'hosted' } : {});
 
 /**
  * Whether an agent's prompt carries only what project members and the factory wrote. Windows-lane agents
@@ -158,6 +163,23 @@ export const RUNNER_LABELS = {
   build: ['self-hosted', 'windows', 'unreal-build'],
 };
 export const runsOn = (agent) => RUNNER_LABELS[EDITOR_AGENTS.has(agent) ? 'editor' : PERF_AGENTS.has(agent) ? 'perf' : 'build'];
+
+/**
+ * Windows-lane agents whose job builds or runs the integrated game, so it runs `sync-content.ps1 -Require` (the
+ * workflow's "Lore content" step, factory.yml). With no Lore workspace set, these fail at that step, before the agent
+ * runs, instead of testing a stale `Content/` (#178). The workflow's expression is a literal copy of this list;
+ * tests/lore-sync.test.mjs fails when the two differ.
+ */
+export const LORE_STRICT_AGENTS = Object.freeze([
+  'content-builder', 'verify', 'perf-sentinel', 'test-engineer', 'cpp-implementer', 'build-doctor', 'review-fixer',
+]);
+/**
+ * Windows-lane agents that are not strict, each with the reason. Every other Windows-lane agent in ROSTER must be
+ * strict; a new Windows-lane agent fails the test until it is added to one of the two sets.
+ */
+export const LORE_NOT_STRICT_AGENTS = Object.freeze({
+  'release-captain': 'drafts release notes only; the release build passes -Require in release.yml, so no game run is at stake here',
+});
 
 const wake = (agent, subject, extra = {}) => {
   const w = { agent, ...ROSTER[agent], subject, ...extra };
@@ -208,7 +230,7 @@ export const amendMarker = (kind, id) => `<!-- skid-factory:amend-${kind} id=${N
  * act on. With a pin, an authorised one is reported as not pinned: the factory keeps working from the pin.
  * @returns {null | { op: 'comment', issue, body }}
  */
-export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, association, alreadyPosted = false }) {
+export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, association, alreadyPosted = false, supersedes = [] }) {
   if (alreadyPosted) return null;
   if (!allowed) {
     if (!notifies(reason)) return null;
@@ -219,7 +241,15 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
   }
   if (!pin) return null;
   const from = `the pin taken at ${pinAt ?? 'an earlier time'}${pinCommentId ? ` (comment ${pinCommentId})` : ''}`;
-  const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}. Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
+  // A supersedes line takes effect only once the issue is re-approved, so say so rather than imply it already applies.
+  // Name each target the line would supersede, so the author can see which amendment or item is at stake.
+  const targets = supersedes
+    .filter((s) => s && s.target != null)
+    .map((s) => `amendment ${Number(s.target)}${s.item != null ? ` item ${Number(s.item)}` : ''}`);
+  const effect = targets.length
+    ? ` It would supersede ${targets.join(', ')}. Its supersedes line takes effect only when the issue is re-approved.`
+    : '';
+  const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}.${effect} Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
   return { op: 'comment', issue, body: `${body}\n\n${amendMarker('stale', commentId)}` };
 }
 
@@ -227,8 +257,10 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
  * A dispatch that wakes an implementer on an issue is checked against the live issue: it must still be an open,
  * approved, unhalted issue that a human approved and that has no open pull request yet. A stale or forged
  * repair (closed issue, bot-added approval, work already in a PR) must not wake an agent.
+ * A decomposed parent, or a work package whose blockers are open or unreadable, is refused by the same rule the approval
+ * route uses (approvalEligibility, #176).
  * @param {number} number the issue the repair names
- * @param {null | undefined | { pull?: boolean, open: boolean, halted: boolean, approved: boolean, approvedBy: 'human' | string | null, openPr: boolean }} info
+ * @param {null | undefined | { pull?: boolean, open: boolean, halted: boolean, approved: boolean, approvedBy: 'human' | string | null, openPr: boolean, labels?: string[], package?: object|null, planDecomposed?: boolean, blockers?: { open: number[] } | { error: string } }} info
  * @returns {string|null} why the dispatch is refused, or null
  */
 export function liveIssueRefusal(number, info) {
@@ -239,6 +271,8 @@ export function liveIssueRefusal(number, info) {
   if (!info.approved) return `issue #${number} is not approved (${LABELS.specApproved} is not set)`;
   if (info.approvedBy !== 'human') return `${LABELS.specApproved} on issue #${number} was not set by a human (${info.approvedBy ?? 'unknown'})`;
   if (info.openPr) return `issue #${number} already has an open pull request`;
+  const gate = approvalEligibility({ labels: info.labels ?? [], packageMarker: info.package ?? null, blockers: info.blockers, planDecomposed: info.planDecomposed === true });
+  if (!gate.ok) return `issue #${number} ${gate.reason}; reconcile does not wake it`;
   return null;
 }
 
@@ -274,7 +308,7 @@ function routeReconcile(p, ctx) {
   if (!allowed.includes(p.wake)) return { wake: [], ignore: `reconcile repair may not wake ${p.wake} on pull request #${number}` };
   const subject = { type: 'pr', number, headRef: s.headRef, headSha: s.headSha };
   const fixer = [...Object.values(IMPLEMENTER_FOR), 'review-fixer'].includes(p.wake);
-  return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? []) }), hop, round }] };
+  return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? [], p.wake) }), hop, round }] };
 }
 
 /**
@@ -307,7 +341,25 @@ function routeComment(payload, sender) {
  * @returns {{ wake: object[], ignore?: string, gateViolation?: string, amend?: object }}
  */
 export function route(event, payload, ctx = {}) {
+  const decision = routeWake(event, payload, ctx);
+  const pr = readyOffFor(event, payload);
+  // A red signal or a new head takes the factory:ready label off, whatever else the event does (no wake of its own).
+  return pr ? { ...decision, readyOff: { pr } } : decision;
+}
+
+/** The PR whose ready label this event takes off: a new head, a closed PR, or a failed Factory CI run. */
+function readyOffFor(event, payload) {
+  if (event === 'pull_request' && ['synchronize', 'closed'].includes(payload.action)) return payload.pull_request?.number ?? null;
+  if (event === 'workflow_run') {
+    const run = payload.workflow_run;
+    if (run?.name === CI_WORKFLOW_NAME && run.conclusion && run.conclusion !== 'success') return run.pull_requests?.[0]?.number ?? null;
+  }
+  return null;
+}
+
+function routeWake(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
+  const bot = factoryBotLogin(env);
   const sender = classifySender(payload.sender, env);
   // The tracking issue holds the reconcile summary; its edits and comments must never wake an agent or loop.
   const tracking = Number(env.FACTORY_RECONCILE_ISSUE);
@@ -324,8 +376,13 @@ export function route(event, payload, ctx = {}) {
     if (issue.pull_request) return { wake: [], ignore: 'pull request, not an issue' };
     // The bulk-fix checklist is the factory's own bookkeeping: triage must never run on it.
     if (labels.includes(LABELS.nits)) return { wake: [], ignore: 'the bulk-fix nits issue is not triaged' };
+    // The weekly line-review report is the factory's own bookkeeping: no agent wakes on it (issue #73).
+    if (labels.includes(LABELS.lineReview)) return { wake: [], ignore: 'the line-review report is not triaged' };
     const subject = { type: 'issue', number: issue.number };
 
+    // A sub-issue made by the decompose step (#92) is planned already: triage and spec-writer never run over it.
+    // Only the factory's bot can make a package: a human who pastes the marker text gets triage like any issue.
+    if (payload.action === 'opened' && packageMarkerOf(issue.body, issue.user?.login, bot)) return { wake: [], ignore: 'a work package from a decomposed plan is planned by its parent' };
     if (payload.action === 'opened') return { wake: [wake('triage', subject)] };
     if (payload.action !== 'labeled') return { wake: [], ignore: `issues.${payload.action} wakes no one` };
 
@@ -339,16 +396,45 @@ export function route(event, payload, ctx = {}) {
       const refuse = (why) => ({ wake: [], ignore: why, notice: `Not started: ${why}. Fix that, then remove and re-add \`${LABELS.specApproved}\`.` });
       const kinds = kindsOf(labels);
       if (kinds.length !== 1) return refuse(kinds.length ? `the issue has ${kinds.length} kinds (${kinds.map((k) => `kind:${k}`).join(', ')}); it needs exactly one` : `the issue has no kind label (one of ${KINDS.map((k) => `kind:${k}`).join(', ')})`);
-      if (labels.includes(LABELS.blocker)) return refuse(`the issue has an open \`${LABELS.blocker}\``);
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
       if (ctx.amend?.overLimit) return refuse(ctx.amend.overLimit);
+      // A supersedes line that names nothing, a later comment, or an item the target lacks cannot be applied: refuse, never guess.
+      if (ctx.amend?.effective?.invalid?.length) return refuse(refusalForEdges(ctx.amend.effective.invalid));
+      // A work package waits for every blocker it was given (#92). The notice names the open ones, so a human sees the order.
+      // The shared eligibility rule (packages.mjs) decides for a work package. Labels and the plan are not passed here:
+      // approving a decomposed parent is what starts its decompose step below, and a re-approval must still decompose.
+      const pkg = packageMarkerOf(issue.body, issue.user?.login, bot);
+      const gate = approvalEligibility({ packageMarker: pkg, blockers: ctx.blockers });
+      if (gate.kind === 'blockers-unreadable') {
+        if (gate.error !== undefined) return { wake: [], ignore: `could not read the blockers of #${issue.number}`, notice: `Not started: could not read the blockers of this work package (${gate.error}). Re-add \`${LABELS.specApproved}\` to retry.` };
+        return { wake: [], ignore: 'blockers not read', notice: `Not started: could not read the blockers of this work package. Re-add \`${LABELS.specApproved}\` to retry.` };
+      }
+      if (gate.kind === 'blocked') {
+        const list = gate.open.map((b) => `#${b}`).join(', ');
+        return { wake: [], ignore: `blocked by ${list} (open)`, notice: `Not started: blocked by ${list} (open). Re-add \`${LABELS.specApproved}\` when ${gate.open.length > 1 ? 'they merge' : 'it merges'}.` };
+      }
+      // A parent whose plan is decomposed (#92) gets sub-issues, not an implementer. The pinned plan's hidden block decides; it is re-validated here.
+      // The block must come from the factory's bot: a plan comment a human wrote (or a forged block) is refused, not read.
+      const planBlock = planBlockOf(ctx.spec.plan, bot);
+      if (planBlock.error) return refuse(planBlock.error);
+      const sized = planBlock.block;
+      if (sized?.execution) {
+        const check = validatePlan(sized.execution, sized.work_packages);
+        if (check.decomposed && pkg) return refuse('a work package cannot be decomposed again (nested decomposition is out of scope; a human re-plans it)');
+        if (check.decomposed && !check.ok) return refuse(`the decomposition is invalid (${check.failures.map((f) => `${f.rule}: ${f.message}`).join('; ')})`);
+        if (check.decomposed) return { wake: [], decompose: { issue: issue.number, count: check.order.length }, ignore: `decomposed into ${check.order.length} work packages` };
+      }
       const implementer = IMPLEMENTER_FOR[kinds[0]];
       // A factory-tooling issue touches no game code, so it stays off the Windows box. The label is advisory:
       // agents can write area: labels and approval does not pin them. If the implementer edits Source/ on this lane,
       // require-tests skips Unreal tests off Windows and the unreal CI job reports it later.
       const pureCode = labels.some((l) => HOSTED_AREAS.includes(l)) && implementer === 'cpp-implementer';
-      return { wake: [wake(implementer, subject, pureCode ? { lane: 'hosted' } : {})] };
+      // Re-approval is the retry after a block: it clears `blocker` (cli.mjs removes it once the run is dispatched).
+      const clearing = labels.includes(LABELS.blocker);
+      const w = wake(implementer, subject, pureCode ? { lane: 'hosted' } : {});
+      if (clearing) w.clearedBlocker = true;
+      return { wake: [w], ...(clearing ? { clearBlocker: { issue: issue.number } } : {}) };
     }
     return { wake: [], ignore: `label ${added} wakes no one` };
   }
@@ -483,7 +569,7 @@ export function route(event, payload, ctx = {}) {
         return { wake: [wake('review-fixer', { ...subject, autofix: true }, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
       }
       if (!IMPLEMENTERS.includes(info.agent)) return { wake: [], ignore: `pull request #${p.pr} was not opened by a factory implementer; a human addresses its review` };
-      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? []) })] };
+      return { wake: [wake(info.agent, subject, { data: p, ...fixModel(round), ...hostedLane(ctx.files ?? [], info.agent) })] };
     }
     if (payload.action === 'verify.requested') {
       // Inert while the capture hook is missing (VERIFY_ENABLED): nothing is woken, however the dispatch arrived.
@@ -502,6 +588,23 @@ export function route(event, payload, ctx = {}) {
       return { wake: [skip
         ? wake('verify', prSubject, { data: p, lane: 'hosted', skipCapture: true, skip })
         : wake('verify', prSubject, { data: p })] };
+    }
+    // A reviewer asked for a full review of this head (#122, needs_full_review). The hop and round come from the
+    // dispatch (cmdRoute): the rerun takes one hop and spends no fix round. Only a live head is reviewed.
+    if (payload.action === 'review.rerun') {
+      if (!p.pr) return { wake: [], ignore: 'review.rerun without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
+      return { wake: [wake('code-reviewer', subject, { data: { ...p, full_review: true } })] };
+    }
+    // The shadow full review of a sampled incremental round (#165). It is read-only toward the PR: the run posts nothing
+    // (quiet: no start comment), and apply writes only its own measurement. A moved or closed head drops it, unnoted
+    // on the PR, and the drop is counted by the audit, not as a miss.
+    if (payload.action === 'review.audit') {
+      if (!p.pr) return { wake: [], ignore: 'review.audit without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: `audit dropped: ${why}` };
+      return { wake: [wake('code-reviewer', subject, { data: { ...p, audit: true }, quiet: true })] };
     }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };

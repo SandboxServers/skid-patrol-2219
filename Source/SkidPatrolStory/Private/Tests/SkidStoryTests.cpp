@@ -2,42 +2,25 @@
 
 #include "Engine/DataTable.h"
 #include "Misc/AutomationTest.h"
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
 #include "SkidScenePlayer.h"
 #include "SkidStoryRows.h"
+#include "SkidStoryStore.h"
+#include "UObject/StrongObjectPtr.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
-
-namespace
-{
-	UDataTable* LoadStoryCsv(FAutomationTestBase& Test, UScriptStruct* RowStruct, const TCHAR* File)
-	{
-		FString Csv;
-		const FString Path = FPaths::ProjectContentDir() / TEXT("Data/Story") / File;
-		if (!Test.TestTrue(FString::Printf(TEXT("%s is readable"), File), FFileHelper::LoadFileToString(Csv, *Path)))
-		{
-			return nullptr;
-		}
-		UDataTable* Table = NewObject<UDataTable>();
-		Table->RowStruct = RowStruct;
-		const TArray<FString> Problems = Table->CreateTableFromCSVString(Csv);
-		for (const FString& Problem : Problems)
-		{
-			Test.AddError(FString::Printf(TEXT("%s: %s"), File, *Problem));
-		}
-		return Table;
-	}
-}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidStoryCsvImport, "SkidPatrol.Story.Csv.ImportsCleanly", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FSkidStoryCsvImport::RunTest(const FString& Parameters)
 {
-	UDataTable* Factions = LoadStoryCsv(*this, FSkidFactionRow::StaticStruct(), TEXT("Factions.csv"));
-	UDataTable* Characters = LoadStoryCsv(*this, FSkidCharacterRow::StaticStruct(), TEXT("Characters.csv"));
-	LoadStoryCsv(*this, FSkidMissionRow::StaticStruct(), TEXT("Missions.csv"));
-	LoadStoryCsv(*this, FSkidDialogueRow::StaticStruct(), TEXT("Dialogue.csv"));
-	if (!Factions || !Characters)
+	TStrongObjectPtr<USkidStoryStore> Store(NewObject<USkidStoryStore>(GetTransientPackage()));
+	if (!TestTrue(TEXT("the staged story loads"), Store->LoadDefault()))
+	{
+		AddError(Store->GetLastError());
+		return false;
+	}
+	UDataTable* Factions = Store->GetFactions();
+	UDataTable* Characters = Store->GetCharacters();
+	if (!TestNotNull(TEXT("factions table"), Factions) || !TestNotNull(TEXT("characters table"), Characters))
 	{
 		return false;
 	}

@@ -21,6 +21,7 @@ const PR_HEAD = 'a'.repeat(40);           // the head a PR-subject wake pinned
 let sandbox; let origin; let repo; let server; let base; let apiUrl;
 let api = {};          // what the stub answers, replaced per test
 const requests = [];
+let remoteAtClaim = null;   // whether the remote branch existed when the claim was written (it must not)
 
 const sh = (cwd, ...args) => {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
@@ -67,7 +68,14 @@ before(async () => {
     const bot = { login: BOT, type: 'Bot' };
     if (req.method === 'GET') {
       if (path === '/repos/o/r/issues/88') return send(200, { title: 't', state: api.state ?? 'open', user: { login: 'h' }, labels: (api.labels ?? ['spec:approved']).map((name) => ({ name })), body: '' });
-      if (path === '/repos/o/r/issues/88/comments') return send(200, [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: c.user ?? bot, created_at: '2026-01-01T00:00:00Z' })));
+      if (path === '/repos/o/r/issues/88/comments') {
+        // Paged like GitHub: per_page and page select a slice, oldest first. Without per_page the whole list comes back.
+        const q = new URL(req.url, 'http://stub').searchParams;
+        const all = [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: c.user ?? bot, created_at: '2026-01-01T00:00:00Z' }));
+        const per = Number(q.get('per_page') ?? all.length);
+        const page = Number(q.get('page') ?? 1);
+        return send(200, all.slice((page - 1) * per, page * per));
+      }
       if (path === '/repos/o/r/issues/comments/11') return send(200, { id: 11, body: api.startBody ?? '', user: bot, created_at: '2026-01-01T00:00:00Z' });
       if (path === '/repos/o/r/pulls/97') return send(200, api.pr ?? { state: 'open', body: 'Closes #88', head: { sha: api.liveHead ?? PR_HEAD, ref: 'factory/issue-88' } });
       if (path === '/repos/o/r/pulls') return send(200, api.openPrs ?? []);   // the open-PR lookup a duplicate create falls back to
@@ -89,6 +97,11 @@ before(async () => {
       // A later read must see what was written: the start comment, and a scorecard card the republish updates.
       const id = Number(path.split('/').pop());
       const text = JSON.parse(body || '{}').body ?? '';
+      if (id === 11 && text.includes('republishing run=')) {
+        if (api.failClaim) return send(500, { message: 'stub: the claim write failed' });
+        remoteAtClaim = sh(origin, 'ls-remote', origin, 'refs/heads/factory/issue-88') !== '';
+      }
+      if (id === 11 && text.includes('republished run=') && api.failFinal > 0) { api.failFinal -= 1; return send(500, { message: 'stub: the final write failed' }); }
       if (id === 11) api.startBody = text;
       const edit = (list) => list?.map((c) => (c.id === id ? { ...c, body: text } : c));
       api = { ...api, comments: edit(api.comments), posted: edit(api.posted) };
@@ -121,10 +134,10 @@ function artifact({ res = result, bundle = 'good.bundle', pin = pins, run = { ou
   return out;
 }
 
-function republish(out, { dry = false, env = {} } = {}) {
+function republish(out, { dry = false, env = {}, resume = false } = {}) {
   requests.length = 0;
   return new Promise((resolveRun) => {
-    const p = spawn(process.execPath, [join(repo, 'factory', 'cli.mjs'), 'republish', '--run', '123', '--out', out, ...(dry ? ['--dry-run'] : [])], {
+    const p = spawn(process.execPath, [join(repo, 'factory', 'cli.mjs'), 'republish', '--run', '123', '--out', out, ...(dry ? ['--dry-run'] : []), ...(resume ? ['--resume'] : [])], {
       cwd: repo,
       env: { ...process.env, FACTORY_BOT_LOGIN: BOT, FACTORY_CAN_WRITE_WORKFLOWS: '', GITHUB_ACTOR: 'octocat', GH_TOKEN: 'x', GITHUB_REPOSITORY: 'o/r', GITHUB_API_URL: apiUrl, GITHUB_RUN_ID: '', GITHUB_RUN_ATTEMPT: '1', GITHUB_STEP_SUMMARY: '', ...env },
     });
@@ -212,6 +225,10 @@ test('a run that completed is refused before any GitHub call', async () => {
 const remoteBranch = () => sh(repo, 'ls-remote', 'origin', 'refs/heads/factory/issue-88');
 const dropRemoteBranch = () => { sh(origin, 'update-ref', '-d', 'refs/heads/factory/issue-88'); sh(repo, 'update-ref', '-d', 'refs/remotes/origin/factory/issue-88', ''); };
 const posts = (url) => requests.filter((q) => q.method === 'POST' && q.url === url);
+// Every write to the start comment, in order: the claim first, then the final marker (and any retry of it).
+const startPatches = () => requests.filter((q) => q.method === 'PATCH' && q.url === '/repos/o/r/issues/comments/11');
+const claimFor = (at, job = '9') => `<!-- skid-factory:republishing run=123 by=octocat at=${at} job=${job} -->`;
+const minutesAgo = (min) => new Date(Date.now() - min * 60 * 1000).toISOString();
 
 test('a branch that changes workflow files is refused before any write, dry-run or not, without the switch', async () => {
   reset(); dropRemoteBranch();
@@ -246,7 +263,7 @@ test('a republish publishes once: one PR, no model call, a republish record, the
   assert.equal(rec.agent, 'cpp-implementer');
   assert.equal(rec.hop, 2);
   assert.equal(JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')).outcome, 'publication_failed');
-  const start = requests.find((q) => q.method === 'PATCH' && q.url === '/repos/o/r/issues/comments/11');
+  const start = startPatches().at(-1);
   assert.match(JSON.parse(start.body).body, /<!-- skid-factory:republished run=123 -->/);
 });
 
@@ -254,7 +271,7 @@ test('running republish twice leaves one PR: the second is refused by the start-
   reset(); dropRemoteBranch();
   assert.equal((await republish(artifact())).status, 0);
   assert.equal(posts('/repos/o/r/pulls').length, 1);
-  api.startBody = JSON.parse(requests.find((q) => q.method === 'PATCH').body).body;
+  api.startBody = JSON.parse(startPatches().at(-1).body).body;
   await refuses(artifact(), 'completed', 'run 123 was already republished');
 });
 
@@ -297,7 +314,7 @@ test('a republish keeps the run\'s hop and round: the PR, the start comment and 
   const marker = '<!-- skid-factory:hop=2 agent=cpp-implementer round=2 -->';
   const [pr] = posts('/repos/o/r/pulls');
   assert.ok(JSON.parse(pr.body).body.includes(marker), 'the PR body carries the hop marker with the round');
-  const start = requests.find((q) => q.method === 'PATCH' && q.url === '/repos/o/r/issues/comments/11');
+  const start = startPatches().at(-1);
   assert.ok(JSON.parse(start.body).body.includes(marker), 'the start comment carries the same marker');
   const rec = JSON.parse(readFileSync(join(out, 'republish', 'run.json'), 'utf8'));
   assert.equal(rec.hop, 2, 'the hop is not incremented');
@@ -354,4 +371,149 @@ test('a republish whose PR is already open adds a comment to that PR instead of 
   assert.equal(posts('/repos/o/r/pulls').length, 1, 'one attempt to open; GitHub refused it as a duplicate');
   assert.equal(posts('/repos/o/r/issues/97/comments').length, 1, 'the body goes to the open PR');
   assert.ok(posts('/repos/o/r/issues/88/comments').some((p) => JSON.parse(p.body).body === 'Pull request #97 updated.'));
+});
+
+// --- The claim: written before anything is pushed or posted, read by the next run, resumed only once stale.
+
+test('the claim is written before the branch is pushed and before any effect is posted', async () => {
+  reset(); dropRemoteBranch();
+  const r = await republish(artifact());
+  assert.equal(r.status, 0, r.stderr);
+  const claim = startPatches()[0];
+  assert.match(JSON.parse(claim.body).body, /<!-- skid-factory:republishing run=123 by=octocat at=\S+ job=local -->/);
+  assert.equal(remoteAtClaim, false, 'the branch was not on origin when the claim went in');
+  const firstWrite = requests.findIndex((q) => q.method !== 'GET' && q.url !== '/graphql');
+  assert.equal(requests[firstWrite], claim, 'the claim is the first write');
+  assert.notEqual(remoteBranch(), '', 'the branch was pushed after the claim');
+});
+
+test('a claim that cannot be written stops the republish: nothing is pushed or posted', async () => {
+  reset({ failClaim: true }); dropRemoteBranch();
+  const r = await republish(artifact());
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /republish refused: publication_failed: the republish claim could not be written/);
+  const writes = requests.filter((q) => q.method !== 'GET' && q.url !== '/graphql');
+  assert.equal(writes.length, 1, 'the failed claim is the only write attempted');
+  assert.equal(writes[0].method, 'PATCH');
+  assert.equal(remoteBranch(), '', 'nothing was pushed');
+});
+
+test('a final write that fails three times leaves the claim behind, so the next run is refused as in progress', async () => {
+  reset({ failFinal: 3 }); dropRemoteBranch();
+  const first = await republish(artifact());
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stderr, /start comment not updated \(attempt 3 of 3\)/);
+  assert.match(first.stderr, /the claim stays on the start comment/);
+  assert.equal(posts('/repos/o/r/pulls').length, 1, 'the publish itself went out');
+  await refuses(artifact(), 'blocked', 'is being republished by octocat');
+});
+
+test('a final write that fails twice then lands is retried and the run completes', async () => {
+  reset({ failFinal: 2 }); dropRemoteBranch();
+  const r = await republish(artifact());
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /attempt 3 of 3/);
+  assert.equal(startPatches().filter((q) => q.body.includes('republished run=123')).length, 3, 'two failures, then the write that landed');
+  assert.match(api.startBody, /<!-- skid-factory:republished run=123 -->/);
+});
+
+test('a claim left by a crash that is still fresh refuses the next run with a named reason and no write', async () => {
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(5))}` }); dropRemoteBranch();
+  await refuses(artifact(), 'blocked', 'is being republished by octocat \\(job 9');
+  assert.equal(remoteBranch(), '', 'nothing was pushed');
+});
+
+test('a stale claim refuses a plain re-run and names the resume switch, with no write', async () => {
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(31))}` }); dropRemoteBranch();
+  await refuses(artifact(), 'blocked', 'republish_resume=true');
+  assert.equal(remoteBranch(), '', 'nothing was pushed');
+});
+
+test('--dry-run reports the claim state and writes nothing, even while a claim is fresh', async () => {
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(5))}` }); dropRemoteBranch();
+  const r = await republish(artifact(), { dry: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).marker_state, 'in_progress');
+  noWrites();
+  reset(); dropRemoteBranch();
+  const none = await republish(artifact(), { dry: true });
+  assert.equal(JSON.parse(none.stdout).marker_state, 'none');
+});
+
+test('--resume on a stale claim reuses the open pull request instead of opening a second one', async () => {
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(31))}`, prExists: true, openPrs: [{ number: 97, html_url: 'https://example.test/pull/97', body: '' }] });
+  dropRemoteBranch();
+  const r = await republish(artifact(), { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--resume: skipped createPr \(an open pull request for the head already exists\)/);
+  assert.equal(posts('/repos/o/r/pulls').length, 0, 'no create attempt');
+  assert.match(api.startBody, /PR #97/);
+  assert.match(api.startBody, /<!-- skid-factory:republished run=123 -->/);
+});
+
+test('--resume on a stale claim skips a comment that already landed, by its effect tag', async () => {
+  // A part-PR (closes: false) whose body still has a closing keyword plans a comment effect.
+  const out = artifact({ res: { ...result, closes: false, body_markdown: 'B\n\nCloses #88' } });
+  reset(); dropRemoteBranch();
+  const plan = JSON.parse((await republish(out, { dry: true })).stdout);
+  const landed = plan.effects.find((e) => e.op === 'comment');
+  assert.ok(landed, 'the plan has a comment effect');
+  const tag = /<!-- skid-factory:republish-effect run=123 i=\d+ -->/.exec(landed.body)[0];
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(31))}`, posted: [{ id: 900, body: `an earlier post\n\n${tag}`, user: { login: BOT, type: 'Bot' } }] });
+  dropRemoteBranch();
+  const r = await republish(out, { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--resume: skipped comment \(the comment is already posted\)/);
+  const again = posts('/repos/o/r/issues/88/comments').filter((p) => p.body.includes(tag));
+  assert.equal(again.length, 0, 'the landed comment is not posted twice');
+  assert.equal(posts('/repos/o/r/pulls').length, 1, 'the pull request, which did not land, is still opened');
+});
+
+test('--resume finds a landed comment past the first 100 comments of a busy thread', async () => {
+  const out = artifact({ res: { ...result, closes: false, body_markdown: 'B\n\nCloses #88' } });
+  reset(); dropRemoteBranch();
+  const plan = JSON.parse((await republish(out, { dry: true })).stdout);
+  const landed = plan.effects.find((e) => e.op === 'comment');
+  assert.ok(landed, 'the plan has a comment effect');
+  const tag = /<!-- skid-factory:republish-effect run=123 i=\d+ -->/.exec(landed.body)[0];
+  // 2 pinned comments + 120 others, then the earlier attempt's post: the tagged comment is the 123rd, on page 2.
+  const filler = Array.from({ length: 120 }, (_, i) => ({ id: 2000 + i, body: `discussion ${i}`, user: { login: 'someone', type: 'User' } }));
+  reset({
+    startBody: `Start text\n\n${claimFor(minutesAgo(31))}`,
+    comments: [...goodComments, ...filler],
+    posted: [{ id: 900, body: `an earlier post\n\n${tag}`, user: { login: BOT, type: 'Bot' } }],
+  });
+  dropRemoteBranch();
+  const r = await republish(out, { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--resume: skipped comment \(the comment is already posted\)/);
+  const again = posts('/repos/o/r/issues/88/comments').filter((p) => p.body.includes(tag));
+  assert.equal(again.length, 0, 'the comment on page 2 is found, so it is not posted again');
+  assert.equal(posts('/repos/o/r/pulls').length, 1, 'the pull request, which did not land, is still opened');
+});
+
+test('--resume with no claim is ignored, with a note, and the run publishes as a first run', async () => {
+  reset(); dropRemoteBranch();
+  const r = await republish(artifact(), { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--resume ignored: run 123 has no republish claim/);
+  assert.equal(posts('/repos/o/r/pulls').length, 1);
+});
+
+test('--resume on a fresh claim does not override it: the run is still refused as in progress, with no write', async () => {
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(5))}` }); dropRemoteBranch();
+  const r = await republish(artifact(), { resume: true });
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /republish refused: blocked: .*is being republished/);
+  noWrites();
+  assert.equal(remoteBranch(), '', 'nothing was pushed');
+});
+
+test('--resume on a stale claim posts a comment that is missing exactly once', async () => {
+  const out = artifact({ res: { ...result, closes: false, body_markdown: 'B\n\nCloses #88' } });
+  reset({ startBody: `Start text\n\n${claimFor(minutesAgo(31))}` }); dropRemoteBranch();
+  const r = await republish(out, { resume: true });
+  assert.equal(r.status, 0, r.stderr);
+  const tagged = posts('/repos/o/r/issues/88/comments').filter((p) => /republish-effect run=123 i=\d+/.test(p.body));
+  assert.equal(tagged.length, 1, 'the missing comment is posted once, with its tag');
 });

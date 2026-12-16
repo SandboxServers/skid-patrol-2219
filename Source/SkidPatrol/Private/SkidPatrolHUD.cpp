@@ -112,13 +112,80 @@ void ASkidPatrolHUD::DrawHUD()
 	DrawWeaponHeat(PC, Scale, Font);
 	DrawDroneBars(PC, Scale, Font);
 
+	// A scene holds the screen: its panel replaces the results and the controls hint. A loss starts no scene, so the
+	// results are never covered on a loss.
+	const ASkidPatrolGameMode* Mode = EffectiveGameMode(this);
+	if (Mode->IsSceneActive())
+	{
+		DrawScenePanel(Mode, Font);
+		return;
+	}
+
 	// The results panel shows once the run has ended and the short delay has passed.
-	if (const USkidInterceptRun* Run = EffectiveGameMode(this)->GetInterceptRun())
+	if (const USkidInterceptRun* Run = Mode->GetInterceptRun())
 	{
 		if (Run->IsResultsVisible())
 		{
 			DrawInterceptResults(Run, Font);
 		}
+	}
+}
+
+void ASkidPatrolHUD::ScenePanelLines(const FString& Speaker, const FString& Line, int32 Index, int32 Count, TArray<FString>& Out)
+{
+	Out.Reset();
+	Out.Add(Speaker);
+	Out.Add(Line);
+	Out.Add(FString::Printf(TEXT("Line %d of %d"), Index + 1, Count));
+	Out.Add(SceneControlsLine());
+}
+
+FString ASkidPatrolHUD::SceneControlsLine()
+{
+	return FString::Printf(TEXT("%s or %s: Next    %s or %s: Skip"),
+		*EKeys::Enter.GetDisplayName().ToString(),
+		*EKeys::Gamepad_FaceButton_Bottom.GetDisplayName().ToString(),
+		*EKeys::BackSpace.GetDisplayName().ToString(),
+		*EKeys::Gamepad_FaceButton_Right.GetDisplayName().ToString());
+}
+
+void ASkidPatrolHUD::DrawScenePanel(const ASkidPatrolGameMode* Mode, UFont* Font)
+{
+	FName Speaker;
+	FText Line;
+	int32 Index = 0;
+	int32 Count = 0;
+	if (!Mode || !Mode->GetSceneLine(Speaker, Line, Index, Count))
+	{
+		return;
+	}
+
+	const FVector2D Viewport(Canvas->ClipX, Canvas->ClipY);
+	const float S = ResultPanelScale(Canvas->ClipY);
+	const float Width = FMath::Min(1400.f * S, Viewport.X - 2.f * BaseMargin * S);
+	const float Height = 220.f * S;
+	const FVector2D Origin((Viewport.X - Width) * 0.5f, Viewport.Y - Height - BaseMargin * S * 3.f);
+	DrawRect(FLinearColor(0.02f, 0.03f, 0.05f, 0.85f), Origin.X, Origin.Y, Width, Height);
+
+	// Placeholder portrait: a square with the speaker's initial, until the portrait art is in the build.
+	const float PortraitSize = 140.f * S;
+	const FVector2D PortraitPos(Origin.X + 20.f * S, Origin.Y + 20.f * S);
+	DrawRect(FLinearColor(0.12f, 0.16f, 0.22f, 1.f), PortraitPos.X, PortraitPos.Y, PortraitSize, PortraitSize);
+	const FString Initial = Speaker.IsNone() ? FString(TEXT("?")) : Speaker.ToString().Left(1).ToUpper();
+	DrawShadowed(Canvas, Initial, FVector2D(PortraitPos.X + PortraitSize * 0.38f, PortraitPos.Y + PortraitSize * 0.22f), FLinearColor::White, Font, S * 2.5f);
+
+	TArray<FString> Lines;
+	ScenePanelLines(Speaker.ToString(), Line.ToString(), Index, Count, Lines);
+	const float TextX = PortraitPos.X + PortraitSize + 24.f * S;
+	float Y = Origin.Y + 20.f * S;
+	for (int32 LineIndex = 0; LineIndex < Lines.Num(); ++LineIndex)
+	{
+		const bool bSpeakerLine = LineIndex == 0;
+		const bool bPromptLine = LineIndex == Lines.Num() - 1;
+		const float LineScale = bSpeakerLine ? S * 1.2f : S;
+		const FLinearColor Color = bSpeakerLine ? FLinearColor(0.95f, 0.8f, 0.4f) : (bPromptLine ? FLinearColor(0.8f, 0.8f, 0.8f) : FLinearColor::White);
+		DrawShadowed(Canvas, Lines[LineIndex], FVector2D(TextX, Y), Color, Font, LineScale);
+		Y += 40.f * S;
 	}
 }
 

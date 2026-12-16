@@ -27,13 +27,13 @@ Gameplay is C++ in small modules under `Source/`; Blueprints only for mission sc
 
 | Module | Owns |
 |---|---|
-| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt) |
+| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, false sign and wayfinding cues, HUD and results screen, capture-hook game adapter (`Private/Capture/`) |
 | `SkidPatrolCore` | Shared types, data assets, save game, settings (incl. mature-content toggle), capture-hook types (`Capture/`) |
 | `SkidPatrolSkid` | Hoverskid movement: thrust, boost-drift, collision, damage, hull component |
 | `SkidPatrolWeapons` | Weapons, projectiles, loadouts |
 | `SkidPatrolAI` | Choir AI on State Tree: drones, gang skids, turrets |
-| `SkidPatrolMissions` | Mission runtime: objectives (intercept, courier route, lane rule), twists, scripting hooks, scoring |
-| `SkidPatrolStory` | Reads story DataTables; scene player; hangar hub |
+| `SkidPatrolMissions` | Mission runtime: objectives (intercept, courier route with false-sign tuning, lane rule), twists, scripting hooks, scoring |
+| `SkidPatrolStory` | Reads story DataTables (`USkidStoryStore` loads the four CSVs; `Data/Story` is staged non-UFS in packages); scene player; hangar hub |
 
 Story content (factions, characters, missions, dialogue) is data in `Content/Data/Story/*.csv`, never code. Change it only with `/write-scene` (a hook blocks other edits).
 
@@ -81,7 +81,7 @@ Hook switches: `SKID_FAST_COMPILE=0` skips the post-edit compile; `SKID_REQUIRE_
 
 GitHub is the event bus. Issues, labels, pull requests, CI results and `repository_dispatch` events wake agents; each agent's structured output becomes comments, labels, PRs and statuses through `factory/cli.mjs apply`. Agents never hold a write token.
 
-Flow: issue → **triage** → `needs-spec` → **spec-writer** (→ `needs-plan` → **architect** for systems) → `spec:ready` → **human adds `spec:approved`** → implementer (cpp / content / story) → PR → **test-engineer**, **code-reviewer**, **originality-reviewer** → Factory CI → perf capture (**perf-sentinel** only on a regression) / **build-doctor** → **human merges**. A blocking review or perf regression on a `factory/` PR sends `review.changes`, which wakes the implementer to fix it on the same branch; on a human's PR, tests and build fixes arrive as a `factory/pr-<n>-*` PR into that branch. Tags `v*` wake **release-captain**; playtest reports wake **playtest-analyst**.
+Flow: issue → **triage** → `needs-spec` → **spec-writer** (→ `needs-plan` → **architect** for systems (→ sub-issues for oversized work)) → `spec:ready` → **human adds `spec:approved`** → implementer (cpp / content / story) → PR → **test-engineer**, **code-reviewer**, **originality-reviewer** → Factory CI → perf capture (**perf-sentinel** only on a regression) / **build-doctor** → **human merges**. A blocking review or perf regression on a `factory/` PR sends `review.changes`, which wakes the implementer to fix it on the same branch; on a human's PR, tests and build fixes arrive as a `factory/pr-<n>-*` PR into that branch. Tags `v*` wake **release-captain**; playtest reports wake **playtest-analyst**.
 
 Approval pins the brief, the plan and any `/amend` amendments by hash; later runs get them whole and stop if any was edited. Results for a PR that moved are dropped. Each run writes `run.json` telemetry.
 

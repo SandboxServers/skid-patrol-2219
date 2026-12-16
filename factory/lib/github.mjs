@@ -2,8 +2,10 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
-import { factoryBotLogin } from './config.mjs';
+import { factoryBotLogin, DOCS_BRANCH } from './config.mjs';
 import { blockingOpen, diffIndex, foldSection, inlineComment, normalizeThread, partitionComments, resolvable } from './threads.mjs';
+import { setClosingLine } from './closing.mjs';
+import { isFactoryBranch } from './effects.mjs';
 
 /** A line for the run log and the job summary. Thread and review trouble is logged here, never fatal. */
 export function note(msg) {
@@ -12,6 +14,7 @@ export function note(msg) {
   if (file) { try { appendFileSync(file, `- ${msg}\n`); } catch { /* no summary file: the console line is enough */ } }
 }
 import { recordNits } from './nits.mjs';
+import { issuesWithMarker, keepOldestFinding } from './playtest-findings.mjs';
 import { AMEND_ROLES } from './config.mjs';
 import { permissionCandidate } from './contract.mjs';
 
@@ -178,10 +181,16 @@ export async function resolveAmendPermissions(gh, comments) {
   return out;
 }
 
-/** The issue a pull request implements: a closing keyword in its body, else a factory/issue-<n> branch. */
+/**
+ * The issue a pull request implements: a closing keyword in its body, else the factory's own `Refs #n` line (a part
+ * of the issue, #118), else a factory/issue-<n> branch. `Refs` must start its line, so prose such as "see #12" never links.
+ */
 export function linkedIssueNumber(body, headRef) {
-  const m = String(body ?? '').match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/i);
+  const text = String(body ?? '');
+  const m = text.match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/i);
   if (m) return Number(m[1]);
+  const refs = text.match(/^[ \t]*Refs #(\d+)\b/im);
+  if (refs) return Number(refs[1]);
   const b = String(headRef ?? '').match(/^factory\/issue-(\d+)$/);
   return b ? Number(b[1]) : undefined;
 }
@@ -244,6 +253,17 @@ async function postReview(gh, e) {
   await send('COMMENT', verdictPrefix + all, []);
 }
 
+/**
+ * The open pull requests from factory/docs. Every docs decision reads them through this one query shape (route facts,
+ * the push guard, apply, republish and the duplicate check), so they all see the same answer. Throws when GitHub
+ * cannot be read or GITHUB_REPOSITORY is unset; callers turn that into "unknown", which never writes.
+ */
+export async function openDocsPrs(gh) {
+  const owner = (process.env.GITHUB_REPOSITORY ?? '').split('/')[0];
+  if (!owner) throw new Error('GITHUB_REPOSITORY is not set');
+  return gh.req('GET', `/repos/{repo}/pulls?state=open&head=${owner}:${DOCS_BRANCH}`);
+}
+
 /** Execute planned effects in order. Returns a log of what happened. */
 export async function execute(gh, effects, { dryRun = false, onEffect = null } = {}) {
   const log = [];
@@ -277,14 +297,33 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
         break;
       case 'close':
         await gh.req('PATCH', `/repos/{repo}/issues/${e.issue}`, { state: 'closed', state_reason: e.reason }); break;
-      case 'createIssue':
-        e.result = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: e.labels }); break;
+      case 'createIssue': {
+        // A deduped issue (a playtest finding) is searched for before the POST: a replay finds the issue it filed.
+        // A failed search throws, as a failed POST does, so the job never files a second copy it could not see.
+        if (e.dedupe) {
+          const [first] = await issuesWithMarker(gh, e.dedupe);
+          if (first) { e.result = first; e.skipped = 'duplicate'; break; }
+        }
+        e.result = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: e.labels });
+        // Two writers can both search before either POSTs. After our POST, keep the oldest and close the rest.
+        if (e.dedupe) e.result = await keepOldestFinding(gh, e.result, e.dedupe, note);
+        break;
+      }
       case 'createPr': {
         try {
           e.result = await gh.req('POST', `/repos/{repo}/pulls`, { head: e.head, base: e.base, title: e.title, body: e.body });
         } catch (err) {
           // A second run (new tests for the same PR) pushes to the branch of a PR that is already open.
           if (!/422/.test(err.message) || !/already exists/i.test(err.message)) throw err;
+          if (e.head === DOCS_BRANCH) {
+            // The docs batch's pull request is the one open on factory/docs: it is adopted, and this run's body is not
+            // posted into another batch's pull request. Its commits already replaced the branch before this point.
+            const [docs] = await openDocsPrs(gh);
+            if (!docs) throw err;
+            e.result = docs;
+            note(`docs-keeper: pull request #${docs.number} from ${DOCS_BRANCH} is open; this run's body was not added to it`);
+            break;
+          }
           const owner = gh.repo.split('/')[0];
           const [open] = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
           if (!open) throw err;
@@ -294,6 +333,31 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
           break;
         }
         if (e.issue) await gh.req('POST', `/repos/{repo}/issues/${e.issue}/comments`, { body: `Pull request #${e.result.number} opened.` });
+        break;
+      }
+      case 'updatePrBody': {
+        // A fix run that states closes: the live body is read again here, so an edit made since planning is kept. Only
+        // the factory's closing line moves. A pull request not on a factory/ branch is a human's: it is logged and skipped.
+        const pr = await gh.req('GET', `/repos/{repo}/pulls/${e.pr}`);
+        if (!isFactoryBranch(pr.head?.ref ?? '')) { note(`PR #${e.pr} is not on a factory/ branch: its body was not edited`); e.skipped = 'not a factory branch'; break; }
+        const current = pr.body ?? '';
+        const next = setClosingLine(current, e.issue, e.closes);
+        if (next === current) { e.skipped = 'body already says it'; break; }
+        await gh.req('PATCH', `/repos/{repo}/pulls/${e.pr}`, { body: next });
+        note(`PR #${e.pr} body now says ${e.closes === false ? 'Refs' : 'Closes'} #${e.issue}`);
+        break;
+      }
+      case 'closePr': {
+        // Closes a duplicate docs pull request the factory opened. Only factory/docs is closed here, whatever the plan
+        // said: the head and the author are read live before anything is written.
+        if (e.head !== DOCS_BRANCH) throw new Error(`closePr refuses head "${e.head}": only ${DOCS_BRANCH} is closed here`);
+        const pr = await gh.req('GET', `/repos/{repo}/pulls/${e.pr}`);
+        if (pr.head?.ref !== DOCS_BRANCH) throw new Error(`closePr: #${e.pr} is not from ${DOCS_BRANCH}; left open`);
+        if (pr.user?.login !== factoryBotLogin()) throw new Error(`closePr: #${e.pr} was not opened by the factory; left open`);
+        if (pr.state !== 'open') { e.skipped = 'not open'; break; }
+        if (e.body) await gh.req('POST', `/repos/{repo}/issues/${e.pr}/comments`, { body: e.body });
+        await gh.req('PATCH', `/repos/{repo}/pulls/${e.pr}`, { state: 'closed' });
+        note(`closed duplicate docs pull request #${e.pr}; #${e.keep} stays open`);
         break;
       }
       case 'recordNits':

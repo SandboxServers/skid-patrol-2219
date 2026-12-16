@@ -6,6 +6,7 @@
 #include "GameFramework/GameModeBase.h"
 #include "SkidPatrolSettings.h"
 #include "SkidCombatCueSet.h"
+#include "SkidSceneFlow.h"
 #include "SkidPatrolGameMode.generated.h"
 
 class ASkidPracticeDrone;
@@ -13,6 +14,7 @@ class ASkidCourier;
 class ASkidGateMarker;
 class USkidCourierRoute;
 class USkidInterceptRun;
+class USkidStoryStore;
 
 UCLASS()
 class SKIDPATROL_API ASkidPatrolGameMode : public AGameModeBase
@@ -35,6 +37,51 @@ public:
 	/** The intercept run for this course, or null on a practice course. */
 	UFUNCTION(BlueprintPure, Category = "Intercept")
 	USkidInterceptRun* GetInterceptRun() const;
+
+	/**
+	 * Loads the story (once), takes the scene names from the mission row and begins the pre-scene, which holds the run.
+	 * Returns false, and starts no scene, when there is no run, no story or no row. Called by StartPlay on a route course.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Story")
+	bool StartMissionScenes();
+
+	/**
+	 * Called every controller tick. Once the run reaches a terminal state, a win starts the post-scene and a loss starts
+	 * nothing. Handled once per run.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Story")
+	void NotifyRunEnded();
+
+	/**
+	 * A retry request. Refused (false) while the run's retry is not yet allowed. Otherwise any scene in progress ends
+	 * through the flow's single end path, and the run restarts with no pre-scene.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Story")
+	bool NotifyRetry();
+
+	/** Advances the active scene's line. False when no scene is active. Routed from the controller's Advance action. */
+	UFUNCTION(BlueprintCallable, Category = "Story")
+	bool AdvanceScene();
+
+	/** Ends the active scene. False when no scene is active. Routed from the controller's Skip action. */
+	UFUNCTION(BlueprintCallable, Category = "Story")
+	bool SkipScene();
+
+	UFUNCTION(BlueprintPure, Category = "Story")
+	bool IsSceneActive() const;
+
+	/** The scene flow, or null before StartMissionScenes. */
+	USkidSceneFlow* GetSceneFlow() const { return SceneFlow.Get(); }
+
+	/** The story store, or null before StartMissionScenes. */
+	USkidStoryStore* GetStoryStore() const { return StoryStore.Get(); }
+
+	/** The line the active scene is on. False, and the outputs are left alone, when no scene is active. */
+	bool GetSceneLine(FName& OutSpeaker, FText& OutLine, int32& OutIndex, int32& OutCount) const;
+
+	/** The mission row the course plays (a row name in Content/Data/Story/Missions.csv). */
+	UPROPERTY(EditAnywhere, Category = "Story")
+	FName MissionRow = FName(TEXT("E1M01"));
 
 	/** The course's intercept route. Unset keeps the course on the practice drone. */
 	UPROPERTY(EditAnywhere, Category = "Intercept")
@@ -77,12 +124,29 @@ public:
 
 private:
 	void SpawnPracticeDroneIfMissing();
+	USkidSceneFlow* EnsureSceneFlow();
+	/** Fills the scene's lines from the store, holds the run and begins the scene. */
+	bool BeginSceneFor(ESkidScenePhase Phase);
+	void HandleSceneEnded(ESkidScenePhase Phase);
 
 	mutable TWeakObjectPtr<ASkidPracticeDrone> PracticeDrone;
 
 	/** Owned here, so the run lives as long as the course. Null on a practice course. */
 	UPROPERTY(Transient)
 	TObjectPtr<USkidInterceptRun> InterceptRun;
+
+	/** Created on the first StartMissionScenes. Loads Data/Story once, all or nothing. */
+	UPROPERTY(Transient)
+	TObjectPtr<USkidStoryStore> StoryStore;
+
+	UPROPERTY(Transient)
+	TObjectPtr<USkidSceneFlow> SceneFlow;
+
+	/** The active scene's lines, copied out of the dialogue table when the scene begins. */
+	TArray<FSkidSceneLine> SceneLines;
+
+	/** Set once the current run's terminal state has been handled. Cleared by a retry and a new run. */
+	bool bRunEndHandled = false;
 
 public:
 	/** This course runs Classic regardless of the project default. Settings are never written. */

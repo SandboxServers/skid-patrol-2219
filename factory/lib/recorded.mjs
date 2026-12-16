@@ -29,7 +29,8 @@ export function wakeRecord(w = {}, { agent, round = 0 } = {}) {
 export function pinsRecord(contract) {
   if (!contract) return {};
   const pin = (p) => (p ? { id: Number(p.id), sha256: String(p.sha256) } : null);
-  return { brief: pin(contract.brief), plan: pin(contract.plan), amendments: (contract.amendments ?? []).map(pin) };
+  // Every pinned amendment, superseded ones included: the pin records what was approved, not only what is active.
+  return { brief: pin(contract.brief), plan: pin(contract.plan), amendments: (contract.pinnedAmendments ?? contract.amendments ?? []).map(pin) };
 }
 
 /** base.json: the remote tip of the branch the bundle was cut against (null for a branch that does not exist yet). */
@@ -59,4 +60,21 @@ export function failureRecord(step, e) {
   const infra = classifyText(e?.message);
   if (infra) rec.infra_check = infra.check;
   return rec;
+}
+
+/**
+ * run-end.json: how a run that produced no result ended, for the checkpoint (#91). The subtype (for example
+ * error_max_turns) and the exit code. Never the transcript: only these facts go in the artifact.
+ */
+export function runEndRecord(stdout, exit) {
+  let final = {};
+  try {
+    const output = JSON.parse(stdout);
+    final = (Array.isArray(output) ? output.findLast((e) => e?.type === 'result') : output) ?? {};
+  } catch { /* no JSON: the subtype stays null */ }
+  return {
+    subtype: typeof final.subtype === 'string' ? final.subtype.slice(0, 60) : null,
+    exit: Number.isInteger(exit) ? exit : null,
+    turns: Number.isInteger(final.num_turns) ? final.num_turns : null,
+  };
 }

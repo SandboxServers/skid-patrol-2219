@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed, unlabeled]
   repository_dispatch:
-    types: [build.failed, dependency.cleared, factory.reconcile, infra.retry, playtest.reported, review.changes, session.summary, unreal.reported, verify.requested]
+    types: [build.failed, dependency.cleared, factory.reconcile, infra.retry, playtest.reported, review.audit, review.changes, review.rerun, session.summary, unreal.reported, verify.requested]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]
@@ -30,6 +30,10 @@ on:
         description: 'The agent of that run (for example cpp-implementer); needed with republish_run'
         type: string
         default: ''
+      republish_resume:
+        description: 'With republish_run: apply only what an earlier republish of that run did not land (its claim must be stale)'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -62,6 +66,7 @@ jobs:
       count: ${{ steps.route.outputs.count }}
       hosted: ${{ steps.route.outputs.hosted }}
       windows: ${{ steps.route.outputs.windows }}
+      decompose: ${{ steps.route.outputs.decompose }}   # issue number of an approved, decomposed plan (#92); no agent
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,6 +92,31 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
+  # Reconcile watchdog (#135). Beside route, not in it: this job alone holds actions: write, to start one reconcile
+  # sweep when the newest is over 25 minutes old. It wakes no agent, adds no label, posts no comment, and never
+  # fails: a failed lookup or dispatch is logged and the wake carries on, as route does not wait on it.
+  reconcile-watchdog:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, '/amend')
+    permissions:
+      contents: read
+      actions: write         # dispatches factory-reconcile.yml only (GITHUB_TOKEN; see docs/factory.md#reconcile)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted default-branch code
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start a reconcile sweep if the newest one is stale
+        run: node factory/reconcile-watchdog.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
   agent-hosted:
     needs: route
     if: needs.route.outputs.hosted != '' && needs.route.outputs.hosted != '[]'
@@ -96,6 +126,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      actions: read        # read-only: download a preserved checkpoint's artifact for resume (#91)
     concurrency:
       group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
@@ -125,7 +156,24 @@ jobs:
         run: git switch -C "$HEAD_REF"
         env:
           HEAD_REF: ${{ matrix.wake.subject.headRef }}
+      # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, never from this checkout, which
+      # is the pull request's own code. It only reads (pointers and artifacts) and writes out/checkpoint-resolution.json;
+      # the run below restores that checkpoint if it validates, and starts fresh otherwise. Best effort: never fails the job.
+      - name: Resolve a checkpoint to resume (trusted code)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          trusted="$RUNNER_TEMP/trusted"
+          rm -rf "$trusted"
+          mkdir -p "$trusted"
+          git archive --format=tar "refs/remotes/origin/$DEFAULT_BRANCH" factory | tar -x -C "$trusted"
+          node "$trusted/factory/cli.mjs" checkpoint-resolve --wake "$WAKE" --out out
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ github.token }}
       - name: Run agent (read-only token)
+        id: agent
         run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json --max-turns 150
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
@@ -136,12 +184,29 @@ jobs:
         run: node factory/cli.mjs bundle --wake "$WAKE" --result out/result.json --out out/branch.bundle
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
+      # Best effort (#91, part 2a): what an unfinished run left is kept as a checkpoint. It never fails the job and posts nothing.
+      - name: Checkpoint unfinished work
+        if: always() && steps.agent.outcome != 'skipped'
+        continue-on-error: true
+        run: node factory/cli.mjs checkpoint --wake "$WAKE" --result out/result.json --out out/checkpoint --ended "$AGENT_OUTCOME"
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
-          path: out/
+          path: |
+            out/
+            !out/checkpoint/
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-${{ matrix.wake.agent }}-checkpoint
+          path: out/checkpoint/
+          retention-days: 30
+          if-no-files-found: ignore
       # Only written when a run fails or a tool is denied. It can quote issue text and tool output,
       # and this repository is public, so it is kept apart from the result and only briefly.
       - uses: actions/upload-artifact@v4
@@ -167,6 +232,7 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
+      actions: read        # read-only: download a preserved checkpoint's artifact for resume (#91)
     concurrency:
       group: factory-agent-${{ matrix.wake.subject.type }}-${{ matrix.wake.subject.number || matrix.wake.subject.headSha || 'none' }}-${{ matrix.wake.subject.area || 'all' }}-${{ matrix.wake.agent }}
       cancel-in-progress: false
@@ -336,12 +402,54 @@ jobs:
           CLEAN_OUTCOME: ${{ steps.clean.outcome }}
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
-        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
+        env:
+          # Strict (-Require) for the Windows-lane agents that build or run the game (LORE_STRICT_AGENTS in
+          # factory/lib/routes.mjs; tests/lore-sync.test.mjs fails if this list and that one differ). A missing
+          # workspace fails the job here, before "Run agent", so no model call is made (#178).
+          SUBJECT_TYPE: ${{ matrix.wake.subject.type }}
+          SUBJECT_NUMBER: ${{ matrix.wake.subject.number }}
+          LORE_REQUIRE: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel","test-engineer","cpp-implementer","build-doctor","review-fixer"]'), matrix.wake.agent) }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A hashtable splats as a named switch; an array would pass '-Require' as a positional string (the Path).
+          $lore = @{}
+          if ($env:LORE_REQUIRE -eq 'true') { $lore['Require'] = $true }
+          # An issue wake checks out the default branch, but the work branch's manifest names the revision its assets are at
+          # (#188). When factory/issue-N exists, sync to ITS manifest. The number comes from the wake via env, never inline.
+          if ($env:SUBJECT_TYPE -eq 'issue' -and $env:SUBJECT_NUMBER -match '^[0-9]+$') {
+            $branchManifest = Join-Path $env:RUNNER_TEMP 'branch-lore-manifest.json'
+            Remove-Item -LiteralPath $branchManifest -Force -ErrorAction SilentlyContinue
+            git show "refs/remotes/origin/factory/issue-$($env:SUBJECT_NUMBER):lore-manifest.json" 2>$null | Set-Content -LiteralPath $branchManifest -Encoding utf8
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $branchManifest) -and (Get-Item -LiteralPath $branchManifest).Length -gt 0) { $lore['Manifest'] = $branchManifest }
+          }
+          & "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore
+          exit $LASTEXITCODE
+      # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, not this checkout (see the hosted
+      # job). Best effort: a failure means the run starts fresh, and the job goes on.
+      - name: Resolve a checkpoint to resume (trusted code)
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $trusted = Join-Path $env:RUNNER_TEMP 'trusted'
+          Remove-Item -LiteralPath $trusted -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $trusted | Out-Null
+          $tar = Join-Path $env:RUNNER_TEMP 'trusted-factory.tar'
+          git archive --format=tar -o $tar "refs/remotes/origin/$env:DEFAULT_BRANCH" factory
+          if ($LASTEXITCODE -ne 0) { throw 'git archive of the default branch failed' }
+          tar -x -f $tar -C $trusted
+          if ($LASTEXITCODE -ne 0) { throw 'extracting the default branch factory failed' }
+          node (Join-Path $trusted 'factory/cli.mjs') checkpoint-resolve --wake "$env:WAKE" --out out
+          if ($LASTEXITCODE -ne 0) { throw 'checkpoint-resolve failed' }
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ github.token }}
       - name: Mark start
         id: start
         run: |
           "at=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_OUTPUT
       - name: Run agent (read-only token)
+        id: agent
         run: node factory/cli.mjs run --wake "$env:WAKE" --out out/result.json --max-turns 150
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
@@ -362,12 +470,29 @@ jobs:
         run: pwsh -NoProfile -File scripts/lore/collect-assets.ps1 -Since "$env:START" -Out out/assets
         env:
           START: ${{ steps.start.outputs.at }}
+      # Best effort (#91, part 2a): what an unfinished run left is kept as a checkpoint. It never fails the job and posts nothing.
+      - name: Checkpoint unfinished work
+        if: always() && steps.agent.outcome != 'skipped'
+        continue-on-error: true
+        run: node factory/cli.mjs checkpoint --wake "$env:WAKE" --result out/result.json --out out/checkpoint --ended "$env:AGENT_OUTCOME"
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: factory-${{ matrix.wake.agent }}
-          path: out/
+          path: |
+            out/
+            !out/checkpoint/
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-${{ matrix.wake.agent }}-checkpoint
+          path: out/checkpoint/
+          retention-days: 30
+          if-no-files-found: ignore
       # Only written when a run fails or a tool is denied. It can quote issue text and tool output,
       # and this repository is public, so it is kept apart from the result and only briefly.
       - uses: actions/upload-artifact@v4
@@ -390,6 +515,9 @@ jobs:
   republish:
     if: github.event_name == 'workflow_dispatch' && inputs.republish_run != ''
     runs-on: ubuntu-latest
+    # A republish is a few GitHub writes; the claim on the start comment goes stale after 30 minutes (factory/lib/republish.mjs),
+    # so a run that hangs past this cap is one a later republish can take over.
+    timeout-minutes: 15
     permissions:
       actions: read         # download the preserved artifact of the run being republished
       contents: write        # fallback token only
@@ -435,12 +563,15 @@ jobs:
         env:
           RUN: ${{ inputs.republish_run }}
           AGENT: ${{ inputs.agent }}
+          RESUME: ${{ inputs.republish_resume }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           # Read by the CLI as a plain switch. Off unless a maintainer sets it after granting the App `workflows`.
           FACTORY_CAN_WRITE_WORKFLOWS: ${{ vars.FACTORY_CAN_WRITE_WORKFLOWS }}
         run: |
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out
+          resume_args=()
+          if [ "$RESUME" = "true" ]; then resume_args=(--resume); fi
+          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out "${resume_args[@]}"
 
   # The ready ping, after every apply. It is its own job so one group can serialize it per PR: the
   # group has no agent in its key, so two reviewers that finish together run one at a time, and the
@@ -482,6 +613,39 @@ jobs:
         run: node factory/cli.mjs ready --wake "$WAKE"
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+
+  # Decomposition (#92): an approved plan with work packages creates its sub-issues here. Apply lane only:
+  # default-branch code, the factory App token, no agent. The CLI makes the writes; no model output is run.
+  decompose:
+    needs: route
+    if: needs.route.outputs.decompose != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: factory-decompose-issue-${{ needs.route.outputs.decompose }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted code only, never the PR head
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Create and link sub-issues
+        run: node factory/cli.mjs decompose --issue "$ISSUE"
+        env:
+          ISSUE: ${{ needs.route.outputs.decompose }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
   apply:
@@ -548,6 +712,25 @@ jobs:
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           BASE: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+      # The agent's checkpoint (#91), if its job kept one. Best effort: a missing artifact is the normal case.
+      - id: checkpoint-download
+        name: Download the checkpoint
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-${{ matrix.wake.agent }}-checkpoint
+          path: out/checkpoint
+      # Posts the bot's pointer comment for the kept checkpoint and supersedes older pointers (#91, part 2b-i).
+      # It never fails the job: a checkpoint that is not offered for resume only costs the next run a fresh start.
+      - id: checkpoint-pointer
+        name: Post the checkpoint pointer
+        if: always() && hashFiles('out/checkpoint/manifest.json') != ''
+        continue-on-error: true
+        run: node factory/cli.mjs checkpoint-pointer --wake "$WAKE" --out out/checkpoint
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
       # Always last: decides the run's outcome (a missing result, a failed push or apply included) and publishes it.
       # It never fails the job. The step outcomes are facts it reads, not guesses.

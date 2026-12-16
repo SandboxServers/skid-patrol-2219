@@ -320,6 +320,18 @@ test('a write that another writer overtakes is retried from a fresh read, and no
   for (const k of [itemKey(nit()), itemKey(other), itemKey(mine)]) assert.ok(keys.includes(k), `missing ${k}`);
 });
 
+test('a write overtaken within the same second is still retried (updated_at is only one-second granular)', async () => {
+  const gh = fakeGh();
+  await recordNits(gh, [nit({ pr: 4 })], { now: '2026-12-15T00:00:00Z' });
+  const other = nit({ path: 'docs/same.md', rule: 'rules', text: 'Same second.', pr: 9 });
+  // The other writer's edit lands with the same updated_at the reader saw: only the body shows the change.
+  gh.beforeNextGet = (it) => { it.body = renderNits(mergeNits(readNits(it.body), [other], '2026-12-15T00:00:01Z')).body; };
+  const mine = nit({ path: 'docs/mine.md', rule: 'rules', text: 'Mine too.', pr: 10 });
+  const r = await recordNits(gh, [mine], { now: '2026-12-15T00:00:02Z' });
+  const keys = readNits(gh.issues.get(r.number).body).items.map((i) => i.key);
+  for (const k of [itemKey(nit()), itemKey(other), itemKey(mine)]) assert.ok(keys.includes(k), `missing ${k}`);
+});
+
 test('a write that never verifies gives up after three attempts instead of reporting success', async () => {
   const gh = fakeGh();
   await recordNits(gh, [nit({ pr: 4 })], { now: '2026-12-15T00:00:00Z' });
@@ -337,6 +349,19 @@ test('settleNits ticks only the keys a merged sweep fixed', async () => {
   const items = readNits(gh.issues.get(r.number).body).items;
   assert.equal(items.find((i) => i.key === itemKey(a)).checked, true);
   assert.equal(items.find((i) => i.key === itemKey(b)).checked, false);
+});
+
+test('settleNits retries when another writer overtakes it within the same second', async () => {
+  const gh = fakeGh();
+  const a = nit({ pr: 1 });
+  const b = nit({ path: 'docs/x.md', rule: 'rules', text: 'Second.', pr: 1 });
+  const r = await recordNits(gh, [a, b], { now: '2026-12-15T00:00:00Z' });
+  const late = nit({ path: 'docs/late.md', rule: 'rules', text: 'Arrived mid-settle.', pr: 5 });
+  gh.beforeNextGet = (it) => { it.body = renderNits(mergeNits(readNits(it.body), [late], '2026-12-15T00:00:01Z')).body; };
+  await settleNits(gh, [itemKey(a)], 42);
+  const items = readNits(gh.issues.get(r.number).body).items;
+  assert.equal(items.find((i) => i.key === itemKey(a)).checked, true);
+  assert.ok(items.some((i) => i.key === itemKey(late)), 'the overtaking writer item survives');
 });
 
 test('settleNits does nothing when there is no nits issue', async () => {
@@ -451,4 +476,38 @@ test('the bulk-fix nits issue never wakes triage when the factory opens it', () 
   assert.deepEqual(r.wake, []);
   assert.match(r.ignore, /nits issue/);
   assert.equal(route('issues', { action: 'opened', sender: { login: 'skid-patrol-factory[bot]', type: 'Bot' }, issue: { ...issue, labels: [] } }, { env }).wake[0].agent, 'triage');
+});
+
+// ---- the nits issue is created by one writer only (#105) ----------------------------------
+
+test('nits create race: a second writer that also POSTed closes its own issue and merges into the older one', async () => {
+  const gh = fakeGh();
+  const real = gh.req.bind(gh);
+  gh.req = async (method, path, body) => {
+    if (method === 'PATCH' && body?.state === 'closed') {
+      gh.writes.push([method, path]);
+      const n = Number(/(\d+)$/.exec(path)[1]);
+      gh.issues.get(n).state = 'closed';
+      return { ...gh.issues.get(n) };
+    }
+    if (method === 'POST' && path === '/repos/{repo}/issues' && !gh.raced) {
+      // The other writer's POST lands while ours is in flight: its issue is older (#3) and ours is #7.
+      gh.raced = true;
+      const made = await real(method, path, body);
+      gh.issues.get(made.number).created_at = '2026-12-15T00:00:02Z';
+      gh.issues.set(3, { number: 3, title: NITS_TITLE, body: renderNits(mergeNits({ v: 1, dropped: 0, items: [] }, [nit({ text: 'The older writer item.' })])).body, labels: [{ name: LABELS.nits }], state: 'open', created_at: '2026-12-15T00:00:01Z', updated_at: '2026-12-15T00:00:01Z' });
+      // The fake lists in insertion order; GitHub lists sort=created, so put #3 first.
+      const ordered = [...gh.issues].sort((x, y) => x[0] - y[0]);
+      gh.issues.clear();
+      for (const [n, it] of ordered) gh.issues.set(n, it);
+      return made;
+    }
+    return real(method, path, body);
+  };
+  await recordNits(gh, [nit({ text: 'Our item.' })], { now: '2026-12-15T00:00:03Z' });
+  const open = [...gh.issues.values()].filter((i) => i.state === 'open');
+  assert.deepEqual(open.map((i) => i.number), [3], 'exactly one open nits issue, the oldest');
+  assert.equal(gh.issues.get(7).state, 'closed', 'our own duplicate is closed');
+  const texts = readNits(gh.issues.get(3).body).items.map((i) => i.text).sort();
+  assert.deepEqual(texts, ['Our item.', 'The older writer item.'], 'both items end up on the surviving issue');
 });

@@ -24,3 +24,9 @@ As a player, I chase a Choir courier toward a floodgate, read the gate marker, c
 - It all runs with no dialogue.
 
 **Out of scope:** dialogue, the false sign (issue 7), more enemies, target selection.
+
+**Playtest step P5: restart soak** (packaged build, not the editor)
+1. Before the first retry, copy the `ListTimers()` log.
+2. Restart the same intercept twenty times in a row, with the retry input.
+3. After the twentieth restart, copy the `ListTimers()` log again.
+4. The two logs must list the same active timers. Also check that no leftover actors or objective markers from earlier runs are on the course.

@@ -12,6 +12,9 @@
 #include "SkidCourierRoute.h"
 #include "SkidGateMarker.h"
 #include "Capture/SkidCaptureSubsystem.h"
+#include "SkidStoryRows.h"
+#include "SkidStoryStore.h"
+#include "Engine/DataTable.h"
 #include "Engine/PlayerStartPIE.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerStart.h"
@@ -56,6 +59,11 @@ void ASkidPatrolGameMode::StartPlay()
 		if (!StartIntercept(Route))
 		{
 			UE_LOG(LogSkidGameMode, Error, TEXT("CourierRoute is set but the intercept did not start. Check the route asset."));
+		}
+		else if (!StartMissionScenes())
+		{
+			// The run still plays without its briefing; the error says why no scene began.
+			UE_LOG(LogSkidGameMode, Error, TEXT("Mission scenes did not start for %s. The run plays without its briefing."), *MissionRow.ToString());
 		}
 	}
 	else
@@ -102,8 +110,15 @@ bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
 	if (InterceptRun)
 	{
 		InterceptRun->UnbindFromSkid();
+		InterceptRun->DestroyFalseSign();
 	}
 	InterceptRun = NewRun;
+	bRunEndHandled = false;
+	// A scene still on screen keeps holding the new run: its end releases whatever run is current.
+	if (IsSceneActive())
+	{
+		NewRun->SetHeld(true);
+	}
 
 	if (Practice)
 	{
@@ -128,6 +143,153 @@ bool ASkidPatrolGameMode::StartIntercept(USkidCourierRoute* Route)
 USkidInterceptRun* ASkidPatrolGameMode::GetInterceptRun() const
 {
 	return InterceptRun.Get();
+}
+
+USkidSceneFlow* ASkidPatrolGameMode::EnsureSceneFlow()
+{
+	if (!SceneFlow)
+	{
+		SceneFlow = NewObject<USkidSceneFlow>(this);
+		SceneFlow->OnSceneEnded.AddUObject(this, &ASkidPatrolGameMode::HandleSceneEnded);
+	}
+	return SceneFlow;
+}
+
+bool ASkidPatrolGameMode::StartMissionScenes()
+{
+	if (!InterceptRun)
+	{
+		return false;
+	}
+	if (!StoryStore)
+	{
+		StoryStore = NewObject<USkidStoryStore>(this);
+	}
+	if (!StoryStore->IsAvailable())
+	{
+		StoryStore->LoadDefault();
+	}
+	if (!StoryStore->IsAvailable() || !StoryStore->GetMissions())
+	{
+		UE_LOG(LogSkidGameMode, Error, TEXT("Story data is unavailable: %s"), *StoryStore->GetLastError());
+		return false;
+	}
+
+	const FSkidMissionRow* Row = StoryStore->GetMissions()->FindRow<FSkidMissionRow>(MissionRow, TEXT("StartMissionScenes"));
+	if (!Row)
+	{
+		UE_LOG(LogSkidGameMode, Error, TEXT("No mission row named %s in the story missions table."), *MissionRow.ToString());
+		return false;
+	}
+
+	USkidSceneFlow* Flow = EnsureSceneFlow();
+	Flow->SetScenes(Row->PreScene, Row->PostScene);
+	return BeginSceneFor(ESkidScenePhase::Pre);
+}
+
+bool ASkidPatrolGameMode::BeginSceneFor(ESkidScenePhase Phase)
+{
+	USkidSceneFlow* Flow = SceneFlow.Get();
+	if (!Flow || !InterceptRun || !StoryStore || !StoryStore->IsAvailable())
+	{
+		return false;
+	}
+	if (Phase == ESkidScenePhase::Pre && Flow->HasSeenPre())
+	{
+		return false;
+	}
+
+	// Copy the lines first: the store's rows are only valid until the next load.
+	SceneLines.Reset();
+	const bool bMature = USkidPatrolSettings::Get().bMatureContent;
+	for (const FSkidDialogueRow* Row : StoryStore->LinesForScene(Flow->GetSceneName(Phase), bMature))
+	{
+		SceneLines.Add({Row->Speaker, Row->Line, Row->Mood});
+	}
+
+	UE_LOG(LogSkidGameMode, Log, TEXT("Scene %s: %d lines (mature %s)"), *Flow->GetSceneName(Phase).ToString(), SceneLines.Num(), bMature ? TEXT("on") : TEXT("off"));
+
+	// The hold goes on before the scene begins: an empty scene ends inside BeginScene, and its end releases the hold.
+	InterceptRun->SetHeld(true);
+	if (!Flow->BeginScene(Phase, SceneLines.Num()))
+	{
+		InterceptRun->SetHeld(false);
+		SceneLines.Reset();
+		return false;
+	}
+	return true;
+}
+
+void ASkidPatrolGameMode::HandleSceneEnded(ESkidScenePhase /*Phase*/)
+{
+	if (InterceptRun)
+	{
+		InterceptRun->SetHeld(false);
+	}
+	SceneLines.Reset();
+}
+
+void ASkidPatrolGameMode::NotifyRunEnded()
+{
+	if (!InterceptRun || bRunEndHandled || InterceptRun->GetState() == ESkidInterceptState::Running)
+	{
+		return;
+	}
+	bRunEndHandled = true;
+	// A loss starts no post-scene: the results show clean, with the cause and the retry key.
+	if (InterceptRun->GetState() == ESkidInterceptState::Won)
+	{
+		BeginSceneFor(ESkidScenePhase::Post);
+	}
+}
+
+bool ASkidPatrolGameMode::NotifyRetry()
+{
+	if (!InterceptRun || !InterceptRun->CanRetryNow())
+	{
+		return false;
+	}
+	// The scene in progress ends through the flow's one end path, which releases the hold, before the run restarts.
+	if (SceneFlow)
+	{
+		SceneFlow->Cancel();
+	}
+	bRunEndHandled = false;
+	InterceptRun->RequestRestart(true);
+	return true;
+}
+
+bool ASkidPatrolGameMode::AdvanceScene()
+{
+	return SceneFlow && SceneFlow->Advance();
+}
+
+bool ASkidPatrolGameMode::SkipScene()
+{
+	return SceneFlow && SceneFlow->Skip();
+}
+
+bool ASkidPatrolGameMode::IsSceneActive() const
+{
+	return SceneFlow && SceneFlow->IsActive();
+}
+
+bool ASkidPatrolGameMode::GetSceneLine(FName& OutSpeaker, FText& OutLine, int32& OutIndex, int32& OutCount) const
+{
+	if (!IsSceneActive())
+	{
+		return false;
+	}
+	const int32 Index = SceneFlow->GetLineIndex();
+	if (!SceneLines.IsValidIndex(Index))
+	{
+		return false;
+	}
+	OutSpeaker = SceneLines[Index].Speaker;
+	OutLine = SceneLines[Index].Line;
+	OutIndex = Index;
+	OutCount = SceneLines.Num();
+	return true;
 }
 
 void ASkidPatrolGameMode::SpawnPracticeDroneIfMissing()

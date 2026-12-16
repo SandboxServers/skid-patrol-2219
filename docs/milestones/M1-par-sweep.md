@@ -4,7 +4,7 @@ Issue #106 (follow-up to #98 and #100). Credit: this is measurement of the inter
 
 ## Provenance
 
-- Sim commit: `34edd65deaaafc0fa72df4d290f24b0a86fc3d1a`
+- Sim commit: `89796589b68033754290c6584438a8c8dd4986e3`
 - Sim: `FSkidInterceptSim`, fixed step 1/120 s. Frame rate only groups whole steps.
 - Late starts (provisional): 0, 1, 2, 4 s. The pilot holds still until the late start has passed; the run clock starts on the first fixed step.
 - Control error (provisional): steering up to 0.10 rad and thrust up to 10 % per fixed step, uniform, drawn on every step.
@@ -19,7 +19,7 @@ Issue #106 (follow-up to #98 and #100). Credit: this is measurement of the inter
 | Route | Stored ParSeconds | Measured par (ceil of clean clear) | Present |
 |---|---|---|---|
 | synthetic (MakeSyntheticRoute) | 50 | 50 | yes |
-| DA_E1M01_CourierRoute (authored) | 0 | 0 | no |
+| DA_E1M01_CourierRoute (authored) | 50 | 50 | yes |
 
 ## Route: synthetic (MakeSyntheticRoute)
 
@@ -142,37 +142,147 @@ Issue #106 (follow-up to #98 and #100). Credit: this is measurement of the inter
 
 ## Route: DA_E1M01_CourierRoute (authored)
 
-The authored asset is not in this workspace, so no authored-route numbers exist. Nothing was substituted from the synthetic route.
+### Findings
+
+- Clean service lane, no late start, 60 fps, no error: stops at 49.792 s. Inside 45 to 55 s: yes. Under 54 s: yes.
+- Range entry and first shot, no late start and no error: service lane in range at 10.19 s, first shot at 47.51 s; main channel in range at 47.99 s, first shot at 47.99 s.
+- Stored ParSeconds 50 s against measured par 50 s: within 2 s: yes.
+- A 90 s clear at full hull, against the stored par, grades A. Misses S: yes.
+- Main channel (50.275 s) clears later than the service lane (49.792 s): yes.
+- Frame-rate agreement without error: 36 of 36 checks agree within one fixed step (0.0083 s).
+- Control error replay: 7200 of 7200 per-run comparisons across frame rates match the trace of the reference rate. Distinct error traces per cell: up to 200 of 200 seeds.
+- Cells with a median outside 45 to 55 s (no error, winning cells): 8 of 28.
+
+### Table A: no control error
+
+| Lane | Late start (s) | FPS | Wins | Win % | Min (s) | Median (s) | P95 (s) | Max (s) | Lost: escaped | Lost: not ended | Median in 45-55 s | Median grade |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Main channel | 0 | 30 | 1/1 | 100.0 | 50.275 | 50.275 | 50.275 | 50.275 | 0 | 0 | inside | S |
+| Main channel | 0 | 60 | 1/1 | 100.0 | 50.275 | 50.275 | 50.275 | 50.275 | 0 | 0 | inside | S |
+| Main channel | 0 | 120 | 1/1 | 100.0 | 50.275 | 50.275 | 50.275 | 50.275 | 0 | 0 | inside | S |
+| Main channel | 0 | 144 | 1/1 | 100.0 | 50.275 | 50.275 | 50.275 | 50.275 | 0 | 0 | inside | S |
+| Main channel | 1 | 30 | 1/1 | 100.0 | 59.667 | 59.667 | 59.667 | 59.667 | 0 | 0 | OUTSIDE | S |
+| Main channel | 1 | 60 | 1/1 | 100.0 | 59.667 | 59.667 | 59.667 | 59.667 | 0 | 0 | OUTSIDE | S |
+| Main channel | 1 | 120 | 1/1 | 100.0 | 59.667 | 59.667 | 59.667 | 59.667 | 0 | 0 | OUTSIDE | S |
+| Main channel | 1 | 144 | 1/1 | 100.0 | 59.667 | 59.667 | 59.667 | 59.667 | 0 | 0 | OUTSIDE | S |
+| Main channel | 2 | 30 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 2 | 60 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 2 | 120 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 2 | 144 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 4 | 30 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 4 | 60 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 4 | 120 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Main channel | 4 | 144 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (clean) | 0 | 30 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 0 | 60 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 0 | 120 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 0 | 144 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 30 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 60 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 120 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 144 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 30 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 60 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 120 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 144 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 30 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 60 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 120 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 144 | 1/1 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (botched, context) | 0 | 30 | 1/1 | 100.0 | 62.908 | 62.908 | 62.908 | 62.908 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 0 | 60 | 1/1 | 100.0 | 62.908 | 62.908 | 62.908 | 62.908 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 0 | 120 | 1/1 | 100.0 | 62.908 | 62.908 | 62.908 | 62.908 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 0 | 144 | 1/1 | 100.0 | 62.908 | 62.908 | 62.908 | 62.908 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 1 | 30 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 1 | 60 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 1 | 120 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 1 | 144 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 30 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 60 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 120 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 144 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 30 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 60 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 120 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 144 | 0/1 | 0.0 | - | - | - | - | 1 | 0 | - | Failed |
+
+### Table B: with control error
+
+| Lane | Late start (s) | FPS | Wins | Win % | Min (s) | Median (s) | P95 (s) | Max (s) | Lost: escaped | Lost: not ended | Median in 45-55 s | Median grade |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Main channel | 0 | 30 | 200/200 | 100.0 | 50.292 | 50.308 | 50.317 | 50.317 | 0 | 0 | inside | S |
+| Main channel | 0 | 60 | 200/200 | 100.0 | 50.292 | 50.308 | 50.317 | 50.317 | 0 | 0 | inside | S |
+| Main channel | 0 | 120 | 200/200 | 100.0 | 50.292 | 50.308 | 50.317 | 50.317 | 0 | 0 | inside | S |
+| Main channel | 0 | 144 | 200/200 | 100.0 | 50.292 | 50.308 | 50.317 | 50.317 | 0 | 0 | inside | S |
+| Main channel | 1 | 30 | 200/200 | 100.0 | 59.667 | 59.858 | 60.008 | 60.158 | 0 | 0 | OUTSIDE | S |
+| Main channel | 1 | 60 | 200/200 | 100.0 | 59.667 | 59.858 | 60.008 | 60.158 | 0 | 0 | OUTSIDE | S |
+| Main channel | 1 | 120 | 200/200 | 100.0 | 59.667 | 59.858 | 60.008 | 60.158 | 0 | 0 | OUTSIDE | S |
+| Main channel | 1 | 144 | 200/200 | 100.0 | 59.667 | 59.858 | 60.008 | 60.158 | 0 | 0 | OUTSIDE | S |
+| Main channel | 2 | 30 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 2 | 60 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 2 | 120 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 2 | 144 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 4 | 30 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 4 | 60 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 4 | 120 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Main channel | 4 | 144 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (clean) | 0 | 30 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 0 | 60 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 0 | 120 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 0 | 144 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 30 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 60 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 120 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 1 | 144 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 30 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 60 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 120 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 2 | 144 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 30 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 60 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 120 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (clean) | 4 | 144 | 200/200 | 100.0 | 49.792 | 49.792 | 49.792 | 49.792 | 0 | 0 | inside | S |
+| Service lane (botched, context) | 0 | 30 | 200/200 | 100.0 | 62.992 | 63.192 | 63.317 | 63.425 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 0 | 60 | 200/200 | 100.0 | 62.992 | 63.192 | 63.317 | 63.425 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 0 | 120 | 200/200 | 100.0 | 62.992 | 63.192 | 63.317 | 63.425 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 0 | 144 | 200/200 | 100.0 | 62.992 | 63.192 | 63.317 | 63.425 | 0 | 0 | OUTSIDE | S |
+| Service lane (botched, context) | 1 | 30 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 1 | 60 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 1 | 120 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 1 | 144 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 30 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 60 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 120 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 2 | 144 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 30 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 60 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 120 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
+| Service lane (botched, context) | 4 | 144 | 0/200 | 0.0 | - | - | - | - | 200 | 0 | - | Failed |
 
 
 ## Reading the results
 
 This section is hand-written. It sits below the generated tables above. `ParSweepFull` overwrites the generated part of the file, so after any re-run this section must be re-added by hand and its numbers checked against the new tables.
 
-**Clean service lane is inert to late start and control error.** The clean service lane stops at 49.792 s in every cell: four late starts, four frame rates and all 200 error seeds. The cause is range entry. The pilot is in weapon range from 7.38 s, but the lane gate only opens on the straight, where the first shot lands at 47.51 s. From then on the 20 shots at fire cadence set the stop, so a late start of up to 4 s and a 10 % per-step control error do not move it. This is a property of the synthetic route and the sim's pilot, not evidence that the real pilot is insensitive. The sweep cannot show whether a human pilot's errors matter on this lane until the sim models earlier or later gate opening.
+**Authored route measured.** `DA_E1M01_CourierRoute` is in the workspace and the sweep ran on it (presence "yes"). Stored ParSeconds is 50 and measured par is 50 (ceil of 49.792 s): within 2 s. The value 50 happens to equal the synthetic route's, but it was measured on the authored asset, not copied. The route keeps every provisional default (cruise 2000 cm/s, start lead 8000 cm, final straight 35000 cm, lane half-width 1500 cm, flip share 0.55, flip warning 1.5 s, sign offset 1800 cm, botched stall 6.5 s).
 
-**Main channel is sensitive to late start.** The main channel is in range at 48.83 s, equal to its first shot. The main channel's clean clear takes 55.867 s at 0 s late and 63.350 s at 1 s late, and the courier escapes at 2 s and 4 s late in every run, with and without error. The 0 s late clean clear is 0.87 s outside the 45–55 s intent. With error, the 0 s late median is 56.050 s and the 1 s late median is 63.525 s, both outside the band.
+**Clean service lane hits the intent.** 49.792 s at 60 fps, no late start, no error: inside 45 to 55 s and under 54 s. It is identical in every cell (four late starts, four frame rates, 200 error seeds). As on the synthetic route, the cause is that the lane gate opens on the straight (first shot at 47.51 s), so the stop time is set by fire cadence from there. Whether that gate timing is right is the sim question in follow-up 1, which is not tuned here.
 
-**Escapes at 2 s and 4 s are the main concern.** Zero wins from 200 seeds at each of those cells means the pilot cannot reach the main channel courier in time when starting late, whatever the control error. The sim does not establish the mechanism. Follow-up 2 asks for it.
+**Main channel clears later than the service lane, and inside the band at 0 s late.** 50.275 s against 49.792 s (no error), median 50.308 s with error. The synthetic route's main channel missed the band at 55.867 s; the authored one does not. The margin is small (0.48 s) because the main channel pilot enters range at 47.99 s, 0.48 s after the straight opens; the main-channel lane's offset from the courier line (158 m) is what moves it. At 1 s late the main channel clears at 59.667 s (median 59.858 s with error), OUTSIDE the band, and at 2 s and 4 s late the courier escapes in every run (0 of 200 seeds), with and without error. These two are misses against the intent and are not hidden by widening the band.
 
-**Botched service lane (context only).** A botched service-lane run takes 62.933 s at 0 s late, outside the band by design. It is shown for context and is not a target. It also escapes at 1, 2 and 4 s late.
+**Botched service lane (context only).** 62.908 s at 0 s late (outside the band by design, and later than both clean routes). It escapes at 1, 2 and 4 s late.
 
-**Main channel clears later than the service lane.** The main channel clears about 6 s later than the clean service lane (55.867 s against 49.792 s). This answers the open question in #100: yes, the main channel is the slower route.
+**Courier lane separation and false sign.** The courier line runs 35 m from the service lane and more than 58 m from the main channel before the final straight (the 30 m provisional minimum). The false sign stands 18 m to the left of the fork, 17 m from the service lane centre, outside the 15 m half-width. The flip leaves 0.45 of the 300 m approach (135 m) before the fork, which is above 1.5 s at any speed up to 90 m/s.
 
-**Winning no-error cells outside the band.** 12 of the 28 winning no-error cells have a median outside 45–55 s. Those are the main channel at 0 and 1 s late (8 cells) and the botched service lane at 0 s late (4 cells). The clean service lane is inside in all 16 of its winning cells.
+**Frame-rate and replay checks.** Without error, 36 of 36 frame-rate checks agree within one fixed step (0.0083 s). With error, 7200 of 7200 per-run trace comparisons across frame rates match the reference rate. Both are repeated on the authored route.
 
-**Authored route not measured.** `DA_E1M01_CourierRoute` is absent from this workspace, so the sweep has no authored-route numbers. Nothing was substituted from the synthetic route. Re-run `ParSweepFull` once the Lore asset lands; the report regenerates itself.
-
-**Losses.** Every loss is an escape. The sim has no enemy fire, so no run can lose by the player being destroyed; that column is zero by construction, not by observation.
-
-**Frame-rate and replay checks.** Without error, 36 of 36 frame-rate checks agree within one fixed step (0.0083 s). With error, 7200 of 7200 per-run trace comparisons across frame rates match the reference rate.
+**Losses.** Every loss is an escape. The sim has no enemy fire, so no run can lose by the player being destroyed; that column is zero by construction.
 
 ## Follow-ups
 
-Proposed, not yet filed. The factory agents cannot create issues, so these need filing by a human or a later factory run; the links below are placeholders until then.
+Proposed, not yet filed. The factory agents cannot create issues, so these need filing by a human or a later factory run.
 
-1. **Clean service lane is insensitive to late start and control error** (range entry at 7.38 s, gate opens on the straight at 47.51 s). Owner decision: is the sim's gate timing right? Issue link: _to be filed_.
-2. **Main channel escapes at 2 s and 4 s late, with and without error** (0 of 200 seeds). Miss against the 45–55 s intent. Issue link: _to be filed_.
-3. **Main channel clean clear at 55.867 s (0 s late) and 56.050 s median with error** — outside 45–55 s by 0.87 s and 1.05 s. Miss against the intent; owner decision whether to tune the route or widen the band. Issue link: _to be filed_.
-4. **Integrated E1M01 perf capture not measured** — needs the E1M01 map, the authored courier route and an editor MCP session. Gates the 8.0 ms, 16.67 ms and 25 % baseline checks. Issue link: _to be filed_.
-5. **Re-run the sweep on the authored route** once `DA_E1M01_CourierRoute` is in the Lore workspace. Issue link: _to be filed_.
+1. **Clean service lane is insensitive to late start and control error** (gate opens on the straight at 47.51 s). Owner decision: is the sim's gate timing right? Issue link: _to be filed_.
+2. **Main channel escapes at 2 s and 4 s late, and clears at 59.667 s at 1 s late (outside 45 to 55 s).** Miss against the intent on the authored route; sim follow-up, not tuned here. Issue link: _to be filed_.
+3. **Main channel clean clear is only 0.48 s slower than the service lane (50.275 s against 49.792 s).** Inside the band, but the "safe route is slower" gap is thin; the cliff sits just above (about 48.8 s range entry gives about 55.9 s). Owner decision whether to widen the gap. Issue link: _to be filed_.
+4. **Integrated perf scenarios: clean win and destroyed loss** need the capture hook switched on (#86). See `M1-perf.md`. Issue link: _to be filed_.

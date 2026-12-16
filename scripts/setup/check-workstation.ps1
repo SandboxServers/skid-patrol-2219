@@ -98,7 +98,7 @@ if ($lorePlugin -and (Test-Path $lorePlugin)) { Report 'Lore plugin' ok 'LoreSou
 if (Test-Path (Join-Path $root '.lore')) { Report 'Lore workspace' ok 'project folder is a Lore workspace' }
 else { Report 'Lore workspace' warn 'not connected: in the editor, Revision Control > Connect > Lore (docs/factory.md#lore-binary-assets)' }
 if ($env:SKID_LORE_WORKSPACE) { Report 'SKID_LORE_WORKSPACE' ((Test-Path (Join-Path $env:SKID_LORE_WORKSPACE '.lore')) ? 'ok' : 'warn') $env:SKID_LORE_WORKSPACE }
-else { Report 'SKID_LORE_WORKSPACE' warn 'unset: CI builds run without Lore content (fine until binaries exist)' }
+else { Report 'SKID_LORE_WORKSPACE' warn 'unset: runtime CI and release fail at Lore content; other jobs build without it (docs/factory.md#lore-binary-assets)' }
 
 # --- Factory switches ---
 Report 'SKID_FACTORY_EMIT' ($env:SKID_FACTORY_EMIT -eq '1' ? 'ok' : 'warn') ($env:SKID_FACTORY_EMIT -eq '1' ? 'session summaries go to the factory' : 'off: set to 1 to post session summaries (needs the factory App installed)')

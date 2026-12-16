@@ -5,11 +5,15 @@
 //   node factory/cli.mjs run   --agent A --wake JSON   run the agent headless, write result.json
 //   node factory/cli.mjs apply --agent A --wake JSON --result result.json [--dry-run]
 //   node factory/cli.mjs bundle --wake JSON --result result.json --out branch.bundle   (agent job)
+//   node factory/cli.mjs checkpoint --wake JSON --result result.json --out out/checkpoint --ended OUTCOME   (agent job, #91: best effort)
+//   node factory/cli.mjs checkpoint-resolve --wake JSON [--artifacts DIR] [--out out]   (apply job, #91: GET only; writes out/checkpoint-resolution.json)
+//   node factory/cli.mjs checkpoint-pointer --wake JSON [--out out/checkpoint]          (apply job, #91: posts the bot pointer; best effort)
 //   node factory/cli.mjs push   --wake JSON --result result.json --bundle branch.bundle (apply job)
 //   node factory/cli.mjs finalize --out out            record a run's outcome (always runs, last)
 //   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
-//   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
+//   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--resume] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
+//   node factory/cli.mjs decompose --issue N [--dry-run]   create and link the sub-issues of an approved decomposed plan (apply lane)
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs reconcile --mode scan|write [--dir out/reconcile]   find stuck work; write repairs (factory-reconcile.yml)
 //   node factory/cli.mjs labels                        sync factory labels to the repository
@@ -20,39 +24,50 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { candidates } from './lib/escape.mjs';
 import { diagnosesOf } from './lib/fingerprint.mjs';
 import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
-import { validate, stripUnknown } from './lib/validate.mjs';
-import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS } from './lib/effects.mjs';
+import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
-import { findingCounts, judgeFindings } from './lib/policy.mjs';
+import { findingCounts, findingClass, judgeFindings, CLASS_VERSION } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
 import { validateCapture, placeEvidenceComment, parseCriteria } from './lib/verify.mjs';
 import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs';
 
-import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
+import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linkedIssueNumber, note, readThreads, resolveAmendPermissions, openDocsPrs } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
-import { reconcile, renderTracking, scanNote, trackingSignature } from './lib/reconcile.mjs';
-import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
+import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
+import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, pinMarker, parsePin, samePin, resolveContract, supersedesOf } from './lib/contract.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS, INCREMENTAL_REVIEW_ENABLED } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { gatherMergeOnly, ORIGINALITY_TOUCHED } from './lib/merge-only-gh.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
+import { REVIEW_MODES } from './lib/scorecard.mjs';
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
-import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
+import { decompose, blockersOf } from './lib/decompose.mjs';
+import { packageMarkerOf, planIsDecomposed } from './lib/packages.mjs';
+import { wakeRecord, pinsRecord, baseRecord, failureRecord, runEndRecord } from './lib/recorded.mjs';
+import { captureCheckpoint, committedRunMetadata } from './lib/checkpoint-capture.mjs';
+import { gitDeps } from './lib/checkpoint-resolve.mjs';
+import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
+import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
+import { tmpdir } from 'node:os';
+import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
+import { auditDispatch, auditRoundFields, auditSampleOf, compareAudit, parseAuditRate, reviewerEscalation, roundFindings } from './lib/review-round.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
-import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
+import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry, REPUBLISH_STALE_MS, republishState, parseRepublishing, claimedBody, republishEffectTag, resumeRefusal } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -91,7 +106,7 @@ export function dispatchPrNumber(event, payload) {
     return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
   }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'review.audit', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -148,17 +163,29 @@ async function milestoneAt(gh, ref) {
   return typeof id === 'string' && id ? id : null;
 }
 
-/** The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read. */
-async function openDocsPrNumber(gh) {
-  const owner = (process.env.GITHUB_REPOSITORY ?? '').split('/')[0];
-  if (!owner) return undefined;
+/**
+ * The number of the open pull request from factory/docs, null when there is none, undefined when it cannot be read.
+ * Every docs lookup goes through openDocsPrs, so the batch and its checks read the same thing.
+ */
+export async function openDocsPrNumber(gh) {
   try {
-    const open = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${owner}:${DOCS_BRANCH}`);
-    return open[0]?.number ?? null;
+    const [open] = await openDocsPrs(gh);
+    return open?.number ?? null;
   } catch (e) {
-    console.error(`docs pull request not read: ${e.message}`);
+    console.error(`docs pull request not read: ${sanitize(e.message)}`);
     return undefined;
   }
+}
+
+/**
+ * Why the docs batch must not push, or null. A push replaces factory/docs, which is the branch of the open docs
+ * pull request, so it is refused while one is open, and whenever the open pull request cannot be read.
+ */
+export async function docsPushRefusal(gh) {
+  const n = await openDocsPrNumber(gh);
+  if (n === undefined) return `the open ${DOCS_BRANCH} pull request could not be read; not pushing`;
+  if (n !== null) return `pull request #${n} from ${DOCS_BRANCH} is open, so its branch is not replaced; no new docs pull request`;
+  return null;
 }
 
 /** A dry run's `--open-docs-pr`: a number, `none` for no open docs pull request, or undefined (the plan then refuses). */
@@ -227,6 +254,18 @@ function runUrlOf() {
   return process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
 }
 
+/** A pull request's body as GitHub has it now, and the issue it links to (#118). Unreadable means undefined: the closing line is left alone. */
+async function readLivePr(gh, number) {
+  try {
+    const pr = await gh.req('GET', `/repos/{repo}/pulls/${number}`);
+    const issue = linkedIssueNumber(pr.body, pr.head?.ref);
+    return Number.isInteger(issue) ? { body: pr.body ?? '', issue } : undefined;
+  } catch (err) {
+    note(`could not read PR #${number} to check its closing line: ${err.message}`);
+    return undefined;
+  }
+}
+
 // Live reads for a PR's external dependency and its earlier diagnoses. Only factory-signed comments count.
 async function prDependencyContext(gh, number) {
   const issue = await gh.req('GET', `/repos/{repo}/issues/${number}`);
@@ -250,11 +289,11 @@ async function sameFailureComment(gh, issue, sf) {
   await execute(gh, [existing ? { op: 'updateComment', id: existing.id, body } : { op: 'comment', issue, body }]);
 }
 
-async function cmdRoute(a) {
+export async function cmdRoute(a, { gh: given } = {}) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
   const offline = a.offline === true;
-  const gh = offline ? null : client();
+  const gh = offline ? null : (given ?? client());
 
   // An issue comment is never a model call. It is checked for an amendment and answered here, if at all.
   if (event === 'issue_comment') {
@@ -271,7 +310,7 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
-    : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'review.audit', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
   const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
@@ -285,6 +324,9 @@ async function cmdRoute(a) {
   const approvalCtx = approving && gh ? await issueContext(gh, payload.issue.number) : null;
   const spec = approvalCtx ? findSpec(approvalCtx) : undefined;
   const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
+  // A work package from a decomposed plan (#92) is refused while a native blocker is open. Read live, failing closed.
+  const childOfPlan = approvalCtx && packageMarkerOf(approvalCtx.body, approvalCtx.author, factoryBotLogin());
+  const blockers = childOfPlan && gh ? await blockersOf(gh, payload.issue.number) : undefined;
   await closeHooks(gh, event, payload);
   if (gh) await settleSweep(gh, event, payload);
   // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
@@ -299,7 +341,7 @@ async function cmdRoute(a) {
   const mergeOnly = event === 'pull_request' && payload.action === 'synchronize' && gh && payload.pull_request
     ? await gatherMergeOnly(gh, { number: prNumber, pr: payload.pull_request, before: payload.before, after: payload.pull_request.head?.sha, baseSha: payload.pull_request.base?.sha, touchesOriginality: ORIGINALITY_TOUCHED(files) })
     : undefined;
-  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, ...depCtx });
+  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, blockers, ...depCtx });
   // A carried review is written to the new head before anyone is told there is nothing to do. If the write fails,
   // the reviewers run instead: the check fails closed.
   if (decision.carry && gh) {
@@ -312,6 +354,10 @@ async function cmdRoute(a) {
     }
   }
   if (decision.reviewNote) summary(decision.reviewNote);
+  // A new head, a closed PR or a failed CI run: the PR is no longer ready for review until the ready check says so again.
+  if (decision.readyOff && gh) {
+    try { await execute(gh, [readyOffEffect(decision.readyOff.pr)]); } catch (err) { console.error(`could not remove ${LABELS.ready} from #${decision.readyOff.pr}: ${err.message}`); }
+  }
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
   if (decision.clearDependency && gh) {
@@ -338,6 +384,7 @@ async function cmdRoute(a) {
       await execute(gh, [
         { op: 'removeLabel', issue: threadNumber, label: LABELS.specApproved },
         { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+        readyOffEffect(threadNumber),
         { op: 'comment', issue: threadNumber, body: `Factory halted: ${decision.gateViolation}.` },
       ]);
     }
@@ -351,6 +398,7 @@ async function cmdRoute(a) {
     summary(msg);
     if (gh && threadNumber) await execute(gh, [
       { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+      readyOffEffect(threadNumber),
       { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', MAX_FIX_ROUNDS)}` },
     ]);
     setOutput('wake', []);
@@ -358,7 +406,8 @@ async function cmdRoute(a) {
     return;
   }
 
-  if (!decision.wake.length) {
+  // A decomposed approval wakes no agent but still pins the contract (below) and hands the issue to the decompose step.
+  if (!decision.wake.length && !decision.decompose) {
     summary(`No agent woken: ${decision.ignore}`);
     // A refusal a human caused and needs to fix (an approval the factory cannot act on) is said on the thread.
     if (decision.notice && gh && threadNumber) await execute(gh, [{ op: 'comment', issue: threadNumber, body: decision.notice }]);
@@ -390,6 +439,7 @@ async function cmdRoute(a) {
     summary(msg);
     if (gh && threadNumber) await execute(gh, [
       { op: 'addLabels', issue: threadNumber, labels: [LABELS.halted] },
+      readyOffEffect(threadNumber),
       { op: 'comment', issue: threadNumber, body: `${msg}\n${marker(MAX_HOPS, 'factory', round)}` },
     ]);
     setOutput('wake', []);
@@ -398,6 +448,10 @@ async function cmdRoute(a) {
   }
 
   let wake = decision.wake.map((w) => ({ ...w, hop, round, event: `${event}.${payload.action ?? ''}`.replace(/\.$/, '') }));
+  // Re-approval after a block is the retry: the blocker label goes now that the run is dispatched. A run that blocks again sets it again.
+  if (decision.clearBlocker && gh) {
+    try { await execute(gh, [{ op: 'removeLabel', issue: decision.clearBlocker.issue, label: LABELS.blocker }]); } catch (err) { console.error(`could not clear ${LABELS.blocker} on #${decision.clearBlocker.issue}: ${err.message}`); }
+  }
   if (approving && spec?.brief) {
     // Pin what the human approved, amendments included. Later runs on this issue and its PRs verify against this comment.
     const bot = factoryBotLogin();
@@ -411,18 +465,26 @@ async function cmdRoute(a) {
     for (const a of amend.amendments) summary(`Amendment ${a.id} by ${a.author} accepted (REST-list association: ${restAssociation(approvalCtx, a.id)}).`);
     for (const i of amend.ignored) summary(`Amendment ${i.id} by ${i.author} ignored: ${i.reason} (REST-list association: ${i.association ?? restAssociation(approvalCtx, i.id)}).`);
     for (const w of amend.withdrawn) summary(`Amendment ${w.id} by ${w.author} withdrawn.`);
-    const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted });
+    for (const s of amend.effective.superseded) summary(`Comment ${s.target}${s.item ? ` item ${s.item}` : ''} superseded by amendment ${s.by}.`);
+    for (const n of amend.effective.noop) summary(`Amendment ${n.by} listed, no effect: ${n.reason}.`);
+    const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted, superseded: amend.effective.superseded, noop: amend.effective.noop });
+    const pinMark = pinMarker({ brief: spec.brief, plan: spec.plan, amendments: contract.amendments });
     const notes = amend.ignored
       .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, association: i.association, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
       .filter(Boolean);
-    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinBody }, ...notes]);
+    // A re-approval whose hashes the newest pin already records posts no second pin (#149). The notices and the wake do not depend on it.
+    const skip = samePin(latestPinRecord(approvalCtx, { bot })?.pin ?? null, parsePin(pinMark));
+    if (gh) {
+      await postPinOnce(gh, { issue: threadNumber, body: pinBody, marker: pinMark, skip, after: latestPinRecord(approvalCtx, { bot })?.id ?? 0, bot });
+      if (notes.length) await execute(gh, notes);
+    }
     wake = wake.map((w) => ({ ...w, contract }));
   }
   // Say so on the thread now; apply edits this same comment with the outcome. Not for steps that call no model.
   if (gh) {
     const url = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
     for (const w of wake) {
-      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true) continue;
+      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true || w.quiet === true) continue;
       try { w.start = (await gh.req('POST', `/repos/{repo}/issues/${w.subject.number}/comments`, { body: startBody({ ...w, model: w.model ?? ROSTER[w.agent]?.model, effort: w.effort ?? ROSTER[w.agent]?.effort, lane: w.lane ?? ROSTER[w.agent]?.lane }, url) })).id; } catch (e) { console.error(`start comment not posted: ${e.message}`); }
     }
   }
@@ -430,6 +492,20 @@ async function cmdRoute(a) {
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+  setOutput('decompose', decision.decompose ? String(decision.decompose.issue) : '');
+  if (decision.decompose) summary(`Decomposing #${decision.decompose.issue} into ${decision.decompose.count} sub-issues (no agent)`);
+}
+
+/** `decompose --issue N [--dry-run]`: create and link the sub-issues of an approved, decomposed plan (apply lane only). */
+async function cmdDecompose(a) {
+  const issue = Number(a.issue);
+  if (!Number.isInteger(issue) || issue < 1) throw new Error('decompose needs --issue <n>');
+  const dryRun = Boolean(a['dry-run']);
+  const res = await decompose(client(), { issue, dryRun });
+  for (const x of res.actions) summary(`${dryRun ? 'would ' : ''}${x}`);
+  for (const f of res.failures) console.error(`decompose link failed (fell back to text where possible): ${f}`);
+  if (!res.ok) { console.error(`decompose refused on #${issue}: ${res.refused}`); process.exitCode = 1; return; }
+  console.error(`decompose #${issue}: ${res.children.length} work package(s)${dryRun ? ' (dry run, nothing written)' : ''}`);
 }
 
 /** The open items of the bulk-fix issue, for the nit-sweeper's routing; undefined when there is no issue yet. */
@@ -476,6 +552,38 @@ const restAssociation = (ctx, id) => (ctx?.comments ?? []).find((c) => c.id === 
 const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c.author === bot && String(c.body ?? '').includes(amendMarker(kind, id)));
 
 /**
+ * Posts the contract pin, at most once per pinned hash set (#149). `skip` is the pre-check: the newest bot pin already
+ * records these hashes. Two approvals can both pass the pre-check before either post lands, so after posting this
+ * re-reads the thread: among the bot's pins carrying this marker and newer than `after` (the newest pin seen before posting) the lowest comment id stays, and a loser deletes
+ * only its own. A failed delete is logged and leaves the duplicate in place; it does not fail the job.
+ */
+export async function postPinOnce(gh, { issue, body, marker, skip = false, after = 0, bot = factoryBotLogin() }) {
+  if (skip) { summary(`Contract already pinned on #${issue} for these hashes; no second pin posted.`); return null; }
+  const post = { op: 'comment', issue, body };
+  await execute(gh, [post]);
+  const mine = post.result?.id;
+  if (mine === undefined) return null;
+  let fresh;
+  try { fresh = await gh.paged(`/repos/{repo}/issues/${issue}/comments`); }
+  catch (err) { note(`pin on #${issue}: re-read failed, the pin is kept: ${err.message}`); return mine; }
+  const ids = fresh
+    // Only pins newer than the newest one seen before posting count: an older pin for the same hashes (A, then B, then A
+    // again) is history, not a concurrent duplicate, and must not make the new pin delete itself.
+    .filter((c) => c.user?.login === bot && Number(c.id) > Number(after) && String(c.body ?? '').includes(marker))
+    .map((c) => Number(c.id))
+    .sort((a, b) => a - b);
+  if (!ids.length || ids[0] === Number(mine)) return mine;
+  try {
+    await gh.req('DELETE', `/repos/{repo}/issues/comments/${mine}`);
+    summary(`Duplicate contract pin ${mine} on #${issue} deleted; ${ids[0]} stays.`);
+    return ids[0];
+  } catch (err) {
+    note(`duplicate contract pin ${mine} on #${issue} not deleted: ${err.message}`);
+    return mine;
+  }
+}
+
+/**
  * A new `/amend` on an issue. Posts at most one notice: that it is not pinned (the factory keeps working from
  * the pin), or why it was ignored. It wakes no agent and adds no label.
  */
@@ -496,10 +604,13 @@ export async function routeComment(gh, payload, decision) {
   const seen = `REST-list association: ${restAssociation(ctx, amend.commentId)}; payload association: ${payloadAssoc}`;
   if (!accepted && !ign) { summary(`Amendment ${who} is not on the issue; nothing to say (${seen}).`); return; }
   const pin = latestPinRecord(ctx, { bot });
+  // The new comment's own supersedes lines: the stale notice says they take effect only on re-approval.
+  const own = (ctx.comments ?? []).find((c) => c.id === amend.commentId);
+  const supersedes = own ? supersedesOf(own.body).filter((s) => s.target != null) : [];
   const note = amendNotice({
     issue: number, commentId: amend.commentId, pin: pin?.pin ?? null, pinCommentId: pin?.id, pinAt: pin?.at,
     allowed: accepted, reason: ign?.reason, association: ign?.association ?? restAssociation(ctx, amend.commentId),
-    alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId),
+    alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId), supersedes,
   });
   if (note) await execute(gh, [note]);
   const outcome = note ? 'notice posted' : `nothing to post (${accepted ? 'accepted' : ign.reason})`;
@@ -519,12 +630,26 @@ async function issueInfo(gh, number) {
     const events = await gh.paged(`/repos/{repo}/issues/${number}/events`);
     const approval = events.filter((e) => e.event === 'labeled' && e.label?.name === LABELS.specApproved).pop();
     const prs = await gh.paged('/repos/{repo}/pulls?state=open');
+    // The shared eligibility rule (#176) needs what the approval route sees: the labels, the bot's package marker, the
+    // live blockers of a work package, and whether the pinned plan is decomposed. The comments are read only when approved.
+    const bot = factoryBotLogin();
+    const pkg = packageMarkerOf(i.body, i.user?.login, bot);
+    let planDecomposed = false;
+    if (labels.includes(LABELS.specApproved)) {
+      const comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+      const spec = findSpec({ comments: comments.map((c) => ({ id: c.id, author: c.user?.login, authorType: c.user?.type, association: c.author_association, body: c.body ?? '' })) }, { bot });
+      planDecomposed = planIsDecomposed(spec.plan, bot);
+    }
     return {
       open: i.state === 'open',
       halted: labels.includes(LABELS.halted),
       approved: labels.includes(LABELS.specApproved),
       approvedBy: approval ? (classifySender(approval.actor) === 'human' ? 'human' : (approval.actor?.login ?? null)) : null,
       openPr: prs.some((p) => linkedIssueNumber(p.body, p.head?.ref) === number),
+      labels,
+      package: pkg,
+      planDecomposed,
+      blockers: pkg ? await blockersOf(gh, number) : undefined,
     };
   } catch (e) { console.error(`could not read issue #${number}: ${e.message}`); return undefined; }
 }
@@ -606,6 +731,32 @@ export function telemetry({ agent, w, model, effort, started, stdout, outcome, m
 }
 
 /** `gh` may be injected (tests); otherwise the job's own client is used. */
+/**
+ * Resume an implementer from its checkpoint (#91, part 2b-ii): restore the resolver's pick into the checkout, or say why
+ * not. Returns the run.json fields and the restore's context for the prompt. A checkpoint is evidence only: this
+ * publishes nothing, and any failure leaves the checkout as it was, so the run starts fresh.
+ */
+export function resumeImplementer({ resolutionPath, subject, repo }) {
+  const fresh = { resumed_from: null, checkpoint_skipped: [], resume_saved_commits: null, resume: null };
+  if (!existsSync(resolutionPath)) return fresh;
+  let res;
+  try { res = JSON.parse(readFileSync(resolutionPath, 'utf8')); }
+  catch { return { ...fresh, checkpoint_skipped: [{ run: null, step: 'resolve', reason: 'the checkpoint resolution could not be read' }] }; }
+  const skipped = Array.isArray(res.skipped) ? res.skipped.map((s) => ({ run: s.run ?? null, step: String(s.step ?? 'resolve'), reason: String(s.reason ?? '').slice(0, 300) })) : [];
+  if (!res.chosen) return { ...fresh, checkpoint_skipped: skipped };
+  const chosen = chosenFromResolution({ chosen: res.chosen });
+  if (!chosen) return { ...fresh, checkpoint_skipped: [...skipped, { run: res.chosen.run ?? null, step: 'integrity', reason: 'the checkpoint artifact no longer verifies: starting fresh' }] };
+  const r = restoreCheckpoint({ chosen, subject, repo });
+  if (!r.ok) return { ...fresh, checkpoint_skipped: [...skipped, { run: chosen.pointer.runId, step: r.step, reason: String(r.reason).slice(0, 300) }] };
+  return {
+    resumed_from: r.resumed,
+    checkpoint_skipped: skipped,
+    resume_saved_commits: r.saved_commits,
+    // `prior` is the checkpointed run's own account (#91). It goes into the prompt only, never into run.json.
+    resume: { ...r.resumed, saved_commits: r.saved_commits, patch: r.patch, prior: r.prior },
+  };
+}
+
 export async function cmdRun(a, { gh: given } = {}) {
   const started = Date.now();
   const w = parseWake(a);
@@ -625,9 +776,15 @@ export async function cmdRun(a, { gh: given } = {}) {
   // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
   // apply adds what the change touched.
   let work = null;
+  // The review round's fields (review_mode, triggers, changed paths, audit), set once a code-reviewer round is planned.
+  let roundFields = null;
+  // The resume fields (#91): what a checkpoint restore did, or why none happened. Implementers only.
+  let resumeFields = {};
   const record = (outcome, modelCalls, stdout) => {
     const t = { ...telemetry({ agent, w, model, effort, started, stdout, outcome, modelCalls, schemaSha: fileSha(schemaPath) }), queued_s: queued };
     if (work) t.work = work;
+    if (roundFields) Object.assign(t, roundFields);
+    Object.assign(t, resumeFields);
     writeFileSync(join(outDir, 'run.json'), JSON.stringify(t, null, 2));
     summary(`${agent} ${outcome} (hop ${w.hop}, ${model}/${effort}): ${modelCalls} model call(s), ${Math.round(t.wall_ms / 1000)} s, ${t.num_turns ?? 0} turns, est. cost $${t.cost_usd ?? 0}, cache read ${t.usage.cache_read_input_tokens ?? 0} / write ${t.usage.cache_creation_input_tokens ?? 0} tokens`);
   };
@@ -683,6 +840,15 @@ export async function cmdRun(a, { gh: given } = {}) {
   }
   writeFileSync(join(outDir, 'pins.json'), JSON.stringify(pinsRecord(contract), null, 2));
   if (IMPLEMENTERS.includes(agent)) work = { criteria: contract?.brief ? parseCriteria(contract.brief.body ?? '').length : null, review_round: w.round ?? 0 };
+  // Resume (#91): an implementer's validated checkpoint goes back into the checkout before the model runs. `--resume`
+  // names the resolution file; by default it is the one the resolve step wrote beside the run's output.
+  let resume;
+  if (IMPLEMENTERS.includes(agent)) {
+    const r = resumeImplementer({ resolutionPath: String(a.resume ?? join(outDir, 'checkpoint-resolution.json')), subject: w.subject ?? {}, repo: process.cwd() });
+    resume = r.resume ?? undefined;
+    resumeFields = { resumed_from: r.resumed_from, checkpoint_skipped: r.checkpoint_skipped, resume_saved_commits: r.resume_saved_commits };
+    summary(r.resume ? `resumed from checkpoint ${r.resume.run} (${r.resume.action})` : `starting fresh${r.checkpoint_skipped.length ? `: ${r.checkpoint_skipped.map((s) => s.reason).join('; ')}` : ''}`);
+  }
 
   if (agent === 'verify') {
     // Skipped by the route (docs, story, harness or chore-only change; no pinned criteria): no capture, no model.
@@ -727,7 +893,7 @@ export async function cmdRun(a, { gh: given } = {}) {
     if (m.error) return stop(`could not run scripts/unreal/ensure-mcp.ps1: ${m.error.message}`);
     if (m.status !== 0) {
       const why = /^REASON: (.+)$/m.exec(m.stdout ?? '')?.[1] ?? `ensure-mcp.ps1 exited ${m.status}`;
-      return stop(`Unreal MCP is not available: ${why}. Start the editor with -ModelContextProtocolStartServer (or fix the above), remove the \`blocker\` label, then remove and re-add \`spec:approved\`.`);
+      return stop(`Unreal MCP is not available: ${why}. Start the editor with -ModelContextProtocolStartServer (or fix the above), then remove and re-add \`spec:approved\` (this clears \`blocker\`).`);
     }
   }
 
@@ -740,21 +906,54 @@ export async function cmdRun(a, { gh: given } = {}) {
   let amendments;
   if (context && gh && PRE_APPROVAL_AGENTS.has(agent) && w.subject?.type === 'issue') {
     const found = await amendmentsFor(gh, context);
-    amendments = { pinned: false, list: found.amendments.map(({ id, author, body }) => ({ id, author, body })) };
-    summary(`${found.amendments.length} amendment(s) to fold in; ${found.ignored.length} ignored.`);
+    // The active set, raw: prompts render each body with its superseded items replaced by placeholders.
+    amendments = {
+      pinned: false,
+      list: found.effective.active.map(({ id, author, body, supersededItems }) => ({ id, author, body, supersededItems })),
+      superseded: found.effective.superseded,
+    };
+    summary(`${found.effective.active.length} amendment(s) to fold in; ${found.effective.superseded.length} superseded; ${found.ignored.length} ignored.`);
   }
   // Reviewers and the test-engineer are told a known external wait (and not to report it as a defect).
   const dependency = (agent === 'code-reviewer' || agent === 'test-engineer') && gh && w.subject?.number
     ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency });
+  // Incremental review (#122), behind INCREMENTAL_REVIEW_ENABLED (`--incremental` overrides it). A later code-reviewer
+  // round gets the prior findings and the changed files. With the switch off this makes no GitHub call and the prompt is unchanged.
+  let incremental;
+  if (agent === 'code-reviewer' && w.subject?.type === 'pr' && w.data?.audit === true) {
+    // The shadow full review of a sampled incremental round (#165): a full review of the same head, with no decision and no package.
+    roundFields = auditRoundFields(w.data);
+  } else if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
+    const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
+    try {
+      // A review.rerun dispatch (needs_full_review, #122) asks for the full review of this head; its reason goes in run.json.
+      const requested = w.data?.full_review === true ? { trigger: 'reviewer-request', detail: String(w.data.reason ?? 'the reviewer asked for a full review').slice(0, 300) } : null;
+      // The audit sample (#165): --audit-rate overrides INCREMENTAL_AUDIT_RATE for this run. Deterministic per PR and head.
+      const { rate, notice } = parseAuditRate(a['audit-rate']);
+      if (notice) console.error(notice);
+      const head = w.subject.headSha ?? null;
+      const auditSample = auditSampleOf({ pr: w.subject.number, head, rate });
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head, pins: pinsRecord(contract), enabled: incrementalOn, requested, auditSample });
+      incremental = plan.incremental;
+      roundFields = plan.review;
+    } catch (e) {
+      console.error(`incremental review: this round runs in full; the plan could not be made: ${e.message}`);
+    }
+  }
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental, resume });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
   // Windows command line (~32 K characters).
   const r = spawnSync(process.env.CLAUDE_BIN ?? 'claude', claudeArgs, { cwd: ROOT, env, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: false });
   if (r.error) { record('failed', 0); throw r.error; }
-  try { finishRun(r, { schema: readJson(schemaPath), outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') }); }
-  catch (e) { record('failed', 1, r.stdout); throw e; }
+  try { finishRun(r, { schema: readJson(schemaPath), agent, outFile, transcriptDir: String(a['transcript-dir'] ?? 'transcript') }); }
+  catch (e) {
+    // How the run ended, for a checkpoint (#91): the subtype (turns or budget) and the exit code, never the transcript.
+    writeFileSync(join(outDir, 'run-end.json'), JSON.stringify(runEndRecord(r.stdout, r.status), null, 2));
+    record('failed', 1, r.stdout);
+    throw e;
+  }
   record('result', 1, r.stdout);
 }
 
@@ -796,7 +995,7 @@ export function runArgs(agent, w, a, schema) {
  * which the workflow uploads as its own artifact kept for 3 days. Permission denials go there too,
  * and their tool names to the log, so a denied tool is easy to spot.
  */
-export function finishRun(r, { schema, outFile, transcriptDir }) {
+export function finishRun(r, { schema, agent, outFile, transcriptDir }) {
   const keep = (extra = {}) => {
     mkdirSync(transcriptDir, { recursive: true });
     writeFileSync(join(transcriptDir, 'claude-output.json'), r.stdout ?? '');
@@ -820,7 +1019,7 @@ export function finishRun(r, { schema, outFile, transcriptDir }) {
     if (output === undefined) throw new Error('claude printed no JSON');
     result = extractStructured(output);
   } catch (e) { keep(extra); throw e; }
-  const errors = validate(schema, result);
+  const errors = [...validate(schema, result), ...readyErrors(agent, result)];
   if (errors.length) { keep(extra); throw new Error(`agent output failed its schema:\n${errors.join('\n')}`); }
   if (denials.length) keep(extra);
   mkdirSync(dirname(outFile) || '.', { recursive: true });
@@ -852,7 +1051,7 @@ function acceptResult(agent, result, verb) {
   const schema = readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`));
   const { value, stripped } = stripUnknown(schema, result);
   if (stripped.length) console.error(`::warning::${agent} emitted fields this schema does not know; ignored: ${stripped.join(', ')}`);
-  const errors = validate(schema, value);
+  const errors = [...validate(schema, value), ...readyErrors(agent, value)];
   if (errors.length) throw new Error(`refusing to ${verb} invalid output:\n${errors.join('\n')}`);
   return value;
 }
@@ -958,6 +1157,135 @@ function mergeRunJson(outDir, fields) {
 }
 
 /**
+ * The scope of this round's review as the run wrote it (#122 part 2b): an incremental round may close only the threads
+ * on the files it was given. A full round, or a run with no run.json, has no scope and closes as before.
+ */
+export function reviewScope(outDir) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental') return undefined;
+  return { mode: 'incremental', changed: Array.isArray(run.review_changed) ? run.review_changed : [] };
+}
+
+/** The review mode this run recorded in run.json ('full' or 'incremental'), or null when it recorded none. */
+export function runReviewMode(outDir) {
+  const mode = (readIfExists(join(outDir, 'run.json')) ?? {}).review_mode;
+  return REVIEW_MODES.includes(mode) ? mode : null;
+}
+
+/**
+ * The round record a full code-reviewer review leaves on its PR (#122). An incremental round does not rewrite it: the
+ * record stays the last full review's. Returns no effects for other agents, other subjects and an incremental round.
+ */
+export async function roundRecordEffects({ gh, agent, w, result, outDir }) {
+  if (agent !== 'code-reviewer' || w.subject?.type !== 'pr' || !w.subject.number || !w.subject.headSha) return [];
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode === 'incremental') return [];
+  return reviewRecordWrite({
+    gh,
+    pr: w.subject.number,
+    head: w.subject.headSha,
+    pins: readIfExists(join(outDir, 'pins.json')) ?? {},
+    result,
+  });
+}
+
+/**
+ * Writes the round record after the review's own effects have landed. Best-effort: a failed write is logged and the
+ * apply carries on, so thread events, verify and the summary still run. The next round then reads the older record,
+ * which at worst asks for a full review. Returns whether a record was written.
+ */
+export async function storeRoundRecord({ gh, agent, w, result, outDir }) {
+  try {
+    const effects = await roundRecordEffects({ gh, agent, w, result, outDir });
+    if (!effects.length) return false;
+    await execute(gh, effects);
+    return true;
+  } catch (e) {
+    console.error(`round record not written: ${e.message}`);
+    return false;
+  }
+}
+
+/** Whether these effects open the docs batch's pull request. */
+function docsOpened(effects) {
+  return effects.some((e) => e.op === 'createPr' && e.head === DOCS_BRANCH && Number.isInteger(e.result?.number));
+}
+
+/**
+ * Closes any factory/docs duplicate the factory opened, keeping the lowest-numbered one (docsDuplicateEffects). A
+ * failure is logged, not thrown: the pull request this run opened is already published.
+ */
+export async function closeDocsDuplicates(gh) {
+  try {
+    const fx = docsDuplicateEffects(await openDocsPrs(gh), factoryBotLogin());
+    if (fx.length) await execute(gh, fx);
+  } catch (e) { console.error(`docs duplicate check: ${sanitize(e.message)}`); }
+}
+
+/**
+ * The audit of a sampled incremental round (#165), queued by that round's apply. It sends one review.audit dispatch to
+ * wake the code-reviewer in full mode on the same head. Nothing else: the round's own verdict, threads and status are
+ * as they were. A round that cannot be audited records why in run.json (skipped, never a miss and never a pass).
+ * Best effort: a failed dispatch is logged and the apply carries on.
+ */
+export async function dispatchAudit({ gh, w, result, outDir, threads }) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental' || run.review_audit !== true) return;
+  if (!w.subject || w.subject.type !== 'pr' || !w.subject.number || !w.subject.headSha) return;
+  const planned = auditDispatch({
+    mode: run.review_mode,
+    audit: run.review_audit,
+    escalated: Boolean(reviewerEscalation(result, 'incremental')),
+    hop: w.hop,
+    round: w.round ?? 0,
+    subject: w.subject,
+    runId: process.env.GITHUB_RUN_ID ?? null,
+    findings: roundFindings({ judged: judgeFindings(result.comments ?? [], 'code-reviewer'), resolutions: result.thread_resolutions ?? [], threads: threads ?? [] }),
+    changed: Array.isArray(run.review_changed) ? run.review_changed : [],
+  });
+  if (!planned) return;
+  if (planned.skip) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: planned.skip, audit_reason: planned.reason });
+    summary(`Audit of this round not run: ${planned.reason}. Not a miss and not a pass.`);
+    return;
+  }
+  try {
+    await execute(gh, [{ op: 'dispatch', type: planned.dispatch.type, payload: planned.dispatch.payload }]);
+    summary(`Shadow full review of ${String(w.subject.headSha).slice(0, 12)} queued (review.audit). It is measured, not posted.`);
+  } catch (e) {
+    console.error(`audit not queued: ${e.message}`);
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'not-sent', audit_reason: String(e.message ?? e).slice(0, 200) });
+  }
+}
+
+/**
+ * The shadow full review of a sampled incremental round (#165). It is read-only toward the PR: no review, comment,
+ * thread, status, round record, verify or start comment. It compares its findings with the incremental round's, which
+ * the dispatch carried, and records the result in run.json and the scorecard. A head that moved or a PR that closed
+ * while it ran drops the audit: not a miss, not a pass.
+ */
+export async function applyAudit({ w, result, outDir, dry, given }) {
+  const shadow = roundFindings({ judged: judgeFindings(result.comments ?? [], 'code-reviewer') });
+  const compared = compareAudit({
+    shadow,
+    incremental: Array.isArray(w.data?.findings) ? w.data.findings : [],
+    changed: Array.isArray(w.data?.changed) ? w.data.changed : [],
+  });
+  if (dry) { console.log(JSON.stringify(compared, null, 2)); return; }
+  const gh = given ?? client();
+  const stale = await staleReason(gh, w.subject, null).catch((e) => `the pull request could not be read (${e.message})`);
+  if (stale) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'dropped', audit_reason: stale });
+    summary(`Audit dropped: ${stale}. Not a miss and not a pass.`);
+    await scorecard(gh, w.subject, outDir);
+    return;
+  }
+  mergeRunJson(outDir, compared);
+  summary(`Audit of the incremental round (run ${w.data?.run_id ?? '?'}): ${compared.audit_result}; ${compared.audit_findings} finding(s), ${compared.audit_misses} miss(es), ${compared.audit_missed_in_unchanged} in unchanged files. Shadow only: nothing was posted.`);
+  await scorecard(gh, w.subject, outDir);
+}
+
+/**
  * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
  * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
  */
@@ -1011,13 +1339,19 @@ const REVIEWERS_WITH_NITS = new Set(['code-reviewer', 'originality-reviewer']);
 /**
  * The scorecard's review counts: blocking, nits, demoted and each blocking reason, as the policy judged
  * them. Written beside the run's telemetry, so the scorecard can total them with the rest of the run.
+ * `finding_classes` (#164) is one class-keyed record per finding, in review order, for the line review (#73). It covers the
+ * same list as the counts, so it has one entry per counted finding (a docs hint is counted, as it always was).
+ * `finding_classes_v` (#164) is the CLASS_VERSION the keys were made under, so a later change to the normalisation can be
+ * told apart from these records.
  */
-function recordFindings(outDir, agent, result) {
+export function recordFindings(outDir, agent, result) {
   const f = join(outDir, 'run.json');
   if (!existsSync(f)) return;
   const list = agent === 'code-reviewer' ? result.comments : result.findings;
-  const findings = findingCounts(judgeFindings(list ?? [], agent));
-  writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
+  const judged = judgeFindings(list ?? [], agent);
+  const findings = findingCounts(judged);
+  const finding_classes = judged.map((j) => findingClass(j, agent));
+  writeFileSync(f, JSON.stringify({ ...readJson(f), findings, finding_classes, finding_classes_v: CLASS_VERSION }, null, 2));
 }
 
 export async function cmdApply(a, { gh: given } = {}) {
@@ -1028,6 +1362,15 @@ export async function cmdApply(a, { gh: given } = {}) {
   const dry = Boolean(a['dry-run']);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
   const ctxBase = { hop: w.hop, round: w.round ?? 0, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
+
+  // The shadow full review of a sampled incremental round (#165) that produced no result is measured as skipped, and
+  // never posted: a stop on the PR would be a comment the audit is not allowed to make.
+  if (agent === 'code-reviewer' && w.data?.audit === true && !existsSync(resultPath)) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'dropped', audit_reason: 'the shadow review produced no result' });
+    if (!dry) await scorecard(given ?? client(), w.subject, outDir);
+    summary('Audit of a sampled incremental round produced no result: not a miss and not a pass.');
+    return;
+  }
 
   const stopFile = join(outDir, 'stop.json');
   if (!existsSync(resultPath) && existsSync(stopFile)) {
@@ -1043,6 +1386,7 @@ export async function cmdApply(a, { gh: given } = {}) {
 
   const result = acceptResult(agent, readJson(resultPath), 'apply');
   if (agent === 'verify') return applyVerify({ w, result, outDir, ctxBase, runUrl, dry });
+  if (agent === 'code-reviewer' && w.data?.audit === true) return applyAudit({ w, result, outDir, dry, given });
   // perf.json is written by the factory before perf-sentinel runs; the agent cannot write it.
   const perfFile = join(outDir, 'perf.json');
   const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
@@ -1071,18 +1415,29 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A review says where its nits went: the bulk-fix issue's number, when it exists yet.
   const nitsIssue = REVIEWERS_WITH_NITS.has(agent) ? await nitsNumber(gh) : undefined;
   // The docs batch opens its pull request only when none is open: read that now, unknown means refuse (see planEffects).
+  // This apply job runs after the push job, so the read is after the push (the push refuses while one is open, see pushBundle).
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency });
+  // A fix run that states closes reads its pull request's live body: updatePrBody is planned only if the closing line would change (#118).
+  const livePr = IMPLEMENTERS.includes(agent) && w.subject?.type === 'pr' && w.subject.number && typeof result.closes === 'boolean'
+    ? await readLivePr(gh, w.subject.number) : undefined;
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
+  // Two batches can both read no open docs pull request: a duplicate the factory opened is closed, the lowest number kept.
+  if (docsOpened(effects)) await closeDocsDuplicates(gh);
+  // The round record goes after the review's own effects and is read back by the next round, never by this one.
+  // It is not behind the incremental switch: a full review always leaves one (#122 amendment 7767434209).
+  const recorded = await storeRoundRecord({ gh, agent, w, result, outDir });
+  // A sampled incremental round queues its shadow full review (#165). Best effort: it never fails this apply.
+  if (agent === 'code-reviewer') await dispatchAudit({ gh, w, result, outDir, threads });
   if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
-  summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
+  summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
-  const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
+  const events = after ? threadEvents(threads, after, { round: ctxBase.round, mode: runReviewMode(outDir) }) : [];
   await scorecard(gh, w.subject, outDir, events);
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
   if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
@@ -1177,6 +1532,100 @@ const changedVsMain = (ref) => git(['diff', '--name-only', '--no-renames', `refs
 /** Paths a nit-sweep may not touch: story data (the write-scene path) and binary assets (Lore). */
 const SWEEP_REFUSED = [/^Content\/Data\/Story\//, /\.(uasset|umap)$/i];
 
+/**
+ * Agent job (#91, part 2a): after the agent exits, keep what an unfinished run left: commits ahead of origin and any
+ * uncommitted changes, as out/checkpoint/ (bundle, patch, manifest). Best effort: it never fails the job. A ready
+ * result writes nothing. Nothing is posted and nothing wakes an agent; the trusted side validates a checkpoint before use.
+ */
+function cmdCheckpoint(a) {
+  const w = parseWake(a);
+  const agent = a.agent ?? w.agent;
+  const resultPath = String(a.result ?? 'result.json');
+  const runDir = dirname(resultPath) || '.';
+  const out = String(a.out ?? join('out', 'checkpoint'));
+  const subject = w.subject ?? {};
+  // The branch comes from the wake, never from the agent's result: a run with no result, or a hostile one, has the same branch.
+  const branch = subject.type === 'pr' ? subject.headRef : `factory/issue-${subject.number}`;
+  let result = null;
+  try {
+    const parsed = existsSync(resultPath) ? readJson(resultPath) : null;
+    // Only a result that passes the schema is read at all; anything else counts as no result.
+    if (parsed && validate(readJson(join(ROOT, 'factory', 'schemas', `${agent}.json`)), parsed).length === 0) result = parsed;
+  } catch { result = null; }
+  // A missing or unreadable run-end.json only drops the telemetry fields; it never stops the capture.
+  let runEnd = {};
+  try { if (existsSync(join(runDir, 'run-end.json'))) runEnd = readJson(join(runDir, 'run-end.json')) ?? {}; } catch { runEnd = {}; }
+  const ended = { ...runEnd, outcome: a.ended ? String(a.ended) : null };
+  try {
+    const r = captureCheckpoint({
+      repo: String(a.repo ?? ROOT), out, agent, runId: process.env.GITHUB_RUN_ID ?? null, hop: Number.isInteger(w.hop) ? w.hop : null,
+      round: Number.isInteger(w.round) ? w.round : 0, subject, branch, result, ended,
+      pins: readIfExists(join(runDir, 'pins.json')) ?? {},
+    });
+    summary(r.written ? `${agent}: checkpoint kept (${r.status}): ${r.commits} of ${r.commitsTotal} commit(s), ${r.uncommitted ? 'uncommitted changes' : 'no uncommitted changes'}${r.truncated ? ', truncated' : ''}` : `${agent}: no checkpoint: ${r.reason}`);
+  } catch (e) {
+    // Capture must never fail the job: it would recreate the loss it exists to prevent.
+    console.error(`checkpoint not captured: ${String(e?.message ?? e).split('\n')[0].slice(0, 200)}`);
+  }
+}
+
+/** The short reason a checkpoint step gives in its log line: the first line of the message, capped. */
+const briefReason = (e) => String(e?.message ?? e).split('\n')[0].slice(0, 200);
+
+/**
+ * `checkpoint-resolve --wake JSON [--artifacts DIR] [--out out]` (#91, trusted side): find the newest checkpoint
+ * that validates for this subject and write out/checkpoint-resolution.json. GET requests only: it posts no comment,
+ * sets no label and dispatches nothing. Its git work writes no branch; the bundle is fetched under a scratch ref that
+ * is removed before it returns. Any failure is a fresh start, and the file says why.
+ */
+async function cmdCheckpointResolve(a) {
+  const w = parseWake(a);
+  const subject = w.subject ?? {};
+  const agent = a.agent ?? w.agent;
+  // Only implementers resume (#91). Anyone else exits before any GitHub call.
+  if (!IMPLEMENTERS.includes(agent)) { summary(`checkpoint: none for ${agent ?? 'unknown agent'} (only implementers resume)`); return; }
+  const out = String(a.out ?? 'out');
+  const artifactsDir = String(a.artifacts ?? join(process.env.RUNNER_TEMP || tmpdir(), 'checkpoint-artifacts'));
+  const tip = spawnSync('git', ['rev-parse', '--verify', '-q', 'origin/main'], { cwd: process.cwd(), encoding: 'utf8' });
+  const defaultTip = tip.status === 0 ? tip.stdout.trim() : null;
+  let r;
+  try {
+    r = await resolveForSubject({ gh: client(), subject, artifactsDir, deps: gitDeps(process.cwd()), defaultTip, download: ghRunDownload });
+  } catch (e) {
+    r = { chosen: null, skipped: [{ run: null, step: 'resolve', reason: briefReason(e) }] };
+  }
+  const chosen = r.chosen
+    ? { run: r.chosen.pointer.runId, artifact: r.chosen.pointer.artifact, dir: r.chosen.dir, action: r.chosen.action, changed: r.chosen.changed, drift: r.chosen.drift, reason: r.chosen.reason }
+    : null;
+  mkdirSync(out, { recursive: true });
+  const body = { v: 1, subject: { type: subject.type ?? null, number: subject.number ?? null }, chosen, skipped: r.skipped };
+  writeFileSync(join(out, 'checkpoint-resolution.json'), `${JSON.stringify(body, null, 2)}\n`);
+  summary(chosen ? `checkpoint ${chosen.run}: ${chosen.action}` : `no checkpoint used: ${r.skipped.map((s) => `${s.run ?? '-'} ${s.step}`).join('; ') || 'none on this subject'}`);
+}
+
+/**
+ * `checkpoint-pointer --wake JSON [--out out/checkpoint]` (apply job, #91): post the bot pointer for a kept
+ * checkpoint, and edit the pointers beyond the newest few to superseded. Best effort: it never fails the job. It
+ * writes nothing else: no label, no dispatch, no hop.
+ */
+async function cmdCheckpointPointer(a) {
+  const w = parseWake(a);
+  const dir = String(a.out ?? join('out', 'checkpoint'));
+  try {
+    const agent = String(w.agent ?? '');
+    if (!agent) throw new Error('the wake names no agent');
+    const r = await postPointer({
+      gh: client(), subject: w.subject ?? {}, agent, artifact: `factory-${agent}-checkpoint`,
+      manifest: readIfExists(join(dir, 'manifest.json')), notKept: existsSync(join(dir, 'not-kept.json')),
+      runId: process.env.GITHUB_RUN_ID || null, bot: factoryBotLogin(),
+    });
+    summary(r.posted ? `${agent}: checkpoint pointer posted${r.superseded.length ? `; superseded ${r.superseded.join(', ')}` : ''}` : `${agent}: no checkpoint pointer: ${r.reason}`);
+  } catch (e) {
+    // A pointer that fails to post leaves the run's outcome unchanged: the checkpoint is simply not offered for resume.
+    console.error(`checkpoint pointer not posted: ${briefReason(e)}`);
+  }
+}
+
 /** Agent job: package the agent's commits (only what origin lacks) for the trusted apply job. */
 function cmdBundle(a) {
   const w = parseWake(a);
@@ -1191,6 +1640,8 @@ function cmdBundle(a) {
   writeFileSync(join(dirname(resultPath) || '.', 'base.json'), JSON.stringify(baseRecord(plan.remote, remoteTip(plan.remote)), null, 2));
   const ahead = git(['rev-list', '--count', `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   if (ahead === '0') { summary(`${agent}: ${plan.local} has no new commits`); return; }
+  // Run records are never committed, for any agent: a forced `git add` is refused here, before any bundle is written.
+  refuseRunMetadata(`refs/heads/${plan.local}`, 'bundle refused');
   if (agent === 'nit-sweeper') {
     // A sweep tidies text and code. Story data and binary assets are never swept: they go through their own paths.
     const touched = changedVsMain(`refs/heads/${plan.local}`);
@@ -1204,6 +1655,15 @@ function cmdBundle(a) {
   }
   git(['bundle', 'create', out, `refs/heads/${plan.local}`, '--not', '--remotes=origin']);
   summary(`${agent}: bundled ${ahead} commit(s) on ${plan.local} for ${plan.remote}`);
+}
+
+/**
+ * Throws when the branch at `ref` changes run metadata (out/, transcript/) against main. The whole branch is refused, never
+ * stripped: a bundle with a record in it is not pushed at all. Used by the bundle step and, on the trusted side, the push.
+ */
+function refuseRunMetadata(ref, verb) {
+  const meta = committedRunMetadata(changedVsMain(ref));
+  if (meta.length) throw new Error(`${verb}: run metadata is committed: ${meta.join(', ')}`);
 }
 
 /**
@@ -1232,21 +1692,33 @@ async function cmdPush(a) {
   const plan = pushPlan(agent, result, w.subject);
   if (!plan) { summary(`${agent}: no branch to push`); return; }
   // Commits made on a PR's head only go out if that head is still the one the agent started from.
-  const stale = await staleReason(client(), w.subject);
+  const gh = client();
+  const stale = await staleReason(gh, w.subject);
   if (stale) { summary(`${agent}: not pushing: ${stale}`); return; }
-  const sha = pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject });
+  const sha = await pushBundle({ bundle: String(a.bundle ?? 'branch.bundle'), plan, agent, result, subject: w.subject, gh });
+  if (sha === null) return;   // refused and said so in the summary: no pushed.json, so apply records no push
   writeFileSync(join(dirname(resultPath) || '.', 'pushed.json'), JSON.stringify({ remote: plan.remote, sha }, null, 2));
   summary(`${agent}: pushed ${plan.remote} at ${sha.slice(0, 12)}`);
 }
 
 /**
  * The push core, shared by `push` and `republish`: verify the bundle, fetch its branch under refs/factory-incoming,
- * check a docs batch, push to origin and return the pushed sha. Review fixes add to an existing branch, so they
- * must fast-forward; a fresh branch may be replaced.
+ * check a docs batch, push to origin and return the pushed sha, or null when a docs push is refused. Review fixes add
+ * to an existing branch, so they must fast-forward; a fresh branch may be replaced.
+ *
+ * A docs batch is refused before anything is fetched when a docs pull request is open or cannot be read. This is the
+ * check before the push; the apply job reads again after it and closes any duplicate (see cmdApply). The window
+ * between this read and the push is still open: a concurrent batch can replace the branch in those seconds.
  */
-export function pushBundle({ bundle, plan, agent, result, subject }) {
+export async function pushBundle({ bundle, plan, agent, result, subject, gh }) {
+  if (agent === 'docs-keeper') {
+    const why = await docsPushRefusal(gh);
+    if (why) { summary(`${agent}: not pushing: ${why}`); return null; }
+  }
   git(['bundle', 'verify', bundle]);
   git(['fetch', '--no-tags', bundle, `refs/heads/${plan.local}:refs/factory-incoming/${plan.remote}`]);
+  // The trusted check: the branch is recomputed from the bundle here, so a bundle from an older or hand-made job is refused too.
+  refuseRunMetadata(`refs/factory-incoming/${plan.remote}`, 'push refused');
   if (agent === 'docs-keeper') checkDocsBatch(`refs/factory-incoming/${plan.remote}`, result);
   const fastForwardOnly = plan.local === plan.remote && pushMode(agent, subject) === 'ff';
   git(['push', ...(fastForwardOnly ? [] : ['--force-with-lease']), 'origin', `refs/factory-incoming/${plan.remote}:refs/heads/${plan.remote}`]);
@@ -1325,12 +1797,19 @@ async function reconcileScan(dir) {
   const snapshot = await readSnapshot(client(), { env: process.env, root: ROOT, now });
   const plan = reconcile(snapshot, now);
   const prev = snapshot.tracking?.body ?? null;
-  const { sig, body } = renderTracking({ findings: plan.findings, repairs: plan.repairs, prev, now });
-  const changed = trackingSignature(prev) !== sig;
+  // The watermark is only kept in the tracking comment, so without one nothing is stored. It moves to the scan's
+  // start (held back to the oldest run still open) at most once a day; a quiet repo does not edit the comment.
+  const trackingIssue = snapshot.trackingIssue;
+  const stored = snapshot.runWindow?.watermark ?? null;
+  const next = nextWatermark({ scanStart: now, runs: snapshot.runs });
+  const due = Boolean(trackingIssue) && watermarkDue({ stored, next, now });
+  const watermark = trackingIssue ? (due ? next : stored) : null;
+  const { sig, body, dispatches } = renderTracking({ findings: plan.findings, repairs: plan.repairs, prev, now, watermark });
+  const changed = trackingSignature(prev) !== sig || due;
   writeFileSync(join(dir, 'findings.json'), JSON.stringify(plan.findings, null, 2));
   writeFileSync(join(dir, 'repairs.json'), JSON.stringify(plan.repairs, null, 2));
-  writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: snapshot.trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig }, null, 2));
-  summary(`${body}\n\n${scanNote({ trackingIssue: snapshot.trackingIssue, changed })}`);
+  writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig, watermark }, null, 2));
+  summary(`${body}\n\n${scanNote({ trackingIssue, changed, window: snapshot.runWindow, dispatches })}`);
   console.log(`reconcile: ${plan.findings.length} finding(s), ${plan.repairs.length} repair(s), summary ${changed ? 'changed' : 'unchanged'}`);
 }
 
@@ -1475,6 +1954,41 @@ async function subjectIssue(gh, subject) {
 }
 
 /**
+ * A --resume skips what already landed: an open pull request for the head (the one GitHub would refuse to open again)
+ * and a comment already carrying its republish-effect tag. Marks each such effect `landed` and keeps its result.
+ */
+async function markLanded(gh, effects, runId, repo) {
+  const comments = new Map();
+  const commentsOf = async (n) => {
+    if (!comments.has(n)) comments.set(n, await gh.paged(`/repos/{repo}/issues/${n}/comments`));
+    return comments.get(n);
+  };
+  for (const [i, e] of effects.entries()) {
+    if (e.op === 'createPr') {
+      const owner = String(repo ?? gh.repo).split('/')[0];
+      const [open] = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
+      if (open) { e.result = open; e.landed = 'an open pull request for the head already exists'; }
+    } else if (e.op === 'comment') {
+      const tag = republishEffectTag(runId, i);
+      if ((await commentsOf(e.issue)).some((c) => String(c.body ?? '').includes(tag))) e.landed = 'the comment is already posted';
+    }
+  }
+  for (const e of effects) if (e.landed) console.log(`--resume: skipped ${e.op} (${e.landed})`);
+}
+
+/** The final start-comment write, retried: the claim stays behind if it never lands. */
+async function writeFinalMarker(gh, id, body, { attempts = 3, pauseMs = 500 } = {}) {
+  for (let i = 1; i <= attempts; i++) {
+    try { await execute(gh, [{ op: 'updateComment', id, body }]); return true; }
+    catch (e) {
+      console.error(`start comment not updated (attempt ${i} of ${attempts}): ${e.message}`);
+      if (i < attempts) await new Promise((r) => setTimeout(r, pauseMs * i));
+    }
+  }
+  return false;
+}
+
+/**
  * `republish --run N`: a person re-runs the publish of a run whose push or apply failed, from the bundle, result
  * and pins its artifact kept. Every check runs before anything reaches GitHub, and a refusal names the outcome it
  * lands on. Never adds spec:approved, never merges. `--dry-run` reads and prints the plan only.
@@ -1510,10 +2024,30 @@ async function cmdRepublish(a) {
   const pins = readIfExists(join(outDir, 'pins.json')) ?? {};
 
   const gh = client();
-  // A second republish of the same run would publish again: the start comment says whether one already went out.
+  // A second republish of the same run would publish again: the start comment says whether one already went out, and
+  // whether another republish is still working on it (a claim). A dry run reports the claim state and refuses nothing.
+  const resume = Boolean(a.resume);
+  const dryRun = Boolean(a['dry-run']);
+  let startBody = null;
+  let claim = null;
+  let markerState = 'none';
   if (wake.start) {
     const start = await gh.req('GET', `/repos/{repo}/issues/comments/${wake.start}`);
-    if (alreadyRepublished(start.body, runId)) throw new Refused('completed', `run ${runId} was already republished`);
+    startBody = String(start.body ?? '');
+    if (alreadyRepublished(startBody, runId)) throw new Refused('completed', `run ${runId} was already republished`);
+    markerState = republishState(startBody, runId, new Date());
+    claim = parseRepublishing(startBody, runId);
+  }
+  if (!dryRun && markerState === 'in_progress') {
+    throw new Refused('blocked', `run ${runId} is being republished by ${claim.by ?? 'someone'} (job ${claim.job ?? 'unknown'}, started ${claim.at}); `
+      + `try again after ${new Date(Date.parse(claim.at) + REPUBLISH_STALE_MS).toISOString()}. Nothing was written.`);
+  }
+  if (!dryRun && markerState === 'stale' && !resume) {
+    throw new Refused('blocked', `an earlier republish of run ${runId} did not finish, so some of its effects may have landed. `
+      + 'Re-run with `republish_resume=true` (or --resume) to apply only what is missing. Nothing was written.');
+  }
+  if (resume && markerState !== 'stale') {
+    console.log(`--resume ignored: run ${runId} has ${markerState === 'none' ? 'no republish claim' : `a republish claim that is not stale (${markerState})`}; only a stale claim is resumed.`);
   }
   // The bundle's own head counts as current: a push that landed before the failure is not stale.
   const stale = await staleReason(gh, wake.subject, head);
@@ -1539,6 +2073,14 @@ async function cmdRepublish(a) {
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : null;
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   const effects = planEffects(agent, result, { hop: wake.hop, round: wake.round ?? 0, subject: wake.subject, data: wake.data, runUrl, defaultBranch: 'main', pushed: true, threads, openDocsPr });
+  // Each comment this republish posts carries a tag naming the run and the effect, so a --resume can see it landed.
+  effects.forEach((e, i) => { if (e.op === 'comment') e.body = `${e.body}\n\n${republishEffectTag(runId, i)}`; });
+  if (resume && markerState === 'stale') {
+    const refused = resumeRefusal(effects);
+    if (refused) throw new Refused(refused.outcome, refused.reason);
+    await markLanded(gh, effects, runId, process.env.GITHUB_REPOSITORY);
+  }
+  let toRun = effects.filter((e) => !e.landed);
   if (live !== head) {
     // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
     // Fetched locally only; the push itself is still pushBundle's.
@@ -1551,13 +2093,23 @@ async function cmdRepublish(a) {
     const wf = workflowRefusal(changed, { allowed: workflowsAllowed(process.env) });
     if (wf) throw new Refused(wf.outcome, wf.reason);
   }
-  if (a['dry-run']) {
-    console.log(JSON.stringify({ dry_run: true, agent, branch: plan.remote, head, live, effects }, null, 2));
+  if (dryRun) {
+    console.log(JSON.stringify({ dry_run: true, agent, branch: plan.remote, head, live, marker_state: markerState, effects: toRun }, null, 2));
     return;
   }
 
+  // The claim goes in before anything is pushed or posted. If it cannot be written, nothing has landed and the run stops.
+  if (wake.start) {
+    const by = /^[A-Za-z0-9-]+$/.test(process.env.GITHUB_ACTOR ?? '') ? process.env.GITHUB_ACTOR : 'unknown';
+    const job = /^\d+$/.test(process.env.GITHUB_RUN_ID ?? '') ? process.env.GITHUB_RUN_ID : 'local';
+    const body = claimedBody(startBody, runId, { by, at: new Date().toISOString(), job });
+    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body }]); }
+    catch (e) { throw new Refused('publication_failed', `the republish claim could not be written, so nothing was published: ${sanitize(e.message)}`); }
+  }
+
   if (live !== head) {
-    try { pushBundle({ bundle, plan, agent, result, subject: wake.subject }); }
+    let sha;
+    try { sha = await pushBundle({ bundle, plan, agent, result, subject: wake.subject, gh }); }
     catch (e) {
       try {
         mkdirSync(join(outDir, 'republish'), { recursive: true });
@@ -1565,16 +2117,25 @@ async function cmdRepublish(a) {
       } catch (werr) { console.error(`failure not recorded: ${werr.message}`); }
       throw new Refused(permissionDenied(e.message) ? 'permission_denied' : 'publication_failed', sanitize(e.message));
     }
+    if (sha === null) throw new Refused('publication_failed', `the ${DOCS_BRANCH} branch was not pushed: a docs pull request is open or could not be read; nothing was published`);
+  }
+  if (agent === 'docs-keeper') {
+    // The read before the push is not the last word: a docs pull request opened since then is adopted, not duplicated.
+    const n = await openDocsPrNumber(gh);
+    if (n === undefined) throw new Refused('publication_failed', `the open ${DOCS_BRANCH} pull request could not be read after the push; no pull request was opened`);
+    const i = n === null ? -1 : toRun.findIndex((e) => e.op === 'createPr' && e.head === DOCS_BRANCH);
+    if (i >= 0) toRun = toRun.map((e, j) => (j === i ? { op: 'note', message: `docs-keeper: pull request #${n} from ${DOCS_BRANCH} is open; no new docs pull request` } : e));
   }
 
-  await execute(gh, effects, {});
+  await execute(gh, toRun, {});
+  if (docsOpened(toRun)) await closeDocsDuplicates(gh);
   const pr = effects.find((e) => e.op === 'createPr')?.result?.number ?? null;
   const login = process.env.GITHUB_ACTOR ?? '';
   const actor = /^[A-Za-z0-9-]+$/.test(login) ? '`' + login + '`' : 'a person';
   if (wake.start) {
     const note = finishedBody(agent, `republished by ${actor} as run ${runId}${pr ? ` (PR #${pr})` : ''}`, runUrl);
-    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body: `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}\n${republishedMarker(runId)}` }]); }
-    catch (e) { console.error(`start comment not updated: ${e.message}`); }
+    const finished = `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}\n${republishedMarker(runId)}`;
+    if (!await writeFinalMarker(gh, wake.start, finished)) console.error(`the claim stays on the start comment: a later republish of run ${runId} sees it as stale`);
   }
   // The republish's own record. The original run.json (publication_failed) is left as it was.
   const telemetry = republishedTelemetry({
@@ -1638,7 +2199,25 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+/** escape candidates --paths <a,b> [...] [--since <ref>] [--limit 5]: read-only attribution for a defect. No model, no writes. */
+async function cmdEscape(a) {
+  const [sub] = a._.slice(1);
+  if (sub !== 'candidates' || a.paths === undefined && a._.length < 3) throw new Error('usage: escape candidates --paths <p,...> [--since <ref>] [--limit 5]');
+  const paths = [...(typeof a.paths === 'string' ? a.paths.split(',') : []), ...a._.slice(2)].map((p) => p.trim()).filter(Boolean);
+  const limit = Math.min(Number(a.limit ?? 5) || 5, 5);
+  const issuePr = a.issue_pr === undefined || a.issue_pr === true ? null : Number(a.issue_pr);
+  const result = candidates({
+    repoDir: resolve(a.repo ?? '.'),
+    ref: typeof a.since === 'string' ? a.since : 'origin/main',
+    paths,
+    issuePr,
+    defectIsSource: paths.some((p) => p.startsWith('Source/')),
+    limit,
+  });
+  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+}
+
+export const COMMANDS = { escape: cmdEscape, route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

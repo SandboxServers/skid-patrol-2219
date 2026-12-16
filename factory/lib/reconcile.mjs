@@ -6,18 +6,29 @@
 //   trackingIssue: number|null          the issue that carries the summary (repo variable FACTORY_RECONCILE_ISSUE)
 //   tracking: { id, body }|null         its hidden-marker comment
 //   issues:  [{ number, state, labels[], bot, member, fork:false, texts[] (body+comments, oldest first),
-//              comments:[{ id, body, createdAt }], approvedAt, approvedBot, hasBrief, hasPlan }]
-//   prs:     [{ number, state, draft, fork, bot, member, labels[], linked, agent, autofix, factoryBranch,
-//              headRef, headSha, headAt, closedAt, texts[], comments[], reviews:[{ state, commitId, submittedAt }],
-//              files[], statuses:[{ context, state }] }]
-//   runs:    [{ id, name, status, conclusion, headSha, createdAt, updatedAt, url }]
-//   applyFailures: [{ runId, url, agent, artifactExpiresAt }]
+//              comments:[{ id, body, createdAt }], approvedAt, approvedBot, hasBrief, hasPlan,
+//              mergedPrs:[{ number, merged:true, mergedAt, linked }]|null,
+//              decomposed: boolean (label factory:decomposed, or the pinned plan's bot-written block is decomposed),
+//              package: { parent, id, plan }|null (the bot-authored work-package marker),
+//              blockers: { open:[numbers] }|{ error }|undefined (native blocked_by, read for work packages at the wake point) }]
+//            mergedPrs: merged pull requests GitHub links to the issue, read only for approved issues at the
+//            wake point (see MERGED_LOOKUP_CAP); null when that lookup failed or was not made.
+//            blockers: read for approved work packages at the wake point (see BLOCKER_LOOKUP_CAP); undefined when
+//            not read, which holds the package (fails closed).
+//   prs:     [{ number, state, merged, mergedAt, draft, fork, bot, member, labels[], linked, agent, autofix,
+//              factoryBranch, headRef, headSha, headAt, closedAt, texts[], comments[],
+//              reviews:[{ state, commitId, submittedAt }], files[], statuses:[{ context, state }] }]
+//   runs:    [{ id, runAttempt, name, status, conclusion, headSha, createdAt, updatedAt, url }]
+//            every attempt of every run created in runWindow (plus runs a started comment links to)
+//   runWindow: { since, until, mode:'window'|'full', note, watermark }|null  what the reader was asked to read
+//   applyFailures: [{ runId, attempt, url, agent, artifactExpiresAt }]
 //   milestone: { id, items:[{ file, ordinal, opened, merged, needs:[ordinals] }] }|null
 
 import { createHash } from 'node:crypto';
 import { CI_WORKFLOW_NAME, LABELS, MAX_FIX_ROUNDS, MAX_HOPS, ORIGINALITY_PATHS, PERF_PATHS, STATUS } from './config.mjs';
 import { latestHop, latestRound, nextHop, marker } from './hop.mjs';
 import { IMPLEMENTER_FOR, kindsOf } from './routes.mjs';
+import { approvalEligibility } from './packages.mjs';
 
 /** An item is repaired only after this long without activity: the factory's own writes lag a few seconds. */
 export const GRACE_MS = 30 * 60 * 1000;
@@ -25,6 +36,27 @@ export const GRACE_MS = 30 * 60 * 1000;
 export const ATTEMPTS_PER_ITEM = 2;
 /** Apply job artifacts are kept for 14 days; a failed apply is only worth reporting while it can be re-run. */
 export const ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+/**
+ * Runs are listed by creation time, so the scan reads from this long before the stored watermark: a run created
+ * just before the last scan may have finished only after it.
+ */
+export const OVERLAP_MS = 60 * 60 * 1000;
+/** How far back the scan reads when it has no usable watermark (and the oldest a watermark may be). */
+export const LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
+/** The stored watermark moves at most this often, so a quiet repo does not edit the tracking comment. */
+export const WATERMARK_EVERY_MS = 24 * 60 * 60 * 1000;
+/** Repair dispatches are counted over this window. */
+export const DISPATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
+/**
+ * At most this many approved issues per sweep have their timeline read for merged pull requests (one timeline and
+ * one pull request GET per cross-reference). Candidates past the cap are not looked up.
+ */
+export const MERGED_LOOKUP_CAP = 5;
+/**
+ * At most this many approved work packages per sweep have their native blockers read (lowest number first, the same
+ * shape as MERGED_LOOKUP_CAP). A package past the cap is held with a "blockers not read" finding, never woken (#176).
+ */
+export const BLOCKER_LOOKUP_CAP = 5;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
 /** Why a repair is report-only when there is no tracking comment: the attempt guard lives only in that comment. */
@@ -34,8 +66,11 @@ const SCAN_WORKFLOW = 'Factory reconcile';
 const STARTED_RE = /^⏳ \*\*([\w-]+)\*\* started(?: · \[watch the run\]\(([^)\s]+)\))?/m;
 const ITEM_RE = /<!-- skid-factory:reconcile item=(\S+) n=(\d+)(?: at=(\S+))? -->/g;
 const SIG_RE = /<!-- skid-factory:reconcile-sig=([0-9a-f]+) -->/;
+const WATERMARK_RE = /<!-- skid-factory:reconcile-watermark=(\S+) -->/;
+const DISPATCH_RE = /<!-- skid-factory:reconcile-dispatch at=(\S+) key=(\S+) -->/g;
 
 const time = (iso) => (iso ? Date.parse(iso) : NaN);
+const DAYS = (ms) => Math.round(ms / (24 * 60 * 60 * 1000));
 const older = (iso, now) => Number.isFinite(time(iso)) && now - time(iso) >= GRACE_MS;
 const touches = (files, res) => (files ?? []).some((f) => res.some((re) => re.test(f)));
 const halted = (x) => (x.labels ?? []).includes(LABELS.halted);
@@ -56,6 +91,57 @@ export function parseAttempts(body) {
   const out = new Map();
   for (const m of String(body ?? '').matchAll(ITEM_RE)) out.set(m[1], { n: Number(m[2]), at: m[3] ?? null });
   return out;
+}
+
+/** The stored watermark (ISO text as written, possibly malformed), or null when there is none. */
+export function parseWatermark(body) {
+  return WATERMARK_RE.exec(String(body ?? ''))?.[1] ?? null;
+}
+
+/** Repair dispatches recorded in the tracking comment: [{ at, key }]. */
+export function parseDispatches(body) {
+  return [...String(body ?? '').matchAll(DISPATCH_RE)].map((m) => ({ at: m[1], key: m[2] }));
+}
+
+/**
+ * The creation-time window the scan reads: from the watermark (less the overlap) to now. Falls back to the full
+ * lookback, and says why, when there is no tracking comment, no watermark, a malformed or future one, or one older
+ * than the lookback. `mode` is 'window' or 'full'; `since` is epoch milliseconds.
+ */
+export function windowFor({ watermark, now, tracked }) {
+  const floor = now - LOOKBACK_MS;
+  const full = (why) => ({ since: floor, mode: 'full', note: `${why}: the last ${DAYS(LOOKBACK_MS)} days are read` });
+  if (!tracked) return full('FACTORY_RECONCILE_ISSUE is not set, so there is no watermark');
+  if (watermark === null || watermark === undefined) return full('there is no watermark yet');
+  const wm = Date.parse(watermark);
+  if (!Number.isFinite(wm)) return full(`the watermark ${JSON.stringify(watermark)} is malformed`);
+  if (wm > now) return full('the watermark is in the future');
+  if (wm < floor) return full('the watermark is older than the lookback');
+  return { since: Math.max(floor, wm - OVERLAP_MS), mode: 'window', note: `runs created since the watermark ${new Date(wm).toISOString()}, with a ${OVERLAP_MS / 60000}-minute overlap` };
+}
+
+/**
+ * The watermark a clean read may advance to: the scan's start, held back to the oldest run still queued or in
+ * progress (it may finish after the scan, and must be read again next time).
+ */
+export function nextWatermark({ scanStart, runs = [] }) {
+  const open = runs.filter((r) => ACTIVE.has(r.status)).map((r) => time(r.createdAt)).filter(Number.isFinite);
+  return new Date(Math.min(scanStart, ...open)).toISOString();
+}
+
+/**
+ * Whether the stored watermark is to be moved to `next`. It moves at most every WATERMARK_EVERY_MS; a missing,
+ * malformed or future one is replaced at once. A move back is never made.
+ */
+export function watermarkDue({ stored, next, now }) {
+  const s = Date.parse(stored);
+  if (!Number.isFinite(s) || s > now) return true;
+  return Date.parse(next) - s >= WATERMARK_EVERY_MS;
+}
+
+/** The run attempt the latest of `runs` with this id reports (a re-run is a later attempt of the same run). */
+export function latestAttempt(runs, id) {
+  return runs.filter((r) => r.id === id).sort((a, b) => (b.runAttempt ?? 1) - (a.runAttempt ?? 1))[0];
 }
 
 /** Signature of a summary: sorted finding keys with their outcomes. The tracking comment is edited only when it changes. */
@@ -123,6 +209,38 @@ function endedBody(agent, outcome, texts) {
   return `**${agent}** run ended: ${outcome} ${marker(latestHop(texts), 'reconcile', latestRound(texts))}`;
 }
 
+/**
+ * The comments on an approved issue since its approval, as bodies. A comment with no timestamp counts as after
+ * (the safe side: no repair).
+ */
+export function afterApproval(i) {
+  return (i.comments ?? []).filter((c) => !c.createdAt || time(c.createdAt) >= time(i.approvedAt)).map((c) => c.body ?? '');
+}
+
+/**
+ * Whether check 1 looks at this issue as one that may need a wake: open, approved, not halted or ignored, past the
+ * grace period, no factory step since the approval, and no open pull request linked to it. Shared by the planner
+ * and the reader, which reads merged pull requests only for these issues.
+ */
+export function atWakePoint(i, prs, now) {
+  if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || halted(i) || ignored(i)) return false;
+  if (!older(i.approvedAt, now)) return false;
+  if (latestHop(afterApproval(i)) > 0) return false;
+  return !prs.some((p) => p.linked === i.number && p.state === 'open');
+}
+
+/**
+ * The number of a pull request that merged after this issue was approved and is linked to it, or null. Looks at the
+ * closed pull requests the snapshot holds, then at the merged pull requests the reader found for the issue.
+ */
+export function deliveredPr(i, prs) {
+  const at = time(i.approvedAt);
+  const listed = prs.find((p) => p.linked === i.number && p.merged && time(p.mergedAt) >= at);
+  if (listed) return listed.number;
+  const found = (i.mergedPrs ?? []).find((p) => time(p.mergedAt) >= at);
+  return found ? found.number : null;
+}
+
 /** Plan every check over a snapshot. Returns { findings, repairs }, both sorted by key. */
 export function reconcile(s, now) {
   const nowMs = typeof now === 'number' ? now : Date.parse(now);
@@ -142,24 +260,41 @@ export function reconcile(s, now) {
 
   // 1. Approved issue with no run and no PR (approval by a human, brief and plan present).
   for (const i of issues) {
-    if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || halted(i) || ignored(i)) continue;
-    if (!older(i.approvedAt, nowMs)) continue;
+    if (!atWakePoint(i, prs, nowMs)) continue;
     // Only factory activity after this approval counts: a spec-writer's hop from before it is the chain the
-    // approval restarts. A comment with no timestamp counts as after (the safe side: no repair).
-    const afterApproval = (i.comments ?? []).filter((c) => !c.createdAt || time(c.createdAt) >= time(i.approvedAt)).map((c) => c.body ?? '');
-    if (latestHop(afterApproval) > 0) continue;
-    if (prs.some((p) => p.linked === i.number && p.state === 'open')) continue;
+    // approval restarts.
+    const texts = afterApproval(i);
     const key = `approved:${i.number}`;
     const kind = kindsOf(i.labels ?? [])[0];
     const subject = { type: 'issue', number: i.number };
     if (i.approvedBot) { fix(ctx, { key, check: 1, message: `#${i.number} is approved by a bot; a human must approve it` }); continue; }
+    // The shared eligibility rule (packages.mjs, #176), the same one the approval route and the live check use.
+    const gate = approvalEligibility({ labels: i.labels, packageMarker: i.package, blockers: i.blockers, planDecomposed: i.decomposed === true });
+    // A decomposed parent is tracked through its children: no finding and no wake (it sits approved with no run by design).
+    if (gate.kind === 'decomposed-parent') continue;
     if (!i.hasBrief || (kind === 'systems' && !i.hasPlan)) {
       fix(ctx, { key, check: 1, message: `#${i.number} is approved but has no brief${kind === 'systems' ? ' or plan' : ''}` });
       continue;
     }
+    // The work already merged after approval and only human acceptance remains: report it, never wake.
+    const merged = deliveredPr(i, prs);
+    if (merged !== null) {
+      ctx.findings.push({ key: `delivered:${i.number}`, check: 1, message: `#${i.number} is approved, its work merged in #${merged}, and it awaits human acceptance; no wake`, action: 'report' });
+      continue;
+    }
+    // A work package waits for its native blockers. Report-only: a later sweep reads them again (no attempt is used).
+    if (!gate.ok) {
+      const message = gate.kind === 'blocked'
+        ? `#${i.number} is approved but ${gate.reason}; no wake`
+        : gate.error !== undefined
+          ? `#${i.number} is approved but its blockers could not be read (${gate.error}); no wake this sweep`
+          : `#${i.number} is approved but blockers not read this sweep; no wake`;
+      ctx.findings.push({ key: `blocked:${i.number}`, check: 1, message, action: 'report' });
+      continue;
+    }
     wakeRepair(ctx, {
       // No factory marker since the approval, so the next step is hop 1: the approval restarts the chain.
-      key, check: 1, item: i, texts: afterApproval, subject, wake: IMPLEMENTER_FOR[kind],
+      key, check: 1, item: i, texts, subject, wake: IMPLEMENTER_FOR[kind],
       round: 0, message: `#${i.number} is approved with no run and no PR after ${GRACE_MS / 60000} minutes`,
     });
   }
@@ -168,7 +303,7 @@ export function reconcile(s, now) {
   for (const x of [...issues, ...prs].filter((y) => y.state === 'open' && !halted(y) && !ignored(y))) {
     for (const c of started(x)) {
       const m = STARTED_RE.exec(c.body);
-      const run = runs.find((r) => r.id === runIdOf(m[2]));
+      const run = latestAttempt(runs, runIdOf(m[2]));
       if (!run || run.status !== 'completed' || !older(run.updatedAt, nowMs)) continue;
       fix(ctx, {
         key: `orphan-started:${x.number}:${c.id}`, check: 2,
@@ -229,11 +364,12 @@ export function reconcile(s, now) {
     });
   }
 
-  // 5. Failed apply job whose artifact is still within retention: report with the re-run command.
+  // 5. Failed apply job whose artifact is still within retention: report with the re-run command. One finding per
+  // attempt: a re-run that fails again is a new failure, and the attempt is what the re-run command names.
   for (const f of s.applyFailures ?? []) {
     if (!f.artifactExpiresAt || time(f.artifactExpiresAt) <= nowMs) continue;
     fix(ctx, {
-      key: `apply-failed:${f.runId}`, check: 5,
+      key: `apply-failed:${f.runId}:${f.attempt ?? 1}`, check: 5,
       message: `apply failed for ${f.agent ?? 'an agent'} (${f.url}); re-run with \`gh run rerun ${f.runId} --failed\` before ${f.artifactExpiresAt}`,
     });
   }
@@ -284,29 +420,44 @@ const cell = (text) => String(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
  * The tracking comment: a readable table and hidden markers (signature, and one attempt marker per item)
  * so the next run keeps the guard. `prev` is the existing comment body, if any.
  */
-export function renderTracking({ findings, repairs, prev, now }) {
+export function renderTracking({ findings, repairs, prev, now, watermark = null }) {
   const sig = signature(findings, repairs);
+  const at = new Date(now).toISOString();
   const attempts = parseAttempts(prev);
-  for (const r of repairs) attempts.set(r.key, { n: r.attempt, at: new Date(now).toISOString() });
+  for (const r of repairs) attempts.set(r.key, { n: r.attempt, at });
+  // A dispatch is a repair that wakes an agent; the ones older than the window fall away.
+  const sweep = repairs.filter((r) => r.effect?.op === 'dispatch');
+  const dispatches = [
+    ...parseDispatches(prev).filter((d) => now - time(d.at) < DISPATCH_WINDOW_MS),
+    ...sweep.map((r) => ({ at, key: r.key })),
+  ];
   const rows = findings.map((f) => `| ${f.check} | \`${f.key}\` | ${f.action}${f.why ? ` (${cell(f.why)})` : ''} | ${cell(f.message)} |`);
   const lines = [
     '### Factory reconcile',
     '',
-    `Checked ${new Date(now).toISOString()}: ${findings.length} finding${findings.length === 1 ? '' : 's'}, ${repairs.length} repair${repairs.length === 1 ? '' : 's'}.`,
+    `Checked ${at}: ${findings.length} finding${findings.length === 1 ? '' : 's'}, ${repairs.length} repair${repairs.length === 1 ? '' : 's'}; ${dispatches.length} repair dispatch${dispatches.length === 1 ? '' : 'es'} in the last 24 h.`,
     '',
     findings.length ? '| Check | Finding | Action | Detail |\n|---|---|---|---|' : 'Nothing is stuck.',
     ...rows,
     '',
+    ...(watermark ? [`<!-- skid-factory:reconcile-watermark=${watermark} -->`] : []),
     `<!-- skid-factory:reconcile-sig=${sig} -->`,
     ...[...attempts.entries()].map(([k, a]) => `<!-- skid-factory:reconcile item=${k} n=${a.n}${a.at ? ` at=${a.at}` : ''} -->`),
+    ...dispatches.map((d) => `<!-- skid-factory:reconcile-dispatch at=${d.at} key=${d.key} -->`),
   ];
-  return { sig, body: lines.join('\n') };
+  return { sig, body: lines.join('\n'), dispatches: { sweep: sweep.length, day: dispatches.length } };
 }
 
-/** The line the job summary ends with: what the write job will do, and why repairs may be report-only. */
-export function scanNote({ trackingIssue, changed }) {
-  if (!trackingIssue) return 'FACTORY_RECONCILE_ISSUE is not set: every repair is report-only, so this run writes nothing to GitHub. Set the variable to the tracking issue to enable repairs.';
-  return changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.';
+/**
+ * The line the job summary ends with: what the scan read, what the write job will do, and why repairs may be
+ * report-only. `window` is the snapshot's runWindow; `dispatches` the counts renderTracking returned.
+ */
+export function scanNote({ trackingIssue, changed, window, dispatches }) {
+  const read = window ? `Runs read: ${window.note}.` : '';
+  const counted = dispatches ? `Repair dispatches: ${dispatches.sweep} this sweep, ${dispatches.day} in the last 24 h.` : '';
+  if (!trackingIssue) return `${read} FACTORY_RECONCILE_ISSUE is not set: every repair is report-only, so this run writes nothing to GitHub. Set the variable to the tracking issue to enable repairs.`;
+  const write = changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.';
+  return [read, counted, write].filter(Boolean).join(' ');
 }
 
 /** The signature of a previously rendered tracking body (null when it has none). */

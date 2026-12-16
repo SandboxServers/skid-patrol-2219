@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decideOutcome, describe, isCompleted, isPreserved, normalizeOutcome, sanitize } from './outcome.mjs';
 import { marker } from './hop.mjs';
-import { validate, stripUnknown } from './validate.mjs';
+import { validate, stripUnknown, readyErrors } from './validate.mjs';
 import { recordRun } from './scorecard-gh.mjs';
 import { CHECK_CLASS, INFRA_CLASSES, describeClass, infraTelemetry, renderInfraComment, retryDecision, runnerStamp } from './infra.mjs';
 import { execute } from './github.mjs';
@@ -55,7 +55,8 @@ function resultIsValid(agent, value) {
   try {
     const schema = JSON.parse(readFileSync(join(SCHEMA_DIR, `${agent}.json`), 'utf8'));
     const { value: kept } = stripUnknown(schema, value);
-    return validate(schema, kept).length === 0;
+    // A ready result must still name its branch and title: the schema leaves them out so a blocked run can omit them (#91).
+    return validate(schema, kept).length === 0 && readyErrors(agent, kept).length === 0;
   } catch { return false; }
 }
 
@@ -228,7 +229,9 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
     try { writeFileSync(join(outDir, 'run.json'), `${JSON.stringify(telemetry, null, 2)}\n`); note('run.json'); }
     catch (e) { note('run.json', e); }
 
-    if (!isCompleted(outcome) && gh) {
+    // A quiet wake (the shadow audit, #165) is read-only toward the PR: whatever its outcome, nothing is posted, patched or
+    // statused. run.json and the ledger below still record it, so the audit's failure is measured, not hidden.
+    if (!isCompleted(outcome) && gh && w.quiet !== true) {
       const subject = w.subject;
       // The start comment: replaced when it is still the placeholder, otherwise kept under the outcome.
       if (w.start) {

@@ -18,6 +18,8 @@ export const LABELS = {
   specApproved: 'spec:approved',
   inPr: 'factory:in-pr',
   halted: 'factory:halted',
+  /** Set only by the factory when every check is green and a human is pinged; removed on any red signal or new head. */
+  ready: 'factory:ready',
   autofix: 'factory:autofix',
   noAutofix: 'factory:no-autofix',
   duplicate: 'duplicate',
@@ -28,6 +30,10 @@ export const LABELS = {
   nits: 'factory:nits',
   // Set while a PR waits on something a human or Lore must supply (see dependency.mjs). Integrated Unreal checks are held.
   awaitingLore: 'awaiting:lore',
+  // Set on a parent issue once its work packages became sub-issues (decompose.mjs). A tracker: it closes with its children.
+  decomposed: 'factory:decomposed',
+  // On the weekly line-review report issue. Never agent-applied: the report is opened and upserted by apply. Never triaged.
+  lineReview: 'factory:line-review',
 };
 
 export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];
@@ -149,3 +155,56 @@ export const PROBE_TIMEOUT_S = 5;
 /** Stage 0 (before checkout) budget and whole-preflight budget, seconds. A preflight over the kill limit is workspace_corrupt. */
 export const PREFLIGHT_BUDGET_S = 30;
 export const PREFLIGHT_KILL_S = 60;
+
+// Incremental review (#122, docs/factory.md#incremental-review). Part 1 only defines the rules: nothing reads
+// these yet, so every review round is full and runtime behaviour is unchanged while the switch is off.
+/** Rollout switch. Off: every review round is a full review. Turned on by the owner on 2026-12-16 as a measured experiment (#122): track the first 20 PRs and compare cost and blocking-finding rates against the full-review baseline. The audit (#165) is wired: a sampled incremental round also gets a shadow full review, so missed findings are counted. */
+export const INCREMENTAL_REVIEW_ENABLED = true;
+/** Fraction of incremental rounds that also get a shadow full review, so missed findings can be counted. 0 = none. */
+export const INCREMENTAL_AUDIT_RATE = 0;
+/**
+ * Escalation sizes, measured on the PR's own change since the last full review (added plus deleted lines, changed
+ * files). Starting values, not tuned: a round over any one of them is a full review.
+ */
+export const INCREMENTAL_THRESHOLDS = { lines: 300, files: 10, baselinePercent: 0.5 };
+/**
+ * Paths whose change forces a full review: trust and architecture boundaries (tokens, permissions, workflow
+ * triggers, routing, effects, the reviewer's own prompt and schema, runner setup). Globs: `**` any depth, `*` one segment.
+ */
+export const REVIEW_BOUNDARY_PATHS = [
+  '.github/**',
+  'factory/lib/routes.mjs',
+  'factory/lib/effects.mjs',
+  'factory/lib/actions.mjs',
+  'factory/lib/policy.mjs',
+  'factory/cli.mjs',
+  'factory/schemas/**',
+  'plugins/skid-factory/agents/**',
+  'plugins/skid-factory/hooks/**',
+  '.claude/**',
+  'scripts/setup/**',
+  '.mcp.json',
+  'package.json',
+];
+/** Caps on the incremental prompt (#122 table): previous comments, characters per comment, carried rules, failing test names. */
+export const INCREMENTAL_LIMITS = { previousComments: 30, commentChars: 1500, contractRules: 40, failingTests: 40 };
+
+// Decomposition of oversized work (#92, docs/factory.md#decomposition). The architect sizes its plan; these numbers
+// decide when a plan must split and what a package may cost. Starting values, not calibrated against run.json.
+export const DECOMPOSITION = {
+  /** An estimate above this must set decomposition_required (about two thirds of cpp-implementer's maxTurns of 120). */
+  decomposeAboveTurns: 80,
+  /** Each package must fit one agent run with headroom. */
+  packageMaxTurns: 60,
+  /** Package counts when a decomposition is required (the schema cap). */
+  minPackages: 2,
+  maxPackages: 8,
+  /** Field limits the validator enforces on top of the schema (the schema carries the same numbers for the agent). */
+  titleMax: 100,
+  scopeMax: 1500,
+  acceptanceMax: 8,
+  acceptanceLineMax: 300,
+  rationaleMax: 500,
+  /** Children created per approval (the schema cap, so a bad plan cannot flood the tracker). */
+  childrenPerApproval: 8,
+};

@@ -64,3 +64,17 @@ test('the republish job never wakes an agent or merges', () => {
   assert.doesNotMatch(job, /cli\.mjs route|cli\.mjs run|merge/);
   assert.doesNotMatch(job, /spec:approved/);
 });
+
+test('workflow_dispatch takes a boolean republish_resume, off by default', () => {
+  assert.match(yml, /republish_resume:\n\s+description: '[^']*'\n\s+type: boolean\n\s+default: false/);
+});
+
+test('the republish job has a 15-minute cap, under the 30-minute claim window', () => {
+  assert.match(republishJob(), /\n    timeout-minutes: 15\n/);
+});
+
+test('republish_resume reaches the CLI through env, never through the run block', () => {
+  const job = republishJob();
+  assert.match(job, /\n          RESUME: \$\{\{ inputs\.republish_resume \}\}\n/);
+  assert.match(job, /if \[ "\$RESUME" = "true" \]; then resume_args=\(--resume\); fi/);
+});

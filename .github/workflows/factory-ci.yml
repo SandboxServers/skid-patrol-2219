@@ -186,7 +186,7 @@ jobs:
           exit 2
       - name: Lore content
         if: steps.dep.outputs.waiting != 'true'
-        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
+        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1 -Require
       - name: Compile Win64
         if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/unreal/build.ps1 *>&1 | Tee-Object -FilePath ci-build-win64.log
