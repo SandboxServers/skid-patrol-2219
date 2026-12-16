@@ -177,6 +177,13 @@ async function writeNits(gh, mutate, { create, check = [] }) {
     if (!issue) {
       if (!create) return null;
       const made = await gh.req('POST', '/repos/{repo}/issues', { title: NITS_TITLE, body: renderNits(mutate(emptyState())).body, labels: [LABELS.nits] });
+      // Two writers can both find no issue and both POST. Re-list: if an older one exists, close ours (best effort)
+      // and merge into the oldest through the normal read-modify-write path on the next attempt.
+      const oldest = await findNitsIssue(gh);
+      if (oldest && oldest.number !== made.number && oldest.number < made.number) {
+        await gh.req('PATCH', `/repos/{repo}/issues/${made.number}`, { state: 'closed' }).catch(() => {});
+        continue;
+      }
       return { number: made.number, created: true };
     }
     // Compare the body, not updated_at: GitHub stamps updated_at to the second, so a same-second write is invisible to it.
