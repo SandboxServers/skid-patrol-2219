@@ -63,8 +63,8 @@ test('the reference track is marked untuned until #86 plays it', () => {
 });
 
 test('the map file exists in the checkout when the content is present', (t) => {
-  if (!existsSync(join(ROOT, 'Content'))) {
-    t.skip('no Content folder in this checkout (maps come from Lore)');
+  if (!existsSync(join(ROOT, 'Content/Maps'))) {
+    t.skip('no Content/Maps folder in this checkout (maps come from Lore; git holds only the story CSVs)');
     return;
   }
   assert.ok(existsSync(join(ROOT, 'Content/Maps/L_Harborline_Course.umap')));
