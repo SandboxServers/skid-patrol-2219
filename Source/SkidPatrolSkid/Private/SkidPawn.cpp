@@ -2,6 +2,7 @@
 
 #include "SkidPawn.h"
 #include "SkidHoverMovementComponent.h"
+#include "SkidHullComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -92,6 +93,23 @@ ASkidPawn::ASkidPawn()
 	SkidMovement = CreateDefaultSubobject<USkidHoverMovementComponent>(TEXT("SkidMovement"));
 	SkidMovement->SetUpdatedComponent(CollisionRoot);
 
+	// The hull is a default subobject: one per skid, with the default spec (shield 100, armour 100).
+	Hull = CreateDefaultSubobject<USkidHullComponent>(TEXT("Hull"));
+
+	// Shield regen runs on the fixed step. Bound in the constructor rather than BeginPlay, so the hull steps before any
+	// combat or run listener in every step, and so it also runs in transient worlds where BeginPlay is not dispatched.
+	// The class default object never steps, so it does not bind.
+	if (!HasAnyFlags(RF_ClassDefaultObject))
+	{
+		HullStepHandle = SkidMovement->OnFixedStep.AddLambda([this](float StepSeconds, int64 /*StepIndex*/)
+		{
+			if (Hull)
+			{
+				Hull->StepFixed(StepSeconds);
+			}
+		});
+	}
+
 	// Visuals read the pose after the movement component has run this frame's steps.
 	PrimaryActorTick.AddPrerequisite(SkidMovement, SkidMovement->PrimaryComponentTick);
 }
@@ -141,6 +159,16 @@ void ASkidPawn::BeginPlay()
 	}
 }
 
+void ASkidPawn::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (SkidMovement && HullStepHandle.IsValid())
+	{
+		SkidMovement->OnFixedStep.Remove(HullStepHandle);
+	}
+	HullStepHandle.Reset();
+	Super::EndPlay(EndPlayReason);
+}
+
 void ASkidPawn::SetSkidInput(float Throttle, float Steer, bool bBoostDrift)
 {
 	if (SkidMovement)
@@ -169,6 +197,23 @@ void ASkidPawn::RequestReset()
 		SkidMovement->ResetInPlace();
 	}
 	++ResetCount;
+}
+
+void ASkidPawn::ResetToTransform(const FTransform& Transform)
+{
+	const FVector Location = Transform.GetLocation();
+	const float HeadingDeg = Transform.Rotator().Yaw;
+	SetActorLocation(Location, false, nullptr, ETeleportType::TeleportPhysics);
+	if (SkidMovement)
+	{
+		SkidMovement->ResetToPose(FVector2D(Location.X, Location.Y), HeadingDeg);
+	}
+	if (VisualRoot && SkidMovement)
+	{
+		VisualRoot->SetWorldLocationAndRotation(SkidMovement->GetPresentationLocation(), FRotator(0.f, SkidMovement->GetPresentationHeadingDeg(), 0.f));
+	}
+	++ResetCount;
+	OnResetToTransformNative.Broadcast();
 }
 
 float ASkidPawn::ArrowLengthForSpeed(float SpeedCmPerSec)

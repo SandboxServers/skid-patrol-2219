@@ -54,6 +54,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Skid")
 	void ResetInPlace();
 
+	/**
+	 * Moves the sim to a 2D pose and clears all motion: velocity, boost cap, held input, the clock and the
+	 * presentation pose. Z stays on the hover plane. Used by ResetToTransform; RequestReset keeps using ResetInPlace.
+	 */
+	void ResetToPose(FVector2D LocationCm, float HeadingDeg);
+
 	/** Sets the model velocity directly. For scripted launches and tests; the next step still applies normal physics. */
 	UFUNCTION(BlueprintCallable, Category = "Skid")
 	void SetSkidVelocity(FVector2D NewVelocity);

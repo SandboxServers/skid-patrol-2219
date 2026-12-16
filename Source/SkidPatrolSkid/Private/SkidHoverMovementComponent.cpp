@@ -108,6 +108,25 @@ void USkidHoverMovementComponent::ResetInPlace()
 	SnapPresentationToSim();
 }
 
+void USkidHoverMovementComponent::ResetToPose(FVector2D LocationCm, float HeadingDeg)
+{
+	SkidState.Velocity = FVector2D::ZeroVector;
+	SkidState.SpeedCap = 0.f;
+	SkidState.HeadingDeg = FRotator::NormalizeAxis(HeadingDeg);
+	HeldInput = FSkidMovementInput();
+	Clock.Reset();
+	LastFrameStepCount = 0;
+	LastHitCount = 0;
+	LastContactNormals.Reset();
+
+	if (UpdatedComponent)
+	{
+		const float Z = bHoverPlaneCaptured ? HoverZ : UpdatedComponent->GetComponentLocation().Z;
+		UpdatedComponent->SetWorldLocationAndRotation(FVector(LocationCm.X, LocationCm.Y, Z), FRotator(0.f, SkidState.HeadingDeg, 0.f).Quaternion(), false, nullptr, ETeleportType::TeleportPhysics);
+	}
+	SnapPresentationToSim();
+}
+
 void USkidHoverMovementComponent::SetSkidVelocity(FVector2D NewVelocity)
 {
 	SkidState.Velocity = NewVelocity;
