@@ -55,6 +55,7 @@ jobs:
     permissions:
       contents: write        # fallback token only: deletes a closed PR's evidence images from the factory-evidence release (route runs trusted default-branch code, no agent)
       issues: write          # fallback token only: halt labels and comments
+      statuses: write        # fallback token only: carried review statuses on a merge-only push (merge-only.mjs)
       pull-requests: read
     outputs:
       wake: ${{ steps.route.outputs.wake }}

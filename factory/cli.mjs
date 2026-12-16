@@ -43,6 +43,7 @@ import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
+import { gatherMergeOnly, ORIGINALITY_TOUCHED } from './lib/merge-only-gh.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
@@ -294,7 +295,23 @@ async function cmdRoute(a) {
   const depPr = event === 'pull_request' && ['unlabeled', 'closed'].includes(payload.action) ? prNumber
     : (event === 'repository_dispatch' && ['build.failed', 'dependency.cleared'].includes(payload.action) ? dispatchPr : undefined);
   const depCtx = depPr && gh ? await prDependencyContext(gh, depPr) : {};
-  const decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, ...depCtx });
+  // A push that only merges the base into a PR: its facts are read live here, and route decides (merge-only.mjs).
+  const mergeOnly = event === 'pull_request' && payload.action === 'synchronize' && gh && payload.pull_request
+    ? await gatherMergeOnly(gh, { number: prNumber, pr: payload.pull_request, before: payload.before, after: payload.pull_request.head?.sha, baseSha: payload.pull_request.base?.sha, touchesOriginality: ORIGINALITY_TOUCHED(files) })
+    : undefined;
+  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, ...depCtx });
+  // A carried review is written to the new head before anyone is told there is nothing to do. If the write fails,
+  // the reviewers run instead: the check fails closed.
+  if (decision.carry && gh) {
+    const c = decision.carry;
+    try {
+      await execute(gh, c.statuses.map((s) => ({ op: 'status', sha: c.sha, pr: c.pr, context: s.context, state: s.state, description: s.description, targetUrl: runUrlOf(), holdOnThreads: true })));
+    } catch (err) {
+      console.error(`carried statuses on #${c.pr} failed, reviewers run instead: ${err.message}`);
+      decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, ...depCtx, mergeOnly: { error: `the carried statuses could not be written (${err.message})` } });
+    }
+  }
+  if (decision.reviewNote) summary(decision.reviewNote);
 
   const threadNumber = payload.issue?.number ?? payload.pull_request?.number ?? payload.client_payload?.pr ?? payload.workflow_run?.pull_requests?.[0]?.number;
   if (decision.clearDependency && gh) {

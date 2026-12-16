@@ -37,7 +37,7 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | `needs-plan` added | architect | hosted |
 | `spec:approved` added **by a human** | `kind:story` story-writer (hosted), `kind:content` content-builder (Windows), `kind:systems`/`bug`/`chore` cpp-implementer (Windows). Refused, with a comment saying why, unless the issue has exactly one kind, no `blocker`, a design brief, and (systems) a module plan | |
 | PR opened / ready | test-engineer (Windows; hosted when every changed file is harness: `factory/`, `plugins/`, `tests/`, `docs/`, `.github/`, non-Unreal `scripts/`, root `.md`/`.json`; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
-| PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
+| PR pushed | code-reviewer; originality-reviewer when story or art-brief files change. A [merge-only push](#merge-only-pushes) (the PR's own change is unchanged; only `main` was merged in) wakes neither: their last verdicts are carried to the new head, and the skip is logged with the SHA it carried from | hosted |
 | `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
 | `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor, unless a [dependency wait](#external-dependencies) holds the Unreal stage or the failure fingerprint matches an earlier diagnosis (then one "Same failure" comment, no wake) | Windows |
 | `build.failed` with stage `unreal` while an `awaiting:lore` wait is set | none: ignored as `waiting on <thing>`; source-only (`harness`) failures still route. A failure in a run whose probe cleared the wait (`dependency_cleared` on the payload) is diagnosed as usual | none |
@@ -185,12 +185,45 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 
 The check runs in its own `ready` job after apply (`factory/lib/ready.mjs`, `node factory/cli.mjs ready`). That job is serialized per PR by the concurrency group `factory-ready-pr-<n>` in `.github/workflows/factory.yml`, so two reviewers that finish together never race: the group has no agent in its key. The check posts the ping first, then re-reads the PR's comments; the lowest comment id carrying this head SHA's marker wins, and a losing post deletes itself and sends no reviewer request or label. It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
+After a [merge-only push](#merge-only-pushes), Factory CI, perf and this check still run on the new head. A carried review is still a pass on the new head, so the check can ping. If the old head already pinged, the new head gets a quiet marker comment only (`<!-- skid-factory:ready sha=… -->` with a note that the review of the earlier commit still stands): no review request, no label, no @mention, so nobody is notified twice for the same change.
+
 ## Acting on reviews
 
 A blocking result never just sits on a pull request:
 
 - **Factory PRs** (`factory/` head branch). When code-reviewer blocks, originality-reviewer finds a beat too close, or perf-sentinel measures a regression, `apply` posts the review and status and then sends a `review.changes` dispatch carrying the blocking points, each with its thread id. `route` reads the PR's first hop marker to find which implementer opened it, and wakes that agent on the PR's branch. It fixes the points, commits, and the factory pushes to the same PR (fast-forward only). The push wakes the reviewers again. Each fix round restarts the hop count at 1 (see Fix rounds below), so the PR halts for a human after `MAX_FIX_ROUNDS` (7) rounds, not after five steps in all. A perf capture that could not run is an `infrastructure_failed` run (see Preflight and infrastructure failures below) and does not wake anyone.
 - **Human PRs**. The factory never pushes a human's branch. When test-engineer adds tests or build-doctor commits a fix, the factory pushes it to `factory/pr-<n>-tests` or `factory/pr-<n>-fix` and opens a pull request into the human's branch; merge it to take the commits. Review comments on a human PR are for the human.
+
+### Merge-only pushes
+
+A `synchronize` event on a pull request whose own change did not move is a merge-only push: someone merged `main` into the branch, and the PR's diff against its base is the same as before. Re-running the reviewers would spend model calls on a change they have already judged, so the route job skips them. The check lives in `factory/lib/merge-only.mjs` (pure) with its GitHub reads in `factory/lib/merge-only-gh.mjs`; the route calls it only for `synchronize`.
+
+On a skip the route job:
+- writes `factory/code-review` (and `factory/originality` when the PR touches story or art-brief paths) on the new head, with the same state as the verdict it carries and the description `Carried forward from <sha7>: …` (at most 140 characters), where `<sha7>` is the head the review was made on;
+- wakes no agent, so no run is recorded and no hop or fix round is counted;
+- leaves Factory CI, perf and the ready check to run on the new head as usual. test-engineer is not woken, since it only runs on `opened` and `ready_for_review`.
+
+A skip is decided only when every one of these holds. Any doubt, or any read that fails, wakes the reviewers as before:
+- the last `factory/code-review` status on the old head is `success` or `failure`, not missing or `pending`; the same holds for `factory/originality` when it applies;
+- the PR's change is unchanged: the compare of the old and new heads against the base gives the same fingerprint of PR files (path, rename origin, status, and the `+`/`-` lines of each patch; hunk headers and context excluded). Main changing nearby lines while the PR's own `+`/`-` lines stay identical is a skip; a hand-resolved conflict that changes the PR's lines is not;
+- the contract pin has not changed since the reviewed head (the pin comment on the linked issue is older than the code-review status);
+- no blocking factory review thread is open when the carried verdict is a pass.
+
+Wake the reviewers (not a skip) when any of these holds:
+- the compare API fails for either head, or a changed file has no `patch` (a pure rename with no content change is fine), or the compare lists 300 or more files (the list may be truncated);
+- a PR file is added, removed or renamed, or any file's `+`/`-` lines differ;
+- a hand-resolved conflict changes the PR's own lines;
+- the contract pin changed after the reviewed head, or its time cannot be read;
+- the old code-review status is missing or `pending`, or originality applies and its status is missing or `pending`;
+- a blocking factory thread is open and the carried verdict is a pass (the reviewers look again rather than carry a pass past an open blocker);
+- the statuses or threads could not be read, or the carried statuses could not be written (the route then re-routes so reviewers run);
+- the event is `opened`, `reopened` or `ready_for_review`. Those are never skipped, and neither are draft or halted PRs or PRs from forks, which route as before.
+
+Carried verdicts chain: a second merge-only push carries the same origin SHA, so the carried-from in the description still names the commit that was reviewed. A failing verdict is carried as failing.
+
+Announced carries: a carry made from a head that already had a ready ping (its `<!-- skid-factory:ready sha=… -->` marker is on the PR) reads `Carried forward from <sha7> (announced): …`. The `(announced)` token is sticky: a carry of an announced review stays announced along the chain, so every later head with a carried review gets the quiet marker and no review request or mention. A head whose review was never announced (for example, CI was red) and that a merge-only push carries from takes the full ping once, and any later carry from that head is announced. Carries written before the token existed are still read through the ping for the review's original head. A carried failure does not send `review.changes` again: the blocking thread is still open and its fix round already ran when it was first posted; the fix is a push that changes the PR's own change, and that wakes the reviewers.
+
+Known limit: the route reads the previous head from the `pull_request` `synchronize` payload's `before` field. Without it the check fails closed and reviewers wake, so the skip never happens and nothing is carried wrongly.
 
 ## Perf truth
 
