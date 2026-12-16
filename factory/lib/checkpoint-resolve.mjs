@@ -9,7 +9,6 @@ import { mkdtempSync, openSync, readSync, closeSync, readFileSync, statSync, exi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CHECKPOINT_MARKER, KEEP_POINTERS, LIMITS, refusePath, restoreDecision, scanSecrets, verifyManifest } from './checkpoint.mjs';
-import { isBotComment } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -32,7 +31,8 @@ export function parsePointers(comments, { bot, now = new Date() } = {}) {
   const found = [];
   const superseded = new Set();
   for (const c of comments ?? []) {
-    if (!isBotComment(c, bot)) continue;
+    // Only the factory bot's own login counts. Any other GitHub App or bot, and any human who pastes the marker, is ignored.
+    if (!bot || c?.author !== bot) continue;
     const body = String(c.body ?? '');
     const sup = SUPERSEDED.exec(body);
     if (sup) { superseded.add(sup[1]); continue; }
@@ -150,7 +150,7 @@ export function validateCheckpoint({ pointer, dir, subject = {}, defaultTip, cur
   if (decision.action === 'refuse') return fail('contract', decision.reason);
   // 5. subject: the issue or PR is still open.
   if (current.subjectOpen !== true) return fail('subject', `${isPr ? 'pull request' : 'issue'} is no longer open`);
-  // 6. patch: refused paths, modes and symlinks; applies cleanly to the tip; no secrets in the diff or the patch.
+  // 6. patch: refused paths, modes and symlinks; applies cleanly to the tip; no secrets in the patch.
   if (patch) {
     const text = patch.toString('utf8');
     const problems = patchProblems(text, manifest.agent);
@@ -160,10 +160,47 @@ export function validateCheckpoint({ pointer, dir, subject = {}, defaultTip, cur
     const secrets = scanSecrets(text);
     if (secrets.length) return fail('patch', `secret scan found ${secrets.join(', ')} in the patch`);
   }
-  const diff = deps.diffText(manifest.base_sha, manifest.tip_sha);
-  const diffSecrets = scanSecrets(diff);
-  if (diffSecrets.length) return fail('secrets', `secret scan found ${diffSecrets.join(', ')} in the bundle diff`);
+  // 7. bundle commits: every commit in base..tip, not only the net diff. Each path a commit adds, changes, renames or
+  // deletes goes through the same refusals as the patch, and each commit's messages and added or removed lines are
+  // scanned for secrets. The agent wrote these commits, so a path it added and later removed is still refused.
+  const commits = deps.commitChanges(manifest.base_sha, manifest.tip_sha);
+  if (commits.error) return fail('paths', `could not list the bundle's commits: ${commits.error}`);
+  const commitProblem = commitProblems(commits.entries, manifest.agent)[0];
+  if (commitProblem) return fail('paths', commitProblem);
+  const commitSecrets = scanSecrets(commits.text);
+  if (commitSecrets.length) return fail('secrets', `secret scan found ${commitSecrets.join(', ')} in the bundle's commits`);
   return { ok: true, manifest, action: decision.action, changed: decision.changed ?? [], drift, reason: decision.reason };
+}
+
+/**
+ * Refusals for one changed path in a bundle commit (`git diff-tree --raw`): the path itself, a symlink, a submodule, a
+ * mode change, or a new file with a mode other than plain 100644. Returns the problems, empty when there are none.
+ */
+export function commitProblems(entries, agent = '') {
+  const problems = [];
+  for (const e of entries) {
+    const r = refusePath(e.path, agent);
+    if (r) problems.push(r);
+    const { srcMode: src, dstMode: dst, path } = e;
+    if (src === '120000' || dst === '120000') problems.push(`symlinks are not carried in a checkpoint: ${path}`);
+    else if (src === '160000' || dst === '160000') problems.push(`submodules are not carried in a checkpoint: ${path}`);
+    else if (src !== '000000' && dst !== '000000' && src !== dst) problems.push(`mode changes are not carried in a checkpoint: ${path}`);
+    else if (src === '000000' && dst !== '000000' && dst !== '100644') problems.push(`new file with mode ${dst} is not carried in a checkpoint: ${path}`);
+  }
+  return problems;
+}
+
+/** Parse `git diff-tree --raw -z --no-renames` output into { srcMode, dstMode, status, path } entries. */
+export function parseRawEntries(z) {
+  const tokens = String(z ?? '').split('\0');
+  const out = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const m = /^:(\d{6}) (\d{6}) \S+ \S+ (\S+)$/.exec(tokens[i]);
+    if (!m) continue;
+    const path = tokens[++i];
+    if (path) out.push({ srcMode: m[1], dstMode: m[2], status: m[3], path });
+  }
+  return out;
 }
 
 function readIfSmall(path, max) {
@@ -216,8 +253,24 @@ export function gitDeps(repo, { defaultRef = 'origin/main' } = {}) {
         return ap.status === 0 ? null : (ap.stderr || 'apply failed').trim();
       } finally { rmSync(dir, { recursive: true, force: true }); }
     },
-    diffText(base, tip) {
-      return run(['diff', `${base}`, `${tip}`]).stdout ?? '';
+    /**
+     * Every commit in base..tip: the raw entries (paths, modes, renames and deletes as two entries, no rename detection)
+     * and the text a secret scan reads: each commit's messages and its added or removed lines. Merges are included.
+     */
+    commitChanges(base, tip) {
+      const revs = run(['rev-list', '--reverse', `${base}..${tip}`]);
+      if (revs.status !== 0) return { error: (revs.stderr || 'rev-list failed').trim(), entries: [], text: '' };
+      const entries = [];
+      for (const sha of revs.stdout.split('\n').filter(Boolean)) {
+        const dt = run(['diff-tree', '-r', '-z', '--root', '--no-renames', '--no-commit-id', '-m', sha]);
+        if (dt.status !== 0) return { error: (dt.stderr || 'diff-tree failed').trim(), entries: [], text: '' };
+        entries.push(...parseRawEntries(dt.stdout));
+      }
+      const messages = run(['log', '--format=%B', '--reverse', `${base}..${tip}`]);
+      const patches = run(['log', '-p', '-m', '--format=', '--no-color', '--reverse', `${base}..${tip}`]);
+      if (messages.status !== 0 || patches.status !== 0) return { error: 'git log failed for the bundle commits', entries: [], text: '' };
+      const changed = (patches.stdout ?? '').split('\n').filter((l) => l.startsWith('+') || l.startsWith('-')).join('\n');
+      return { entries, text: `${messages.stdout ?? ''}\n${changed}` };
     },
   };
 }

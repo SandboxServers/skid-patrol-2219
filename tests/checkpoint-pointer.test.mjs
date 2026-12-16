@@ -123,6 +123,24 @@ test('a human comment that copies the pointer format is not a pointer: it neithe
   assert.deepEqual(writesOf(counted).map((c) => c.method), ['POST']);
 });
 
+test('a pointer from another bot or app, with the factory marker, is not a pointer: it neither blocks the post nor counts toward retention', async () => {
+  const m = manifestFor('101');
+  // A different bot account (and a login that only looks like the factory's) is `Bot`-typed; the author must equal the factory bot's login.
+  const otherBot = (id, login) => ({
+    id, body: pointerComment({ runId: '101', artifact: ARTIFACT, integrity: m.integrity, expires: '2099-01-01' }),
+    user: { login, type: 'Bot' }, created_at: '2026-12-01T00:00:00Z',
+  });
+  const gh = fakeGh([otherBot(7101, 'other-app[bot]'), otherBot(7102, 'factory-bot[bot]x')]);
+  const r = await postPointer({ gh, subject: SUBJECT, manifest: m, agent: AGENT, artifact: ARTIFACT, runId: '101', bot: BOT });
+  assert.equal(r.posted, true, 'a pointer from another bot does not stand in for the factory pointer');
+
+  const forged = Array.from({ length: 2 }, (_, i) => otherBot(7200 + i, `intruder${i}[bot]`));
+  const pointers = Array.from({ length: 4 }, (_, i) => botPointer(100 + i, `old${i}`, `2026-12-0${i + 2}T00:00:00Z`));
+  const counted = fakeGh([...pointers, ...forged]);
+  const r2 = await postPointer({ gh: counted, subject: SUBJECT, manifest: m, agent: AGENT, artifact: ARTIFACT, runId: '101', bot: BOT });
+  assert.deepEqual(r2.superseded, [], 'the forged Bot-typed pointers do not count: four bot pointers and the new one fit within five');
+});
+
 test('retention: the sixth live pointer supersedes the oldest one, and only that one is edited', async () => {
   const gh = fakeGh();
   for (let i = 1; i <= 5; i += 1) {

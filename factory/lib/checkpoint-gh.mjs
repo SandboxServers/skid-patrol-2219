@@ -4,7 +4,7 @@
 // so tests can run it against a fake API.
 import { CHECKPOINT_MARKER, KEEP_POINTERS, RETENTION_DAYS, pinFromContract, pointerComment, verifyManifest } from './checkpoint.mjs';
 import { parsePointers, planRetention, resolveCheckpoint, supersededBody, gitDeps as realGitDeps } from './checkpoint-resolve.mjs';
-import { findAmendments, isAmendment, isBotComment, resolveContract } from './contract.mjs';
+import { findAmendments, isAmendment, resolveContract } from './contract.mjs';
 import { factoryBotLogin, LABELS } from './config.mjs';
 import { issueContext, linkedIssueNumber, resolveAmendPermissions } from './github.mjs';
 import { existsSync, statSync } from 'node:fs';
@@ -13,8 +13,8 @@ import { join } from 'node:path';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * A raw GitHub comment as the trusted-side checks read it: the author's login and type (so a bot is recognised by
- * `isBotComment`), the body, and the creation time (`created_at`, which `parsePointers` sorts by). `gh.paged` returns
+ * A raw GitHub comment as the trusted-side checks read it: the author's login (a pointer counts only when it equals the
+ * factory bot's login), the body, and the creation time (`created_at`, which `parsePointers` sorts by). `gh.paged` returns
  * the raw shape, so every list read here goes through this first.
  */
 export function normaliseComment(c) {
@@ -49,9 +49,12 @@ export async function liveContract(gh, ctx) {
   const perms = await resolveAmendPermissions(gh, ctx.comments);
   const denied = { allowed: false, permission: 'unknown' };
   const found = findAmendments(ctx, { canAmend: (c) => perms.get(c.author) ?? denied, bot: factoryBotLogin() });
-  const pin = pinFromContract({
-    brief: live.brief, plan: live.plan, amendments: found.amendments.map((a) => ({ id: a.id, sha256: a.sha256 })),
-  });
+  // The current pin stays authoritative: the live list is the pinned amendments (`live.amendments`, already checked
+  // against their hashes) that are still live. An amendment added after approval but not yet pinned is not part of
+  // the contract, so it is not a change; a pinned one that was withdrawn is.
+  const liveIds = new Set(found.amendments.map((a) => Number(a.id)));
+  const pinnedLive = (live.amendments ?? []).filter((a) => liveIds.has(Number(a.id))).map((a) => ({ id: a.id, sha256: a.sha256 }));
+  const pin = pinFromContract({ brief: live.brief, plan: live.plan, amendments: pinnedLive });
   // Every amendment comment on the issue, keyed by its id as a string: the ids a checkpoint can record or the
   // live list can change. An id with no comment, or whose author the live check does not allow, stays unpermitted.
   const addedByTriagePlus = {};
@@ -151,7 +154,8 @@ export async function postPointer({ gh, subject, manifest, notKept = false, agen
   if (!plan.ok) return { posted: false, superseded: [], reason: plan.reason };
   const path = `/repos/{repo}/issues/${subject.number}/comments`;
   const before = (await gh.paged(path)).map(normaliseComment);
-  const already = before.some((c) => isBotComment(c, bot) && (CHECKPOINT_MARKER.exec(String(c.body ?? ''))?.[1] === plan.runId));
+  // Only the factory bot's own pointer for this run counts: a third-party bot or a human who pastes the marker does not.
+  const already = before.some((c) => c?.author === bot && (CHECKPOINT_MARKER.exec(String(c.body ?? ''))?.[1] === plan.runId));
   if (!already) {
     const lines = [pointerComment({ runId: plan.runId, artifact, integrity: plan.integrity, expires: plan.expires })];
     if (plan.truncated) lines.push(`Checkpoint for run ${plan.runId} is truncated. Surfaced for a human to read: it is never resumed automatically.`);

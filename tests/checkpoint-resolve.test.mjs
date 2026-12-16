@@ -2,13 +2,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CHECKPOINT_MARKER, pinFromContract, refusePath, sealManifest } from '../factory/lib/checkpoint.mjs';
 import {
-  gitDeps, parsePointers, patchProblems, planRetention, readBundleHeader, resolveCheckpoint, supersededBody, validateCheckpoint,
+  commitProblems, gitDeps, parsePointers, parseRawEntries, patchProblems, planRetention, readBundleHeader, resolveCheckpoint, supersededBody, validateCheckpoint,
 } from '../factory/lib/checkpoint-resolve.mjs';
 
 const BOT = 'factory-bot[bot]';
@@ -23,15 +23,16 @@ function git(repo, args) {
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
 /** A repo with main at `base`, and factory/issue-91 one commit ahead at `tip`; a sealed checkpoint of that branch. */
-function fixture({ patch = null, tipB = 'b\n', contract = CONTRACT, truncated = false, agent = 'cpp-implementer', runId = '101' } = {}) {
+function fixture({ patch = null, tipB = 'b\n', contract = CONTRACT, truncated = false, agent = 'cpp-implementer', runId = '101', setup = null } = {}) {
   const repo = mkdtempSync(join(tmpdir(), 'ckpt-repo-'));
   git(repo, ['init', '-q', '-b', 'main']);
   writeFileSync(join(repo, 'a.txt'), 'a\n');
   git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'base']);
   const base = git(repo, ['rev-parse', 'HEAD']);
   git(repo, ['checkout', '-q', '-b', 'factory/issue-91']);
-  writeFileSync(join(repo, 'b.txt'), tipB);
-  git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'tip']);
+  // `setup(repo)` makes the branch's commits instead of the default single commit, for the bundle-commit tests.
+  if (setup) setup(repo);
+  else { writeFileSync(join(repo, 'b.txt'), tipB); git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'tip']); }
   const tip = git(repo, ['rev-parse', 'HEAD']);
   git(repo, ['checkout', '-q', 'main']);
   const dir = mkdtempSync(join(tmpdir(), 'ckpt-dir-'));
@@ -230,4 +231,129 @@ test('a missing artifact and an expired pointer are skipped with a named reason'
   const r = resolveCheckpoint({ pointers, load: () => null, subject: ISSUE, defaultTip: f.base, current: live(), deps: f.deps });
   assert.equal(r.chosen, null);
   assert.deepEqual(r.skipped.map((s) => s.step), ['artifact', 'expiry']);
+});
+
+test('a pointer from a third-party bot or an app is ignored, even with a valid marker and expiry', () => {
+  const body = `<!-- skid-factory:checkpoint run=7 artifact=factory-x-checkpoint integrity=${'e'.repeat(64)} -->\nexpires 2099-01-01`;
+  const comments = [
+    { id: 1, author: 'other-app[bot]', authorType: 'Bot', created_at: '2026-01-01T00:00:00Z', body },
+    { id: 2, author: 'factory-bot-impostor', authorType: 'Bot', created_at: '2026-01-02T00:00:00Z', body },
+    { id: 3, author: 'someone', authorType: 'Bot', created_at: '2026-01-03T00:00:00Z', body },
+    { id: 4, author: BOT, authorType: 'Bot', created_at: '2026-01-04T00:00:00Z', body: body.replace('run=7', 'run=8') },
+  ];
+  assert.deepEqual(parsePointers(comments, { bot: BOT, now: new Date('2026-06-01T00:00:00Z') }).map((p) => p.runId), ['8']);
+});
+
+test('a superseded marker from another bot cannot supersede the factory pointer', () => {
+  const body = `<!-- skid-factory:checkpoint run=9 artifact=a integrity=${'f'.repeat(64)} -->\nexpires 2099-01-01`;
+  const comments = [
+    { id: 1, author: BOT, authorType: 'Bot', created_at: '2026-01-01T00:00:00Z', body },
+    { id: 2, author: 'other-app[bot]', authorType: 'Bot', created_at: '2026-01-02T00:00:00Z', body: supersededBody('9') },
+  ];
+  assert.deepEqual(parsePointers(comments, { bot: BOT, now: new Date('2026-06-01T00:00:00Z') }).map((p) => p.runId), ['9']);
+});
+
+// Bundle-commit refusals (#91 part 2b-i): every commit in base..tip is checked, not only the net diff.
+const TOKEN = `ghp_${'a'.repeat(36)}`;
+const commitTip = (repo) => {
+  writeFileSync(join(repo, 'b.txt'), 'b\n'); git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'tip']);
+};
+
+test('a bundle commit that adds a workflow file and a later commit removes it is refused', () => {
+  const f = fixture({ setup: (repo) => {
+    mkdirSync(join(repo, '.github/workflows'), { recursive: true });
+    writeFileSync(join(repo, '.github/workflows/x.yml'), 'on: push\n');
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'add workflow']);
+    git(repo, ['rm', '-q', '.github/workflows/x.yml']); git(repo, ['commit', '-q', '-m', 'remove workflow']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'paths');
+  assert.match(r.reason, /workflow files/);
+});
+
+test('a bundle commit that adds a binary asset is refused', () => {
+  const f = fixture({ setup: (repo) => {
+    mkdirSync(join(repo, 'Content/Maps'), { recursive: true });
+    writeFileSync(join(repo, 'Content/Maps/Test.uasset'), Buffer.from([0, 1, 2, 3]));
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'asset']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'paths');
+  assert.match(r.reason, /binary assets/);
+});
+
+test('a bundle commit that renames a file to a story CSV is refused for a non-story agent', () => {
+  const f = fixture({ setup: (repo) => {
+    mkdirSync(join(repo, 'Content/Data/Story'), { recursive: true });
+    git(repo, ['mv', 'a.txt', 'Content/Data/Story/x.csv']); git(repo, ['commit', '-q', '-m', 'rename']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'paths');
+  assert.match(r.reason, /story data/);
+});
+
+test('a bundle commit with a symlink is refused', () => {
+  const f = fixture({ setup: (repo) => {
+    symlinkSync('a.txt', join(repo, 'link.txt'));
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'link']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'paths');
+  assert.match(r.reason, /symlinks/);
+});
+
+test('a bundle commit with a new executable file is refused', () => {
+  const f = fixture({ setup: (repo) => {
+    writeFileSync(join(repo, 'run.sh'), 'echo hi\n'); chmodSync(join(repo, 'run.sh'), 0o755);
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'script']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'paths');
+  assert.match(r.reason, /new file with mode 100755/);
+});
+
+test('a bundle commit that changes a file mode is refused', () => {
+  const f = fixture({ setup: (repo) => {
+    writeFileSync(join(repo, 'run.sh'), 'echo hi\n');
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'script']);
+    chmodSync(join(repo, 'run.sh'), 0o755);
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'chmod']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'paths');
+  assert.match(r.reason, /mode changes/);
+});
+
+test('a secret added in one bundle commit and removed in a later one is still refused', () => {
+  const f = fixture({ setup: (repo) => {
+    writeFileSync(join(repo, 'secret.txt'), `${TOKEN}\n`);
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'oops']);
+    git(repo, ['rm', '-q', 'secret.txt']); git(repo, ['commit', '-q', '-m', 'remove']);
+    commitTip(repo);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'secrets');
+  assert.match(r.reason, /github token/);
+});
+
+test('a secret in a bundle commit message is refused', () => {
+  const f = fixture({ setup: (repo) => {
+    writeFileSync(join(repo, 'b.txt'), 'b\n'); git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', `note ${TOKEN}`]);
+  } });
+  const r = check(f);
+  assert.equal(r.step, 'secrets');
+});
+
+test('commitProblems and parseRawEntries read paths, renames, deletes and modes', () => {
+  const raw = ':100644 000000 aaa bbb D\0old.txt\0:000000 100644 aaa bbb A\0new.txt\0:100644 100644 aaa bbb M\0same.txt\0';
+  const entries = parseRawEntries(raw);
+  assert.deepEqual(entries.map((e) => [e.path, e.srcMode, e.dstMode]), [['old.txt', '100644', '000000'], ['new.txt', '000000', '100644'], ['same.txt', '100644', '100644']]);
+  assert.deepEqual(commitProblems(entries, 'cpp-implementer'), []);
+  assert.equal(commitProblems(parseRawEntries(':000000 100644 aaa bbb A\0.github/workflows/x.yml\0'))[0].startsWith('workflow files'), true);
 });
