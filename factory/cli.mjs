@@ -42,7 +42,7 @@ import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linked
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
-import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
+import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract, supersedesOf } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS, INCREMENTAL_REVIEW_ENABLED } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
@@ -449,7 +449,9 @@ async function cmdRoute(a) {
     for (const a of amend.amendments) summary(`Amendment ${a.id} by ${a.author} accepted (REST-list association: ${restAssociation(approvalCtx, a.id)}).`);
     for (const i of amend.ignored) summary(`Amendment ${i.id} by ${i.author} ignored: ${i.reason} (REST-list association: ${i.association ?? restAssociation(approvalCtx, i.id)}).`);
     for (const w of amend.withdrawn) summary(`Amendment ${w.id} by ${w.author} withdrawn.`);
-    const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted });
+    for (const s of amend.effective.superseded) summary(`Comment ${s.target}${s.item ? ` item ${s.item}` : ''} superseded by amendment ${s.by}.`);
+    for (const n of amend.effective.noop) summary(`Amendment ${n.by} listed, no effect: ${n.reason}.`);
+    const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted, superseded: amend.effective.superseded, noop: amend.effective.noop });
     const notes = amend.ignored
       .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, association: i.association, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
       .filter(Boolean);
@@ -548,10 +550,13 @@ export async function routeComment(gh, payload, decision) {
   const seen = `REST-list association: ${restAssociation(ctx, amend.commentId)}; payload association: ${payloadAssoc}`;
   if (!accepted && !ign) { summary(`Amendment ${who} is not on the issue; nothing to say (${seen}).`); return; }
   const pin = latestPinRecord(ctx, { bot });
+  // The new comment's own supersedes lines: the stale notice says they take effect only on re-approval.
+  const own = (ctx.comments ?? []).find((c) => c.id === amend.commentId);
+  const supersedes = own ? supersedesOf(own.body).filter((s) => s.target != null) : [];
   const note = amendNotice({
     issue: number, commentId: amend.commentId, pin: pin?.pin ?? null, pinCommentId: pin?.id, pinAt: pin?.at,
     allowed: accepted, reason: ign?.reason, association: ign?.association ?? restAssociation(ctx, amend.commentId),
-    alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId),
+    alreadyPosted: noticePosted(ctx, bot, accepted ? 'stale' : 'ignored', amend.commentId), supersedes,
   });
   if (note) await execute(gh, [note]);
   const outcome = note ? 'notice posted' : `nothing to post (${accepted ? 'accepted' : ign.reason})`;
@@ -795,8 +800,13 @@ export async function cmdRun(a, { gh: given } = {}) {
   let amendments;
   if (context && gh && PRE_APPROVAL_AGENTS.has(agent) && w.subject?.type === 'issue') {
     const found = await amendmentsFor(gh, context);
-    amendments = { pinned: false, list: found.amendments.map(({ id, author, body }) => ({ id, author, body })) };
-    summary(`${found.amendments.length} amendment(s) to fold in; ${found.ignored.length} ignored.`);
+    // The active set, raw: prompts render each body with its superseded items replaced by placeholders.
+    amendments = {
+      pinned: false,
+      list: found.effective.active.map(({ id, author, body, supersededItems }) => ({ id, author, body, supersededItems })),
+      superseded: found.effective.superseded,
+    };
+    summary(`${found.effective.active.length} amendment(s) to fold in; ${found.effective.superseded.length} superseded; ${found.ignored.length} ignored.`);
   }
   // Reviewers and the test-engineer are told a known external wait (and not to report it as a defect).
   const dependency = (agent === 'code-reviewer' || agent === 'test-engineer') && gh && w.subject?.number

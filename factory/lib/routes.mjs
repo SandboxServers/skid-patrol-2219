@@ -4,7 +4,7 @@
 import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
-import { isAmendment } from './contract.mjs';
+import { isAmendment, refusalForEdges } from './contract.mjs';
 import { mergeOnlyVerdict } from './merge-only.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
@@ -209,7 +209,7 @@ export const amendMarker = (kind, id) => `<!-- skid-factory:amend-${kind} id=${N
  * act on. With a pin, an authorised one is reported as not pinned: the factory keeps working from the pin.
  * @returns {null | { op: 'comment', issue, body }}
  */
-export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, association, alreadyPosted = false }) {
+export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt, allowed, reason, association, alreadyPosted = false, supersedes = [] }) {
   if (alreadyPosted) return null;
   if (!allowed) {
     if (!notifies(reason)) return null;
@@ -220,7 +220,15 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
   }
   if (!pin) return null;
   const from = `the pin taken at ${pinAt ?? 'an earlier time'}${pinCommentId ? ` (comment ${pinCommentId})` : ''}`;
-  const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}. Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
+  // A supersedes line takes effect only once the issue is re-approved, so say so rather than imply it already applies.
+  // Name each target the line would supersede, so the author can see which amendment or item is at stake.
+  const targets = supersedes
+    .filter((s) => s && s.target != null)
+    .map((s) => `amendment ${Number(s.target)}${s.item != null ? ` item ${Number(s.item)}` : ''}`);
+  const effect = targets.length
+    ? ` It would supersede ${targets.join(', ')}. Its supersedes line takes effect only when the issue is re-approved.`
+    : '';
+  const body = `Amendment ${Number(commentId)} is not pinned. The factory keeps working from ${from}.${effect} Remove and re-add \`${LABELS.specApproved}\` to pin it.`;
   return { op: 'comment', issue, body: `${body}\n\n${amendMarker('stale', commentId)}` };
 }
 
@@ -364,6 +372,8 @@ function routeWake(event, payload, ctx = {}) {
       if (!ctx.spec?.brief) return refuse('the issue has no design brief (a `## Design brief` comment by the factory or a project member)');
       if (kinds[0] === 'systems' && !ctx.spec.plan) return refuse('a systems issue needs a module plan (a `## Module plan` comment) before approval');
       if (ctx.amend?.overLimit) return refuse(ctx.amend.overLimit);
+      // A supersedes line that names nothing, a later comment, or an item the target lacks cannot be applied: refuse, never guess.
+      if (ctx.amend?.effective?.invalid?.length) return refuse(refusalForEdges(ctx.amend.effective.invalid));
       // A work package waits for every blocker it was given (#92). The notice names the open ones, so a human sees the order.
       const pkg = packageMarkerOf(issue.body, issue.user?.login, bot);
       if (pkg) {

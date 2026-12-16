@@ -29,7 +29,8 @@ export function wakeRecord(w = {}, { agent, round = 0 } = {}) {
 export function pinsRecord(contract) {
   if (!contract) return {};
   const pin = (p) => (p ? { id: Number(p.id), sha256: String(p.sha256) } : null);
-  return { brief: pin(contract.brief), plan: pin(contract.plan), amendments: (contract.amendments ?? []).map(pin) };
+  // Every pinned amendment, superseded ones included: the pin records what was approved, not only what is active.
+  return { brief: pin(contract.brief), plan: pin(contract.plan), amendments: (contract.pinnedAmendments ?? contract.amendments ?? []).map(pin) };
 }
 
 /** base.json: the remote tip of the branch the bundle was cut against (null for a branch that does not exist yet). */
