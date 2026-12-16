@@ -8,6 +8,7 @@
 #include "SkidInterceptRun.generated.h"
 
 class ASkidCourier;
+class ASkidFalseSign;
 class ASkidGateMarker;
 class ASkidPawn;
 class ASkidPatrolPlayerController;
@@ -103,6 +104,12 @@ public:
 	const FSkidInterceptObjective* GetObjective() const { return Objective.Get(); }
 
 	ASkidCourier* GetCourier() const { return Courier; }
+
+	/** The false sign at the fork, one per run. Null before InitRun and after DestroyFalseSign. */
+	ASkidFalseSign* GetFalseSign() const { return FalseSign.Get(); }
+
+	/** Destroys the false sign. The game mode calls it when it replaces this run. */
+	void DestroyFalseSign();
 	const TArray<TObjectPtr<ASkidGateMarker>>& GetMarkers() const { return Markers; }
 	const USkidCourierRoute* GetRoute() const { return Route; }
 	bool IsBoundToSkid() const { return Skid.IsValid(); }
@@ -122,6 +129,8 @@ private:
 	void RestartRun();
 	void ResetObjective();
 	void ReconfigureMarkers();
+	/** Rebuilds the sign from the route: its place, its true branch, and its flip cleared. */
+	void ReconfigureFalseSign();
 	bool FindStartTransform(FTransform& OutTransform) const;
 
 	UPROPERTY(Transient)
@@ -132,6 +141,9 @@ private:
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<ASkidGateMarker>> Markers;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ASkidFalseSign> FalseSign;
 
 	TUniquePtr<FSkidInterceptObjective> Objective;
 	FSkidMissionResult Result;

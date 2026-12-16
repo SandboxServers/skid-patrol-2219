@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "SkidCourierRoute.h"
+#include "SkidWayfindingCues.h"
 #include "SkidGateMarker.generated.h"
 
 class UStaticMeshComponent;
@@ -25,7 +26,7 @@ public:
 	void Configure(ESkidCourseBranch Branch, const FTransform& At);
 
 	/** A steady pulse in [0,1], periodic in Seconds. Pure. */
-	static float PulseIntensity(double Seconds, double PeriodSeconds = 0.8);
+	static float PulseIntensity(double Seconds, double PeriodSeconds = SkidWayfindingCues::PulseCue().PulsePeriodSeconds);
 
 	/** The chevron's yaw in degrees, relative to the marker. Pure. */
 	static float ChevronYawFor(ESkidCourseBranch Branch);
@@ -36,9 +37,9 @@ public:
 	/** The chevron's yaw as placed, in degrees. Tests read it. */
 	float GetChevronYawDeg() const;
 
-	/** Seconds between pulses of the ring. */
+	/** Seconds between pulses of the ring. Defaults to the pulse cue's period. */
 	UPROPERTY(EditAnywhere, Category = "Marker", meta = (ClampMin = "0.01"))
-	float PulsePeriodSeconds = 0.8f;
+	float PulsePeriodSeconds = SkidWayfindingCues::PulseCue().PulsePeriodSeconds;
 
 	virtual void Tick(float DeltaSeconds) override;
 
