@@ -188,7 +188,9 @@ An implementer that reports `ready` but pushed no commits gets a "Blocked" comme
 
 ## Run telemetry
 
-Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (`result`, `stopped` or `failed`), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. The apply job folds each `run.json` into a scorecard (below).
+Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (one of the nine in [Outcomes](#outcomes)), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. The finalize step decides the outcome and writes it into `run.json`, and the start comment shows the same word. Older runs recorded `result`, `stopped` or `failed`; these are read as `completed`, `blocked` and `agent_failed`, and never rewritten. The apply job folds each `run.json` into a scorecard (below).
+
+The run also leaves small records beside the result, so a later step can act without re-reading the thread: `out/wake.json` (what woke the run: agent, hop, round, event, subject), `out/pins.json` (the brief and plan hashes the run was approved against), `out/base.json` (the remote branch tip before the push), and `out/failure.json` (a failed push or apply: the step, its exit code and a sanitized error class, never raw git output). `run.json` is only in the full artifact; the preserved artifact below has the records a republish needs and no telemetry.
 
 ### Scorecards
 
@@ -196,20 +198,58 @@ While an issue or PR is open the apply job only adds each run (stopped ones too)
 
 For a retro, `node factory/cli.mjs scorecard report [--limit 100] [--json]` adds every ledger up: cost per agent and model, cost per merged PR, human commits per merged PR (a rework proxy) and the most expensive items. `scorecard --pr <n>` or `--issue <n>` publishes one card early. Writes are checked by reading them back and retried, duplicate cards are folded into one, failed and stale-dropped runs are recorded too, and the ledger is trimmed (oldest first) to stay inside a comment. Agents never see the ledger in their issue context. Review threads are counted too: factory threads opened, resolved, reopened and still open, with the rounds from open to resolve, and human threads for context. Costs are the CLI's estimates. Nothing here calls a model, and a failure to write a card never fails a job.
 
+## Outcomes
+
+Every run ends in one named outcome. The vocabulary lives in `factory/lib/outcome.mjs`, and nothing else invents these strings. The finalize step (`cli.mjs finalize`, always run, even after a failure or cancel) reads what the run left behind, decides the outcome, writes it to `run.json` and the start comment, and says which writes landed.
+
+| Outcome | Meaning | What happens next |
+|---|---|---|
+| `completed` | The result was validated and published. | Nothing. |
+| `blocked` | The factory stopped before the work could finish (a pinned contract was edited, a prerequisite was missing, or the agent reported a blocker). | A human fixes the named cause. For a pinned contract change, edit the contract, then remove and re-add `spec:approved`. |
+| `rejected` | The factory refused the request itself (a non-human approval, an issue with no single kind). | A human corrects the issue and re-applies the label. |
+| `stale` | The PR head moved or the PR closed while the agent ran, so its result was dropped. | None; the new head gets its own run. |
+| `cancelled` | The Actions run was cancelled. | Re-trigger the event, or re-add the label. |
+| `agent_failed` | The model run failed: non-zero exit, timeout, or no structured output. | Re-run the step. This is the only outcome where a fresh model call is the recovery. |
+| `validation_failed` | The saved result or bundle failed validation, or a republish pre-flight check refused. | A maintainer reads the run log. Do not republish. |
+| `publication_failed` | The work is finished and saved, but GitHub refused a write. | A maintainer runs `republish` (below). No new model call. |
+| `permission_denied` | GitHub refused the write because the token lacks the `workflows` permission (or another 403). | A maintainer grants the permission, then runs `republish`. No new model call. |
+
+Two rules decide the tricky cases. A `permission_denied` is only a refusal that names the `workflows` permission or returns 403; any other failed write is `publication_failed`. And `stale` and `permission_denied` take precedence over `publication_failed`, because they say more about what to do.
+
+**Preserved runs.** `publication_failed` and `permission_denied` are the two preserved outcomes. Their result, branch bundle and records go into the artifact `factory-<agent>-preserved`, kept 30 days (the start comment says when it expires). Nothing else is preserved: a failed agent run has no finished work to keep.
+
+**Workflows-permission caveat.** Until the factory App is granted `workflows` (tracked in #60), a push that changes `.github/workflows/factory.yml` will be refused, and the run ends `permission_denied`. Its bundle is preserved. A human with the permission publishes it with `republish`; the factory does not retry on its own.
+
+## Republishing a preserved run
+
+`republish` publishes the saved work of a run whose write failed, without another model call. It is human-only: a person dispatches the factory workflow with `republish_run` (the run id) and `agent` (for example `cpp-implementer`). The `republish` job in `factory.yml` downloads the preserved artifact (falling back to the full artifact, whose `run.json` must show a preserved outcome for the same run id) and runs `node factory/cli.mjs republish --run <id> --agent <agent> --out out`.
+
+Before anything is pushed or written, republish refuses, with the outcome and reason it records:
+
+- **A bot actor** (`GITHUB_ACTOR` ending in `[bot]`) is refused as `permission_denied`. Only a person may republish.
+- **A run that is not preserved** (anything but `publication_failed` or `permission_denied`) is refused as that outcome: republish cannot turn a `completed` or `blocked` run into a write.
+- **A missing or mismatched record** is `validation_failed`: no `wake.json`, the wrong `--agent`, a `run.json` for a different run id, no `result.json` or `branch.bundle`, a bundle that does not verify, or no `base.json`.
+- **A moved branch or closed issue** is `stale`: the live remote tip is neither the saved head nor the tip recorded before the run, or the issue is closed.
+- **A contract no longer approved** is `blocked`: the issue no longer carries `spec:approved`, or the pinned brief or plan no longer matches its hash.
+
+Only then does it push the bundle (if the remote does not already have it), create or update the PR, and record the republish on the start comment and in the scorecard as `republished_from` the original run. A republish that fails again writes `out/republish/failure.json` and ends in `permission_denied` or `publication_failed`.
+
+Republish never adds `spec:approved` and never merges. Those stay human gates: a person approves the spec before the run, and a person merges after it. To see what a republish would do without writing anything, run it with `--dry-run`; it prints the plan as JSON and makes no GitHub write.
+
 ## Fix rounds
 
 A blocking review starts a **fix round**, by either fixer: the implementer on a `factory/` branch, the review-fixer on an opted-in human PR. A PR gets up to `MAX_FIX_ROUNDS` (7). Rounds 1 to 4 run on Haiku and rounds 5 to 7 on Sonnet (`HAIKU_FIX_ROUNDS`, `fixModel()` in `routes.mjs`), at each agent's own effort. A round follows the reviewer's exact findings, so it starts cheap; a fix that Haiku could not land in four rounds gets the stronger model. The round count rides on every factory marker (`round=N`) and in the `review.changes` payload. Within a round the fixer answers each open thread, and the reviewer that opened it closes it on the next review (see Review threads). Each round restarts the hop count at 1, so the five-step cap applies inside a round, and the seven-round cap applies to the PR. When the rounds are used up the PR gets `factory:halted` and a comment; remove the label to allow more.
 
 ## Run transcripts
 
-The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json` and Lore assets. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or reports a denied tool, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
+The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json`, the `out/` records and Lore assets. A run whose publish failed also uploads `factory-<agent>-preserved` (30 days; see [Republishing a preserved run](#republishing-a-preserved-run)), which holds only the result, bundle and records a republish needs. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or reports a denied tool, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
 
 Models and reasoning effort per agent are in `ROSTER` and in each agent's frontmatter; a test fails if they disagree.
 
 ## Safety rails
 
 - **Amendments are trusted only from project members.** `/amend` and `/withdraw` count only with live triage-or-higher permission, read from the collaborator permission endpoint. The `author_association` field only drops clear outsiders (`FIRST_TIMER`, `FIRST_TIME_CONTRIBUTOR`) and is logged, not trusted, because the App token has shown the owner as `NONE` and as `CONTRIBUTOR`. The route job handles `issue_comment` created events only; edits are not routed. A stale or ignored amendment gets a notice and wakes no agent.
-- **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges.
+- **Two human gates**: only a human adding `spec:approved` starts implementation (a bot adding it halts the issue), and only a human merges. Republishing a preserved run is a third human action: a person dispatches it, a bot actor is refused, and it never adds `spec:approved` or merges.
 - **Hop limit**: a human acting resets the count to 0; after 5 agent steps the thread gets `factory:halted` and stops until a human removes it.
 - **No write tokens in agents**: writes happen only in `apply`, with code from the default branch, after schema validation.
 - **Permission checks are off** (`--dangerously-skip-permissions`) on both lanes, by the owner's choice. An agent can run any command on its runner. The repository is public, so issue text can try to steer it. On the Windows box that includes the workstation's files and the Claude token in the job's environment. The GitHub token it holds is read-only.
@@ -324,6 +364,12 @@ node factory/cli.mjs route --event issues --payload event.json --offline
 
 # What would this result write?
 node factory/cli.mjs apply --agent triage --wake '{"hop":1,"subject":{"type":"issue","number":12}}' --result result.json --dry-run
+
+# Publish a preserved run again (human only; needs its out/ folder)
+node factory/cli.mjs republish --run <run-id> --agent cpp-implementer --out out --dry-run
+
+# Decide and record a run's outcome from its out/ folder
+node factory/cli.mjs finalize --wake '{"agent":"cpp-implementer","hop":1,"subject":{"type":"issue","number":12}}' --out out
 
 # Send a playtest report
 node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
