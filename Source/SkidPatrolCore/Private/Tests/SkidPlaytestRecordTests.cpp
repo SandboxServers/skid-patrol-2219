@@ -35,6 +35,10 @@ namespace SkidPlaytestTest
 		Record.Route = ESkidPlaytestRoute::Main;
 		Record.Retries = 2;
 		Record.TimeSeconds = 74.5049;
+		Record.bPreSkipped = true;
+		Record.bPostSkipped = false;
+		Record.Scheme = ESkidPlaytestScheme::Modern;
+		Record.SchemeSwitches = 3;
 		return Record;
 	}
 
@@ -71,12 +75,15 @@ bool FSkidPlaytestJsonKeysAndSchema::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	TestEqual(TEXT("exactly seven keys"), Root->Values.Num(), 7);
-	for (const TCHAR* Key : {TEXT("schema"), TEXT("mission"), TEXT("outcome"), TEXT("cause"), TEXT("route"), TEXT("retries"), TEXT("time_seconds")})
+	TestEqual(TEXT("exactly eleven keys"), Root->Values.Num(), 11);
+	for (const TCHAR* Key : {TEXT("schema"), TEXT("mission"), TEXT("outcome"), TEXT("cause"), TEXT("route"), TEXT("retries"), TEXT("time_seconds"), TEXT("pre_skipped"), TEXT("post_skipped"), TEXT("scheme"), TEXT("scheme_switches")})
 	{
 		TestTrue(FString::Printf(TEXT("key %s present"), Key), Root->HasField(Key));
 	}
-	TestEqual(TEXT("schema is 1"), static_cast<int32>(Root->GetNumberField(TEXT("schema"))), 1);
+	TestEqual(TEXT("schema is 2"), static_cast<int32>(Root->GetNumberField(TEXT("schema"))), 2);
+	TestEqual(TEXT("scheme is modern"), Root->GetStringField(TEXT("scheme")), FString(TEXT("modern")));
+	TestEqual(TEXT("scheme switches written"), static_cast<int32>(Root->GetNumberField(TEXT("scheme_switches"))), 3);
+	TestTrue(TEXT("pre_skipped is a boolean true"), Root->GetBoolField(TEXT("pre_skipped")));
 	return true;
 }
 
@@ -125,6 +132,10 @@ bool FSkidPlaytestRoundTrip::RunTest(const FString& Parameters)
 	TestTrue(TEXT("same record, time compared at 0.01"), Back == Original);
 	TestEqual(TEXT("retries kept"), Back.Retries, 2);
 	TestEqual(TEXT("mission kept"), Back.Mission, FString(TEXT("E1M01")));
+	TestTrue(TEXT("pre_skipped kept"), Back.bPreSkipped);
+	TestFalse(TEXT("post_skipped kept"), Back.bPostSkipped);
+	TestEqual(TEXT("scheme kept"), Back.Scheme, ESkidPlaytestScheme::Modern);
+	TestEqual(TEXT("scheme switches kept"), Back.SchemeSwitches, 3);
 	return true;
 }
 
@@ -132,11 +143,15 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidPlaytestRejectsBadJson, "SkidPatrol.Core.P
 bool FSkidPlaytestRejectsBadJson::RunTest(const FString& Parameters)
 {
 	FSkidPlaytestRecord Out;
-	TestTrue(TEXT("a complete schema 1 record is accepted"), FSkidPlaytestJson::FromJson(TEXT("{\"schema\":1,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"time_seconds\":61.2}"), Out));
-	TestFalse(TEXT("schema 2 rejected"), FSkidPlaytestJson::FromJson(TEXT("{\"schema\":2,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"time_seconds\":61.2}"), Out));
-	TestFalse(TEXT("missing schema rejected"), FSkidPlaytestJson::FromJson(TEXT("{\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"time_seconds\":61.2}"), Out));
-	TestFalse(TEXT("missing mission rejected"), FSkidPlaytestJson::FromJson(TEXT("{\"schema\":1,\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"time_seconds\":61.2}"), Out));
-	TestFalse(TEXT("unknown outcome rejected"), FSkidPlaytestJson::FromJson(TEXT("{\"schema\":1,\"mission\":\"E1M01\",\"outcome\":\"draw\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"time_seconds\":61.2}"), Out));
+	const TCHAR* const Tail = TEXT(",\"pre_skipped\":false,\"post_skipped\":true,\"scheme\":\"classic\",\"scheme_switches\":1,\"time_seconds\":61.2}");
+	TestTrue(TEXT("a complete schema 2 record is accepted"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"schema\":2,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0")) + Tail, Out));
+	TestFalse(TEXT("schema 1 rejected"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"schema\":1,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0")) + Tail, Out));
+	TestFalse(TEXT("schema 3 rejected"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"schema\":3,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0")) + Tail, Out));
+	TestFalse(TEXT("missing schema rejected"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0")) + Tail, Out));
+	TestFalse(TEXT("missing mission rejected"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"schema\":2,\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0")) + Tail, Out));
+	TestFalse(TEXT("missing post_skipped rejected"), FSkidPlaytestJson::FromJson(TEXT("{\"schema\":2,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"pre_skipped\":false,\"scheme\":\"classic\",\"scheme_switches\":0,\"time_seconds\":61.2}"), Out));
+	TestFalse(TEXT("unknown scheme rejected"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"schema\":2,\"mission\":\"E1M01\",\"outcome\":\"won\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0,\"pre_skipped\":false,\"post_skipped\":false,\"scheme\":\"Modern\",\"scheme_switches\":0,\"time_seconds\":61.2}")), Out));
+	TestFalse(TEXT("unknown outcome rejected"), FSkidPlaytestJson::FromJson(FString(TEXT("{\"schema\":2,\"mission\":\"E1M01\",\"outcome\":\"draw\",\"cause\":\"none\",\"route\":\"service\",\"retries\":0")) + Tail, Out));
 	TestFalse(TEXT("not JSON rejected"), FSkidPlaytestJson::FromJson(TEXT("run summary"), Out));
 	return true;
 }

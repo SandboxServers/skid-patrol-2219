@@ -32,6 +32,13 @@ enum class ESkidPlaytestRoute : uint8
 	Service
 };
 
+/** The control scheme an attempt was played on. Spelled in JSON as "classic" or "modern". */
+enum class ESkidPlaytestScheme : uint8
+{
+	Classic,
+	Modern
+};
+
 /** One attempt at one mission, as the playtest build records it. */
 struct SKIDPATROLCORE_API FSkidPlaytestRecord
 {
@@ -44,6 +51,14 @@ struct SKIDPATROLCORE_API FSkidPlaytestRecord
 	int32 Retries = 0;
 	/** Seconds from the start of play to the end of the run. Rounded to 0.01 when written. */
 	double TimeSeconds = 0.0;
+	/** The pre-scene was skipped (schema 2). */
+	bool bPreSkipped = false;
+	/** The post-scene was skipped (schema 2). Set once the post-scene ends. */
+	bool bPostSkipped = false;
+	/** The control scheme the attempt ended on (schema 2). */
+	ESkidPlaytestScheme Scheme = ESkidPlaytestScheme::Classic;
+	/** Scheme changes made during this attempt (schema 2). */
+	int32 SchemeSwitches = 0;
 
 	bool operator==(const FSkidPlaytestRecord& Other) const;
 };
@@ -51,7 +66,7 @@ struct SKIDPATROLCORE_API FSkidPlaytestRecord
 /** Current run-summary schema. Bump it when a key or spelling changes. */
 namespace SkidPlaytestSchema
 {
-	inline constexpr int32 Version = 1;
+	inline constexpr int32 Version = 2;
 }
 
 /**
@@ -69,10 +84,12 @@ struct SKIDPATROLCORE_API FSkidPlaytestJson
 	static FString OutcomeName(ESkidPlaytestOutcome Outcome);
 	static FString CauseName(ESkidPlaytestCause Cause);
 	static FString RouteName(ESkidPlaytestRoute Route);
+	static FString SchemeName(ESkidPlaytestScheme Scheme);
 
 	static bool ParseOutcome(const FString& Name, ESkidPlaytestOutcome& OutOutcome);
 	static bool ParseCause(const FString& Name, ESkidPlaytestCause& OutCause);
 	static bool ParseRoute(const FString& Name, ESkidPlaytestRoute& OutRoute);
+	static bool ParseScheme(const FString& Name, ESkidPlaytestScheme& OutScheme);
 
 	/** Rounds seconds to the nearest 0.01. */
 	static double RoundTime(double Seconds);

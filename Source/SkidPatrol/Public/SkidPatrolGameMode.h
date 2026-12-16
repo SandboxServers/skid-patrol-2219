@@ -7,9 +7,11 @@
 #include "SkidPatrolSettings.h"
 #include "SkidCombatCueSet.h"
 #include "SkidSceneFlow.h"
+#include "Playtest/SkidPlaytestRecord.h"
 #include "SkidPatrolGameMode.generated.h"
 
 class ASkidPracticeDrone;
+class USkidPlaytestRecorder;
 class ASkidCourier;
 class ASkidGateMarker;
 class USkidCourierRoute;
@@ -104,6 +106,19 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Capture")
 	void NotifyMissionEvent(FName EventName);
 
+	/** The playtest recorder, or null before the first intercept run. */
+	USkidPlaytestRecorder* GetPlaytestRecorder() const { return PlaytestRecorder.Get(); }
+
+	/** Feeds the playtest recorder the skid's position each tick. Samples the lane once the skid is past the fork. */
+	void NotifyPlaytestLane(FVector2D SkidCm);
+
+	/** The player quit. An attempt still running is written as abandoned on quit. */
+	void NotifyQuit();
+
+	/** Folder the run summaries go to. Empty uses Saved/Playtest. Read when the recorder is first made. */
+	UPROPERTY(EditAnywhere, Category = "Playtest")
+	FString PlaytestOutputFolder;
+
 	/** The practice drone for this course. Spawned once in StartPlay and never respawned on reset. Null before play, and null while an intercept run exists. */
 	UFUNCTION(BlueprintPure, Category = "Practice")
 	ASkidPracticeDrone* GetPracticeDrone() const;
@@ -123,13 +138,30 @@ public:
 	TSoftObjectPtr<USkidCombatCueSet> CombatCues;
 
 private:
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
 	void SpawnPracticeDroneIfMissing();
 	USkidSceneFlow* EnsureSceneFlow();
 	/** Fills the scene's lines from the store, holds the run and begins the scene. */
 	bool BeginSceneFor(ESkidScenePhase Phase);
 	void HandleSceneEnded(ESkidScenePhase Phase);
 
+	/** Makes the recorder and starts its session on first use. */
+	USkidPlaytestRecorder* EnsurePlaytestRecorder();
+	/** Writes the attempt when the current run has reached a terminal state. Safe to call often. */
+	void RecordRunEndIfEnded();
+	/** Writes the open attempt, if any, as abandoned with the given cause. */
+	void AbandonOpenAttempt(ESkidPlaytestCause Cause);
+	ESkidPlaytestScheme PlaytestScheme() const;
+	int32 PlaytestSchemeSwitches() const;
+
 	mutable TWeakObjectPtr<ASkidPracticeDrone> PracticeDrone;
+
+	/** Owned here, one per game. Null until the first intercept run. */
+	UPROPERTY(Transient)
+	TObjectPtr<USkidPlaytestRecorder> PlaytestRecorder;
+
+	bool bPlaytestSessionBegun = false;
 
 	/** Owned here, so the run lives as long as the course. Null on a practice course. */
 	UPROPERTY(Transient)
