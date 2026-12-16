@@ -175,3 +175,41 @@ test('upsertEscape keeps one entry per issue, latest wins', () => {
   l = upsertEscape(l, { issue: 9, pr: 7, miss: 'coder', outcome: 'accepted' });
   assert.deepEqual(l.escapes, [{ issue: 9, pr: 7, miss: 'coder', outcome: 'accepted' }]);
 });
+
+test('attribute ignores PRs older than the 60-day lookback', () => {
+  const commits = [commit(2, ['Source/A.cpp'], 5), commit(1, ['Source/A.cpp'], 70)]; // git log is newest first
+  const r = attribute({ commits, paths: ['Source/A.cpp'], defectIsSource: true, now: NOW });
+  assert.deepEqual(r.map((c) => c.pr), [2]);
+});
+
+test('attribute looks back at most 40 merged PRs', () => {
+  const commits = Array.from({ length: 41 }, (_, i) => commit(i + 1, i === 40 ? ['Source/Old.cpp'] : ['Source/Other.cpp'], 1));
+  assert.deepEqual(attribute({ commits, paths: ['Source/Old.cpp'], defectIsSource: true, now: NOW }), []);
+});
+
+test('candidates reads merge-commit subjects and refuses paths that escape the repo', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'escape-merge-'));
+  const git = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.email', 't@example.invalid');
+  git('config', 'user.name', 'fixture');
+  git('config', 'commit.gpgsign', 'false');
+  mkdirSync(join(dir, 'Source'), { recursive: true });
+  writeFileSync(join(dir, 'Source/Base.cpp'), 'a');
+  git('add', '-A'); git('commit', '-q', '-m', 'base');
+  git('checkout', '-q', '-b', 'topic');
+  writeFileSync(join(dir, 'Source/Base.cpp'), 'b');
+  git('add', '-A'); git('commit', '-q', '-m', 'topic work');
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--no-ff', 'topic', '-m', 'Merge pull request #77 from x/topic');
+  const r = candidates({ repoDir: dir, ref: 'main', paths: ['Source/Base.cpp', '../etc/passwd'], defectIsSource: true });
+  assert.deepEqual(r.searched, ['Source/Base.cpp']);
+  assert.deepEqual(r.candidates.map((c) => c.pr), [77]);
+});
+
+test('cli: escape candidates prints [] candidates for unresolved paths and rejects a missing subcommand', () => {
+  const run = (...args) => execFileSync('node', [join(ROOT, 'factory/cli.mjs'), ...args], { cwd: ROOT, encoding: 'utf8' });
+  const out = JSON.parse(run('escape', 'candidates', '--paths', 'no/such/path.cpp'));
+  assert.deepEqual(out, { candidates: [], searched: [] });
+  assert.throws(() => execFileSync('node', [join(ROOT, 'factory/cli.mjs'), 'escape'], { cwd: ROOT, stdio: 'pipe' }));
+});
