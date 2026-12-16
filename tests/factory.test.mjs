@@ -744,6 +744,13 @@ test('only Unreal or GPU work runs on the Windows box; pure code stays hosted', 
     assert.equal(fix(action, ['factory/cli.mjs', 'Source/SkidPatrol/Foo.cpp']).lane, 'windows', action);
     assert.equal(fix(action, []).lane, 'windows', action + ' with an unknown file list');
   }
+  // A content PR's git diff is often only lore-manifest.json and docs (assets live in Lore): still the editor lane (#163).
+  const content = { ...info, agent: 'content-builder', headRef: 'factory/issue-163' };
+  for (const action of ['review.changes']) {
+    const w = route('repository_dispatch', { action, sender: bot, client_payload: { ...p, head_ref: 'factory/issue-163' } }, { env, pr: content, files: ['lore-manifest.json', 'docs/milestones/M1-perf.md'] }).wake[0];
+    assert.equal(w.agent, 'content-builder', action);
+    assert.equal(w.lane, 'windows', action + ': an editor agent is never moved to a hosted runner');
+  }
 });
 
 test('fix rounds: Haiku for the first four, Sonnet for the last three, then the chain halts', () => {
