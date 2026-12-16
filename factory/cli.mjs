@@ -492,6 +492,7 @@ export async function cmdRoute(a, { gh: given } = {}) {
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+  setOutput('ready', wake.filter((w) => w.subject?.type === 'pr' && READY_AGENTS.has(w.agent)));
   setOutput('decompose', decision.decompose ? String(decision.decompose.issue) : '');
   if (decision.decompose) summary(`Decomposing #${decision.decompose.issue} into ${decision.decompose.count} sub-issues (no agent)`);
 }
@@ -772,7 +773,10 @@ export async function cmdRun(a, { gh: given } = {}) {
   writeFileSync(join(outDir, 'wake.json'), JSON.stringify(wakeRecord(w, { agent, round: w.round ?? 0 }), null, 2));
   writeFileSync(join(outDir, 'pins.json'), '{}\n');
   // How long this job waited for a runner, looked up once now that the job is running. Best effort: null if unknown.
-  const queued = await queuedFor({ runId: a.offline === true ? undefined : process.env.GITHUB_RUN_ID, agent, gh: a.offline === true ? null : (given ?? tryClient()) });
+  // Two API calls per agent run, so off by default: the metrics backfill (actions.mjs) fills queued_s from Actions
+  // later, in one batch. SKID_QUEUE_LOOKUP=1 turns the in-run lookup back on.
+  const lookupQueue = a.offline !== true && (given != null || process.env.SKID_QUEUE_LOOKUP === '1');
+  const queued = await queuedFor({ runId: lookupQueue ? process.env.GITHUB_RUN_ID : undefined, agent, gh: lookupQueue ? (given ?? tryClient()) : null });
   // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
   // apply adds what the change touched.
   let work = null;

@@ -252,8 +252,7 @@ test('advance: a completed run does not hold the watermark back', () => {
 });
 
 test('advance: a quiet repo is not due at 2 hours, and is due once 24 hours have passed', () => {
-  const stored = iso(NOW - 2 * H);
-  assert.equal(watermarkDue({ stored, next: iso(NOW), now: NOW }), false);
+  assert.equal(watermarkDue({ stored: iso(NOW - 2 * H), next: iso(NOW), now: NOW }), false);
   assert.equal(watermarkDue({ stored: iso(NOW - 25 * H), next: iso(NOW), now: NOW }), true);
 });
 
