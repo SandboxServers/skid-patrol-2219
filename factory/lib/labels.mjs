@@ -15,6 +15,7 @@ export const LABEL_SPECS = [
   { name: LABELS.playtest, color: 'f9d0c4', description: 'Found in a playtest' },
   { name: LABELS.factoryChanges, color: 'b60205', description: 'Touches the factory itself: review the diff closely' },
   { name: LABELS.nits, color: 'bfd4f2', description: 'Non-blocking nits from reviews; the nit-sweeper works them in bulk' },
+  { name: LABELS.awaitingLore, color: 'd4c5f9', description: 'Waiting on a human or Lore: integrated Unreal checks are held until it clears' },
   ...KINDS.map((k) => ({ name: `kind:${k}`, color: '5319e7', description: `Kind: ${k}` })),
   ...['low', 'medium', 'high', 'critical'].map((s) => ({ name: `severity:${s}`, color: 'e99695', description: `Severity: ${s}` })),
 ];
