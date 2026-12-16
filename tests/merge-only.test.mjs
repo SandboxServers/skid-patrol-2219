@@ -350,6 +350,13 @@ test('ready: no ready signal until Factory CI passes on the new head', () => {
   assert.equal(plan.ready, false);
 });
 
+test('ready: no ready signal while perf is not green on the new head, even with a carried review', () => {
+  const statuses = carriedStatuses.map((s) => (s.context === STATUS.perf ? { ...s, state: 'pending' } : s));
+  const plan = readyPlan({ pr: readyPr(), statuses, files: ['factory/lib/x.mjs'], comments: [readyMarker(A)], reviewers: ['Cadacious'], ci: readyCi, verifyOn: false, threads: [] });
+  assert.equal(plan.ready, false);
+  assert.match(plan.reason, /perf/i);
+});
+
 // ---------- routing ----------
 
 const pr = (action, over = {}) => ({ action, sender: human, repository: repo, before: A, pull_request: { number: 7, draft: false, labels: [], base: { sha: BASE }, head: { ref: 'factory/issue-123', sha: B, repo }, body: prBody, ...over } });
