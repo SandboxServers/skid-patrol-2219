@@ -356,7 +356,10 @@ export function route(event, payload, ctx = {}) {
       }
       // An unchanged failure (same checks, tests, errors, runtime files and dependency state) is not diagnosed again.
       const fp = fingerprint({ check: `${p.stage}`, firstStep: p.stage, logTail: p.log_tail ?? '', changed: ctx.changedShas ?? [], dependency: dependencyKey(dep) });
-      const seen = (ctx.diagnoses ?? []).find((d) => d.fingerprint === fp);
+      // Only the newest diagnosis counts: the brief's rule is "unchanged since the last diagnosis". An A, B, A sequence
+      // diagnoses the second A, because the newest diagnosis is B.
+      const newest = (ctx.diagnoses ?? [])[0];
+      const seen = newest && newest.fingerprint === fp ? newest : null;
       if (seen) return { wake: [], ignore: `same failure as diagnosis ${seen.commentId}`, sameFailure: { fingerprint: fp, diagnosis: seen, head: p.head_sha } };
       return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: { ...p, fingerprint: fp }, ...hostedLane(ctx.files ?? []) })] };
     }

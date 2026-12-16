@@ -122,12 +122,14 @@ export function setDependencyEffects({ issue, record, existingCommentId = null, 
  * reports its own result.
  */
 export function clearDependencyEffects({ issue, state, note, headSha = null, runUrl, pendingDescription = null }) {
-  // The label goes too: removing it is the switch the factory reads live; the unlabeled event then finds no wait.
-  const fx = [{ op: 'removeLabel', issue, label: LABELS.awaitingLore }];
+  // The record is marked cleared first, then the label goes. The label's removal is what the unlabeled event answers;
+  // by then the record already reads cleared, so that event cannot take the human-clear path and overwrite the run.
+  const fx = [];
   if (state.commentId) {
     const record = { kind: state.kind, waiting_for: state.waitingFor, who_acts: state.whoActs, assets: state.assets, head: state.head, set_at: state.setAt, status: 'cleared', revision: state.revision, cleared_note: String(note ?? '').slice(0, 300) };
     fx.push({ op: 'updateComment', id: state.commentId, body: `## Dependency cleared\n\n${note}\n\n${dependencyMarker(record)}` });
   }
+  fx.push({ op: 'removeLabel', issue, label: LABELS.awaitingLore });
   if (headSha && pendingDescription) fx.push({ op: 'status', sha: headSha, context: STATUS.unreal, state: 'pending', description: String(pendingDescription).slice(0, 140), targetUrl: runUrl });
   return fx;
 }

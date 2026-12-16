@@ -71,6 +71,25 @@ export function parseFailures(logTail) {
   return failures;
 }
 
+const ERROR_LINE = /error|not ok|fail/i;
+const FALLBACK_ERRORS = 3;
+
+/**
+ * The first error lines of a log tail, normalized, for a failure no Unreal test line names (a harness failure, a
+ * compile error). Without them two different failures would hash the same. Only the first few distinct lines
+ * count, so a run's closing summary does not change the fingerprint.
+ */
+export function firstErrorLines(logTail, max = FALLBACK_ERRORS) {
+  const out = [];
+  for (const raw of String(logTail ?? '').split(/\r?\n/)) {
+    if (!ERROR_LINE.test(raw)) continue;
+    const line = normalizeError(raw);
+    if (line && !out.includes(line)) out.push(line);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 /** Which changed files can change this check: the frame-time paths (PERF_PATHS), each with its blob SHA. */
 export function relevantFiles(changed = []) {
   return changed
@@ -95,16 +114,19 @@ export function canonicalJson(value) {
 /**
  * The fingerprint. Inputs: `check` (e.g. `unreal / Automation tests`), `firstStep` (used when no test parses),
  * `logTail`, `changed` ([{path, sha}] for the PR's changed paths), `dependency` (see dependencyKey).
- * Failed tests are sorted, so the order in the log does not matter.
+ * Failed tests are sorted, so the order in the log does not matter. When no test parses, the first error lines of the
+ * log stand in (firstErrorLines), so a harness or compile failure with different text is a different fingerprint.
  */
 export function fingerprint({ check, firstStep = '', logTail = '', changed = [], dependency = null }) {
   const failures = parseFailures(logTail);
   const tests = [...new Set(failures.map((f) => f.test))].sort();
-  const errors = failures.map((f) => ({ test: f.test, error: f.error })).sort((a, b) => (a.test < b.test ? -1 : a.test > b.test ? 1 : a.error < b.error ? -1 : a.error > b.error ? 1 : 0));
+  const parsed = failures.map((f) => ({ test: f.test, error: f.error })).sort((a, b) => (a.test < b.test ? -1 : a.test > b.test ? 1 : a.error < b.error ? -1 : a.error > b.error ? 1 : 0));
+  // No test line parsed: the error text stands in for the tests, so different failures of one stage differ.
+  const errors = tests.length ? parsed : firstErrorLines(logTail).map((error) => ({ test: '', error }));
   const body = {
     check: String(check ?? ''),
     failed: tests.length ? tests : [String(firstStep ?? '')],
-    errors: tests.length ? errors : [],
+    errors,
     files: relevantFiles(changed),
     dependency: dependencyKey(dependency),
   };

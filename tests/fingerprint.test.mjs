@@ -1,7 +1,7 @@
 // Failure fingerprints: same failure, same fingerprint; any real change, a different one.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fingerprint, normalizeError, parseFailures, parseFailureMarkers, failureMarker, canonicalJson } from '../factory/lib/fingerprint.mjs';
+import { fingerprint, firstErrorLines, normalizeError, parseFailures, parseFailureMarkers, failureMarker, canonicalJson } from '../factory/lib/fingerprint.mjs';
 
 const CHECK = 'unreal / Automation tests';
 const dep = { kind: 'lore', assets: ['Content/Maps/Course/MI_Course_Bend.uasset'], revision: '8b85c435' };
@@ -68,6 +68,35 @@ test('stable under reordered failed tests', () => {
   const one = 'LogAutomationController: Display: Test Completed. Result={Fail} Path={SkidPatrol.A.One}\nLogAutomationController: Display: Test Completed. Result={Fail} Path={SkidPatrol.A.Two}';
   const two = 'LogAutomationController: Display: Test Completed. Result={Fail} Path={SkidPatrol.A.Two}\nLogAutomationController: Display: Test Completed. Result={Fail} Path={SkidPatrol.A.One}';
   assert.equal(fingerprint({ check: CHECK, logTail: one, changed, dependency: dep }), fingerprint({ check: CHECK, logTail: two, changed, dependency: dep }));
+});
+
+// Logs with no `Result={Fail}` line: a harness failure (TAP-style and plain) and a compile error.
+const harnessLog = (n, what, stamp = '2026-05-01T10:00:00.123Z') => `[${stamp}] harness run ${n} started in /home/runner/work/skid/skid\nnot ok ${n} - ${what}\n  error: expected ${n} got ${n + 1}\n`;
+const compileLog = (code, what, line = 41) => `C:\\actions-runner\\_work\\skid\\Source/SkidPatrolSkid/Private/Hull.cpp(${line}): error ${code}: ${what}\nBuild FAILED\n`;
+
+test('harness logs with no test line: unrelated errors are different fingerprints', () => {
+  const a = fingerprint({ check: 'harness / npm test', firstStep: 'harness', logTail: 'not ok 1 - foo\n error: expected 1 got 2', changed });
+  const b = fingerprint({ check: 'harness / npm test', firstStep: 'harness', logTail: 'not ok 7 - bar\n error: totally different', changed });
+  assert.notEqual(a, b);
+});
+
+test('harness logs with no test line: the same error on another run is the same fingerprint', () => {
+  assert.equal(
+    fingerprint({ check: 'harness / npm test', firstStep: 'harness', logTail: harnessLog(3, 'parses story csv'), changed }),
+    fingerprint({ check: 'harness / npm test', firstStep: 'harness', logTail: harnessLog(3, 'parses story csv', '2026-07-09T08:30:00.000Z'), changed }),
+  );
+});
+
+test('compile logs with no test line: different compile errors are different fingerprints', () => {
+  const a = fingerprint({ check: 'unreal / compile', firstStep: 'unreal', logTail: compileLog('C2065', "'Speed': undeclared identifier"), changed, dependency: dep });
+  const b = fingerprint({ check: 'unreal / compile', firstStep: 'unreal', logTail: compileLog('C1234', 'cannot open include file'), changed, dependency: dep });
+  assert.notEqual(a, b);
+});
+
+test('firstErrorLines keeps the first distinct error lines, normalized, and stops at the limit', () => {
+  const log = ['start', 'error: one 1', 'error: one 2', 'error: two', 'not ok 3 - three', 'fail four'].join('\n');
+  assert.deepEqual(firstErrorLines(log), ['error: one <n>', 'error: two', 'not ok <n> - three']);
+  assert.deepEqual(firstErrorLines(''), []);
 });
 
 test('with no parsed test, the first failing step names the failure', () => {

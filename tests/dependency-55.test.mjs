@@ -46,9 +46,9 @@ function ctxFor(state, headSha, changed) {
 }
 
 // Runs the doctor the way cli.mjs does: planEffects on its result, with the fingerprint the route computed.
-function runDoctor(state, wake, headSha, runUrl) {
+function runDoctor(state, wake, headSha, runUrl, { awaiting = true } = {}) {
   state.wakes.push(wake.agent);
-  const out = { fixed: seq.doctor.fixed, diagnosis_markdown: seq.doctor.diagnosis_markdown, awaiting: seq.awaiting };
+  const out = { fixed: seq.doctor.fixed, diagnosis_markdown: seq.doctor.diagnosis_markdown, ...(awaiting ? { awaiting: seq.awaiting } : {}) };
   const ctx = {
     subject: { type: 'pr', number: seq.pr, headSha, headRef: seq.head_ref },
     data: { ...wake.data, fingerprint: wake.data?.fingerprint },
@@ -135,4 +135,41 @@ test('#55 replay: the fingerprint of the diagnosed failure is stable across repe
   const a = fingerprint({ check: 'unreal', firstStep: 'unreal', logTail: seq.steps[0].log_tail, changed: [], dependency: null });
   const b = fingerprint({ check: 'unreal', firstStep: 'unreal', logTail: seq.steps[2].log_tail, changed: [], dependency: null });
   assert.equal(a, b);
+});
+
+test('#55-style replay with a harness failure: the repeat is one "Same failure", a different error reaches the doctor', () => {
+  // The harness is source-only, so a wait is not set here: the doctor's diagnosis records no dependency.
+  const state = newState();
+  const harnessRun = (n, error, stamp) => ({
+    stage: 'harness',
+    head_sha: String(n).repeat(40),
+    changed: [],
+    run: `run-h${n}`,
+    log_tail: `[${stamp}] harness run ${n} started in /home/runner/work/skid/skid\nnot ok 1 - story validate\n  error: ${error}\n`,
+  });
+
+  // 1. The first harness failure: the doctor runs once and diagnoses it (fixed: false, nothing to wait for).
+  const h1 = harnessRun(1, 'row 12 has no faction', '2026-05-01T10:00:00.123Z');
+  const first = failed(state, h1);
+  assert.equal(first.r.wake.length, 1, JSON.stringify(first.r));
+  assert.equal(first.r.wake[0].agent, 'build-doctor');
+  runDoctor(state, first.r.wake[0], first.headSha, h1.run, { awaiting: false });
+  assert.equal(diagnosisComments(state).length, 1);
+
+  // 2. The same harness failure on a later run (new timestamp and run id): one "Same failure", no doctor run.
+  const h2 = harnessRun(2, 'row 12 has no faction', '2026-07-09T08:30:00.000Z');
+  const repeat = failed(state, h2);
+  assert.deepEqual(repeat.r.wake, [], JSON.stringify(repeat.r));
+  assert.ok(repeat.r.sameFailure, 'the repeat is recognised as the same failure');
+  assert.equal(repeat.r.sameFailure.diagnosis.commentId, diagnosisComments(state)[0].id);
+
+  // 3. A different error in the same stage is a new failure and reaches the doctor.
+  const h3 = harnessRun(3, 'unknown column Faction in story_factions.csv', '2026-07-09T09:00:00.000Z');
+  const different = failed(state, h3);
+  assert.equal(different.r.wake.length, 1, JSON.stringify(different.r));
+  assert.equal(different.r.wake[0].agent, 'build-doctor');
+  runDoctor(state, different.r.wake[0], different.headSha, h3.run, { awaiting: false });
+
+  assert.equal(state.wakes.filter((a) => a === 'build-doctor').length, 2, 'two doctor runs: the first failure and the new one');
+  assert.equal(diagnosisComments(state).length, 2, 'one diagnosis per distinct failure');
 });

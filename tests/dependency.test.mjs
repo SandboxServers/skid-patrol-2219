@@ -81,9 +81,12 @@ test('setDependencyEffects edits the existing comment in place', () => {
 test('clearDependencyEffects removes the label and edits the comment, and never sets success', () => {
   const state = { kind: 'lore', waitingFor: 'w', whoActs: 'a', assets: [ASSET], head: 'h', setAt: null, revision: null, commentId: 9 };
   const fx = clearDependencyEffects({ issue: 55, state, note: 'done', headSha: 'c'.repeat(40), runUrl: 'u' });
-  assert.equal(fx[0].op, 'removeLabel');
-  assert.equal(fx[0].label, 'awaiting:lore');
-  assert.ok(fx.some((e) => e.op === 'updateComment' && e.id === 9 && /Dependency cleared/.test(e.body)));
+  // The record is marked cleared before the label goes, so the unlabeled event always reads it as cleared.
+  assert.equal(fx[0].op, 'updateComment');
+  assert.equal(fx[0].id, 9);
+  assert.match(fx[0].body, /Dependency cleared/);
+  assert.equal(fx[1].op, 'removeLabel');
+  assert.equal(fx[1].label, 'awaiting:lore');
   assert.equal(fx.some((e) => e.op === 'status'), false, 'a probe clear sets no status: the run that probed reports its own result');
 });
 
