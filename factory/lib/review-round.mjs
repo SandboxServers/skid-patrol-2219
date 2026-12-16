@@ -9,11 +9,12 @@ import {
   INCREMENTAL_LIMITS,
   INCREMENTAL_REVIEW_ENABLED,
   INCREMENTAL_THRESHOLDS,
+  MAX_HOPS,
   REVIEW_BOUNDARY_PATHS,
 } from './config.mjs';
 import { validate } from './validate.mjs';
 import { nextHop } from './hop.mjs';
-import { fence, isFactoryLogin } from './threads.mjs';
+import { DUPLICATE_LINE_WINDOW, fence, fingerprint, isFactoryLogin } from './threads.mjs';
 
 export const RECORD_VERSION = 1;
 /** Largest encoded record marker. Above this the builder returns no marker and the caller falls back to a full review. */
@@ -435,6 +436,108 @@ export function auditSampleOf({ pr, head, rate = INCREMENTAL_AUDIT_RATE }) {
   if (rate >= 1) return true;
   const bucket = parseInt(sha(`${pr}:${head}`).slice(0, 8), 16) / 2 ** 32;
   return bucket < rate;
+}
+
+// ---------- the audit (#165): a shadow full review of a sampled incremental round ----------
+
+/** Most findings and changed paths the review.audit dispatch carries. An incremental round has at most 10 changed files. */
+export const MAX_AUDIT_FINDINGS = 90;
+export const MAX_AUDIT_PATHS = 100;
+/** Most misses one audit keeps in run.json and the ledger. The count is exact; the detail is capped. */
+export const MAX_AUDIT_MISSES = 20;
+
+/**
+ * The audit rate from a `--audit-rate` value. Missing means the default, silently. A value that is not a number from
+ * 0 to 1 means the default and a `notice` the caller logs.
+ */
+export function parseAuditRate(raw, fallback = INCREMENTAL_AUDIT_RATE) {
+  if (raw === undefined) return { rate: fallback, notice: null };
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  const n = text === '' ? NaN : Number(text);
+  if (Number.isFinite(n) && n >= 0 && n <= 1) return { rate: n, notice: null };
+  return { rate: fallback, notice: `--audit-rate ${JSON.stringify(raw)} is not a rate from 0 to 1: using the default ${fallback}` };
+}
+
+/**
+ * Do two findings name the same problem? The duplicate rule of threads.mjs: the same path, a line within the
+ * duplicate window, and the same fingerprint or an overlapping lens.
+ */
+export function sameFinding(a, b) {
+  if (a.path !== b.path) return false;
+  if (!Number.isInteger(a.line) || !Number.isInteger(b.line) || Math.abs(a.line - b.line) > DUPLICATE_LINE_WINDOW) return false;
+  if (a.fingerprint != null && a.fingerprint === b.fingerprint) return true;
+  const la = a.lenses ?? [];
+  const lb = b.lenses ?? [];
+  return !la.length || !lb.length || la.some((l) => lb.includes(l));
+}
+
+/**
+ * The incremental round's findings, as the audit compares them: its judged comments (docs hints left out) and the
+ * open threads it resolved, found by id in the threads it was shown. `judged` is judgeFindings() output, so each
+ * carries its final severity; `resolutions` are the result's thread_resolutions; `threads` are the normalised threads.
+ */
+export function roundFindings({ judged = [], resolutions = [], threads = [] } = {}) {
+  const comments = judged
+    .filter((c) => c?.tag !== 'docs-hint')
+    .map((c) => ({ path: c.path, line: c.line, lenses: c.lenses ?? [], fingerprint: fingerprint(c.path, c.body), severity: c.severity ?? null }));
+  const byId = new Map(threads.map((t) => [t.id, t]));
+  const resolved = resolutions
+    .map((r) => byId.get(r.thread_id))
+    .filter(Boolean)
+    .map((t) => ({ path: t.path, line: t.line, lenses: t.finding?.lenses ?? [], fingerprint: t.fingerprint ?? null }));
+  return [...comments, ...resolved];
+}
+
+/**
+ * Compares a shadow full review with the incremental round on the same head. A miss is a blocking shadow finding that
+ * no incremental finding matches. A nit is counted but is not a miss. `changed` is the incremental round's changed
+ * paths: a miss outside them is in an unchanged file, the more serious kind. `shadow` is the judged shadow findings,
+ * each with path, line, lenses, fingerprint and severity.
+ */
+export function compareAudit({ shadow = [], incremental = [], changed = [] } = {}) {
+  const inChanged = new Set(changed);
+  const misses = shadow
+    .filter((f) => f.severity === 'blocking' && !incremental.some((i) => sameFinding(i, f)))
+    .map((f) => ({ path: f.path, lens: f.lenses?.[0] ?? null, changed: inChanged.has(f.path), area: areaOf(f.path) }));
+  return {
+    audit_result: misses.length ? 'miss' : 'agree',
+    audit_findings: shadow.length,
+    audit_misses: misses.length,
+    audit_missed_in_unchanged: misses.filter((m) => !m.changed).length,
+    audit_miss_detail: misses.slice(0, MAX_AUDIT_MISSES),
+  };
+}
+
+/**
+ * The review.audit dispatch for a sampled incremental round, or the reason there is none. One shadow per round, one hop,
+ * no fix round. A round whose reviewer asked for a full review is not audited: that full review runs instead. The
+ * shadow is refused when the next hop would pass MAX_HOPS. Returns { dispatch }, { skip, reason }, or null when the
+ * round is not audited at all (not incremental, or not sampled).
+ */
+export function auditDispatch({ mode, audit, escalated = false, hop, round = 0, subject = {}, runId = null, findings = [], changed = [] } = {}) {
+  if (mode !== 'incremental' || audit !== true) return null;
+  if (escalated) return { skip: 'escalated', reason: 'the reviewer asked for a full review, which runs instead of the audit' };
+  if (!Number.isInteger(hop) || nextHop(hop) === null) return { skip: 'no-hop', reason: `the next hop would pass MAX_HOPS (${MAX_HOPS})` };
+  return {
+    dispatch: {
+      type: 'review.audit',
+      payload: {
+        pr: subject.number,
+        head_ref: subject.headRef,
+        head_sha: subject.headSha,
+        hop,
+        round,
+        run_id: runId == null ? null : String(runId),
+        changed: changed.slice(0, MAX_AUDIT_PATHS),
+        findings: findings.slice(0, MAX_AUDIT_FINDINGS),
+      },
+    },
+  };
+}
+
+/** The review fields of a shadow full review: a full review that no decision made (no triggers), and the run it audits. */
+export function auditRoundFields(data = {}) {
+  return { review_mode: 'full', review_triggers: null, review_changed: null, review_audit: null, review_audit_of: data.run_id ?? null };
 }
 
 // ---------- the incremental prompt ----------

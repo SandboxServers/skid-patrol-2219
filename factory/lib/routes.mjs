@@ -571,6 +571,15 @@ function routeWake(event, payload, ctx = {}) {
       if (why) return { wake: [], ignore: why };
       return { wake: [wake('code-reviewer', subject, { data: { ...p, full_review: true } })] };
     }
+    // The shadow full review of a sampled incremental round (#165). It is read-only toward the PR: the run posts nothing
+    // (quiet: no start comment), and apply writes only its own measurement. A moved or closed head drops it, unnoted
+    // on the PR, and the drop is counted by the audit, not as a miss.
+    if (payload.action === 'review.audit') {
+      if (!p.pr) return { wake: [], ignore: 'review.audit without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: `audit dropped: ${why}` };
+      return { wake: [wake('code-reviewer', subject, { data: { ...p, audit: true }, quiet: true })] };
+    }
     if (payload.action === 'playtest.reported') return { wake: [wake('playtest-analyst', subject, { data: p })] };
     if (payload.action === 'session.summary') return { wake: [], ignore: 'session.summary is logged, not routed' };
     return { wake: [], ignore: `dispatch ${payload.action} wakes no one` };

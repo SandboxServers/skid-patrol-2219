@@ -77,7 +77,7 @@ export function blockingFindings(r) {
 
 /** Each review in one item's runs, with whether a fix round followed it before the next review by that agent. */
 export function reviewVerdicts(runs) {
-  const rs = [...runs].sort(byAt);
+  const rs = [...runs].filter((r) => !isAudit(r)).sort(byAt);
   const out = [];
   rs.forEach((r, i) => {
     if (!REVIEWERS.has(r.agent)) return;
@@ -168,11 +168,11 @@ function costOf(rs) {
  */
 function reviewModeFigures(items) {
   const merged = items.filter((i) => i.kind === 'pr' && i.facts?.merged_at);
-  const reviews = items.flatMap((i) => i.ledger.runs.filter((r) => REVIEWERS.has(r.agent)));
+  const reviews = items.flatMap((i) => i.ledger.runs.filter((r) => REVIEWERS.has(r.agent) && !isAudit(r)));
   const byMode = Object.fromEntries(MODES.map((mode) => {
     const rs = reviews.filter((r) => r.review_mode === mode);
     const perPr = merged.length && rs.length
-      ? r2(sum(merged.map((i) => sum(i.ledger.runs.filter((r) => REVIEWERS.has(r.agent) && r.review_mode === mode).map((r) => r.cost ?? 0)))) / merged.length)
+      ? r2(sum(merged.map((i) => sum(i.ledger.runs.filter((r) => REVIEWERS.has(r.agent) && !isAudit(r) && r.review_mode === mode).map((r) => r.cost ?? 0)))) / merged.length)
       : null;
     return [mode, { ...costOf(rs), cost_per_merged_pr: perPr }];
   }));
@@ -187,6 +187,44 @@ function reviewModeFigures(items) {
       by_mode: Object.fromEntries(MODES.map((mode) => [mode, escalatedOf(decided.filter((r) => r.review_mode === mode))])),
       by_trigger: Object.fromEntries(names.map((t) => [t, ratio(decided.filter((r) => r.review_triggers.includes(t)).length, decided.length)])),
     },
+  };
+}
+
+/**
+ * A shadow full review of an incremental round (#165) is a reviewer run that audits another run. It is measured as a
+ * cost and an audit, never as a review of the PR: the round figures above leave it out.
+ */
+const isAudit = (r) => r.audit_of != null;
+
+/**
+ * The incremental-review audit over every ledger (#165). A sampled incremental round gets a shadow full review; each
+ * audit is completed (agree or miss), skipped (no hop left; the round was escalated instead; the dispatch was not sent)
+ * or dropped (the head moved or the PR closed while it ran). Missing fields are unknown, never zero.
+ */
+function auditFigures(items) {
+  const runs = items.flatMap((i) => i.ledger.runs.filter((r) => REVIEWERS.has(r.agent)));
+  const incremental = runs.filter((r) => !isAudit(r) && r.review_mode === 'incremental');
+  const shadows = runs.filter(isAudit);
+  const completed = shadows.filter((r) => r.audit_result === 'agree' || r.audit_result === 'miss');
+  const misses = completed.filter((r) => r.audit_result === 'miss');
+  const detail = completed.flatMap((r) => r.audit_miss_detail ?? []);
+  const tally = (xs, key) => xs.reduce((acc, x) => { const k = x[key] ?? 'none'; acc[k] = (acc[k] ?? 0) + 1; return acc; }, {});
+  const known = (rs, f) => { const ks = rs.filter((r) => Number.isInteger(r[f])); return ks.length ? sum(ks.map((r) => r[f])) : null; };
+  const cost = sum(shadows.map((r) => r.cost ?? 0));
+  return {
+    incremental: incremental.length,
+    sampled: incremental.filter((r) => r.review_audit === true).length,
+    completed: completed.length,
+    skipped: incremental.filter((r) => r.audit_skip === 'no-hop' || r.audit_skip === 'not-sent').length,
+    escalated: incremental.filter((r) => r.audit_skip === 'escalated').length,
+    dropped: shadows.filter((r) => r.audit_result === 'skipped').length,
+    miss_rounds: misses.length,
+    findings: known(completed, 'audit_findings'),
+    misses: known(completed, 'audit_misses'),
+    missed_in_unchanged: known(completed, 'audit_missed_in_unchanged'),
+    by_lens: tally(detail, 'lens'),
+    by_area: tally(detail, 'area'),
+    cost: { usd: r2(cost), runs: shadows.length, per_audit: completed.length ? r2(cost / completed.length) : null },
   };
 }
 
@@ -452,6 +490,7 @@ export function lifecycle(items, { load = null, editorRamGb = null } = {}) {
     reviews: { blocked: rev.blocked, findings_per_review: rev.findings_per_review },
     repeated_finding: repeatedFigures(items),
     review_modes: reviewModeFigures(items),
+    audit: auditFigures(items),
     acceptance: timeFigures(items),
     interventions: pr.interventions,
     commits_known: pr.commits_known,
@@ -543,6 +582,27 @@ export function renderMetrics(m) {
     }
     L.push('');
   }
+
+  const au = m.audit;
+  // No audit completed is unknown, not a pass and not zero: the rate says how many rounds it could have covered.
+  const missRate = au.completed ? fmt(ratio(au.miss_rounds, au.completed)) : `– (0/${au.incremental} incremental round(s))`;
+  const tallyText = (t) => (Object.keys(t).length ? Object.entries(t).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ') : '–');
+  L.push('## Audit of incremental review', '',
+    'A sampled incremental round also gets a shadow full review of the same head. It is measured, never posted. A miss is a blocking shadow finding that no incremental finding matches (same path, line within 3, same fingerprint or an overlapping lens). `–` is no data, never zero.', '',
+    '| Figure | Value |', '|---|---|',
+    `| Incremental rounds | ${au.incremental} |`,
+    `| Sampled for audit | ${au.sampled} |`,
+    `| Audits completed | ${au.completed} |`,
+    `| Audits skipped (no hop left, or the dispatch was not sent) | ${au.skipped} |`,
+    `| Rounds escalated instead (their full review ran) | ${au.escalated} |`,
+    `| Audits dropped (head moved, PR closed, or no result) | ${au.dropped} |`,
+    `| Audit miss rate (rounds with a miss / audits completed) | ${missRate} |`,
+    `| Shadow findings / misses | ${cellOr(au.findings)} / ${cellOr(au.misses)} |`,
+    `| Misses in unchanged files | ${cellOr(au.missed_in_unchanged)} |`,
+    `| Misses by lens | ${tallyText(au.by_lens)} |`,
+    `| Misses by path area | ${tallyText(au.by_area)} |`,
+    `| Audit cost, est. | ${usd(au.cost.usd)} over ${au.cost.runs} shadow run(s); ${money(au.cost.per_audit)} per completed audit |`,
+    '');
 
   L.push('## Recovery and publication', '', '| Figure | Value |', '|---|---|',
     `| Dropped results (by disposition) | ${fmt(m.dropped.rate)}${Object.keys(m.dropped.by_reason).length ? ` ${Object.entries(m.dropped.by_reason).map(([k, v]) => `${k}: ${v}`).join(', ')}` : ''} |`,

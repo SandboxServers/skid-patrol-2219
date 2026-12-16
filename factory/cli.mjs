@@ -63,6 +63,7 @@ import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } f
 import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
 import { tmpdir } from 'node:os';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
+import { auditDispatch, auditRoundFields, auditSampleOf, compareAudit, parseAuditRate, reviewerEscalation, roundFindings } from './lib/review-round.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
@@ -105,7 +106,7 @@ export function dispatchPrNumber(event, payload) {
     return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
   }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'review.audit', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -297,7 +298,7 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
-    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'review.audit', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
   const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
@@ -465,7 +466,7 @@ async function cmdRoute(a) {
   if (gh) {
     const url = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
     for (const w of wake) {
-      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true) continue;
+      if (!Number.isInteger(w.subject?.number) || w.skipCapture === true || w.quiet === true) continue;
       try { w.start = (await gh.req('POST', `/repos/{repo}/issues/${w.subject.number}/comments`, { body: startBody({ ...w, model: w.model ?? ROSTER[w.agent]?.model, effort: w.effort ?? ROSTER[w.agent]?.effort, lane: w.lane ?? ROSTER[w.agent]?.lane }, url) })).id; } catch (e) { console.error(`start comment not posted: ${e.message}`); }
     }
   }
@@ -855,12 +856,20 @@ export async function cmdRun(a, { gh: given } = {}) {
   // Incremental review (#122), behind INCREMENTAL_REVIEW_ENABLED (`--incremental` overrides it). A later code-reviewer
   // round gets the prior findings and the changed files. With the switch off this makes no GitHub call and the prompt is unchanged.
   let incremental;
-  if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
+  if (agent === 'code-reviewer' && w.subject?.type === 'pr' && w.data?.audit === true) {
+    // The shadow full review of a sampled incremental round (#165): a full review of the same head, with no decision and no package.
+    roundFields = auditRoundFields(w.data);
+  } else if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
     const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
     try {
       // A review.rerun dispatch (needs_full_review, #122) asks for the full review of this head; its reason goes in run.json.
       const requested = w.data?.full_review === true ? { trigger: 'reviewer-request', detail: String(w.data.reason ?? 'the reviewer asked for a full review').slice(0, 300) } : null;
-      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn, requested });
+      // The audit sample (#165): --audit-rate overrides INCREMENTAL_AUDIT_RATE for this run. Deterministic per PR and head.
+      const { rate, notice } = parseAuditRate(a['audit-rate']);
+      if (notice) console.error(notice);
+      const head = w.subject.headSha ?? null;
+      const auditSample = auditSampleOf({ pr: w.subject.number, head, rate });
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head, pins: pinsRecord(contract), enabled: incrementalOn, requested, auditSample });
       incremental = plan.incremental;
       roundFields = plan.review;
     } catch (e) {
@@ -1134,6 +1143,69 @@ export async function storeRoundRecord({ gh, agent, w, result, outDir }) {
 }
 
 /**
+ * The audit of a sampled incremental round (#165), queued by that round's apply. It sends one review.audit dispatch to
+ * wake the code-reviewer in full mode on the same head. Nothing else: the round's own verdict, threads and status are
+ * as they were. A round that cannot be audited records why in run.json (skipped, never a miss and never a pass).
+ * Best effort: a failed dispatch is logged and the apply carries on.
+ */
+export async function dispatchAudit({ gh, w, result, outDir, threads }) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental' || run.review_audit !== true) return;
+  if (!w.subject || w.subject.type !== 'pr' || !w.subject.number || !w.subject.headSha) return;
+  const planned = auditDispatch({
+    mode: run.review_mode,
+    audit: run.review_audit,
+    escalated: Boolean(reviewerEscalation(result, 'incremental')),
+    hop: w.hop,
+    round: w.round ?? 0,
+    subject: w.subject,
+    runId: process.env.GITHUB_RUN_ID ?? null,
+    findings: roundFindings({ judged: judgeFindings(result.comments ?? [], 'code-reviewer'), resolutions: result.thread_resolutions ?? [], threads: threads ?? [] }),
+    changed: Array.isArray(run.review_changed) ? run.review_changed : [],
+  });
+  if (!planned) return;
+  if (planned.skip) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: planned.skip, audit_reason: planned.reason });
+    summary(`Audit of this round not run: ${planned.reason}. Not a miss and not a pass.`);
+    return;
+  }
+  try {
+    await execute(gh, [{ op: 'dispatch', type: planned.dispatch.type, payload: planned.dispatch.payload }]);
+    summary(`Shadow full review of ${String(w.subject.headSha).slice(0, 12)} queued (review.audit). It is measured, not posted.`);
+  } catch (e) {
+    console.error(`audit not queued: ${e.message}`);
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'not-sent', audit_reason: String(e.message ?? e).slice(0, 200) });
+  }
+}
+
+/**
+ * The shadow full review of a sampled incremental round (#165). It is read-only toward the PR: no review, comment,
+ * thread, status, round record, verify or start comment. It compares its findings with the incremental round's, which
+ * the dispatch carried, and records the result in run.json and the scorecard. A head that moved or a PR that closed
+ * while it ran drops the audit: not a miss, not a pass.
+ */
+export async function applyAudit({ w, result, outDir, dry, given }) {
+  const shadow = roundFindings({ judged: judgeFindings(result.comments ?? [], 'code-reviewer') });
+  const compared = compareAudit({
+    shadow,
+    incremental: Array.isArray(w.data?.findings) ? w.data.findings : [],
+    changed: Array.isArray(w.data?.changed) ? w.data.changed : [],
+  });
+  if (dry) { console.log(JSON.stringify(compared, null, 2)); return; }
+  const gh = given ?? client();
+  const stale = await staleReason(gh, w.subject, null).catch((e) => `the pull request could not be read (${e.message})`);
+  if (stale) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'dropped', audit_reason: stale });
+    summary(`Audit dropped: ${stale}. Not a miss and not a pass.`);
+    await scorecard(gh, w.subject, outDir);
+    return;
+  }
+  mergeRunJson(outDir, compared);
+  summary(`Audit of the incremental round (run ${w.data?.run_id ?? '?'}): ${compared.audit_result}; ${compared.audit_findings} finding(s), ${compared.audit_misses} miss(es), ${compared.audit_missed_in_unchanged} in unchanged files. Shadow only: nothing was posted.`);
+  await scorecard(gh, w.subject, outDir);
+}
+
+/**
  * execute, recording in run.json what reached GitHub and whether the publish held. A failure part-way writes the
  * scorecard before the original error is rethrown unchanged: the run is measured even though it did not finish.
  */
@@ -1205,6 +1277,15 @@ export async function cmdApply(a, { gh: given } = {}) {
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
   const ctxBase = { hop: w.hop, round: w.round ?? 0, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
 
+  // The shadow full review of a sampled incremental round (#165) that produced no result is measured as skipped, and
+  // never posted: a stop on the PR would be a comment the audit is not allowed to make.
+  if (agent === 'code-reviewer' && w.data?.audit === true && !existsSync(resultPath)) {
+    mergeRunJson(outDir, { audit_result: 'skipped', audit_skip: 'dropped', audit_reason: 'the shadow review produced no result' });
+    if (!dry) await scorecard(given ?? client(), w.subject, outDir);
+    summary('Audit of a sampled incremental round produced no result: not a miss and not a pass.');
+    return;
+  }
+
   const stopFile = join(outDir, 'stop.json');
   if (!existsSync(resultPath) && existsSync(stopFile)) {
     const effects = useStartComment(stopEffects(agent, readJson(stopFile), ctxBase), w.start, w.subject?.number, agent, runUrl);
@@ -1219,6 +1300,7 @@ export async function cmdApply(a, { gh: given } = {}) {
 
   const result = acceptResult(agent, readJson(resultPath), 'apply');
   if (agent === 'verify') return applyVerify({ w, result, outDir, ctxBase, runUrl, dry });
+  if (agent === 'code-reviewer' && w.data?.audit === true) return applyAudit({ w, result, outDir, dry, given });
   // perf.json is written by the factory before perf-sentinel runs; the agent cannot write it.
   const perfFile = join(outDir, 'perf.json');
   const perf = agent === 'perf-sentinel' && existsSync(perfFile) ? readJson(perfFile) : undefined;
@@ -1260,6 +1342,8 @@ export async function cmdApply(a, { gh: given } = {}) {
   // The round record goes after the review's own effects and is read back by the next round, never by this one.
   // It is not behind the incremental switch: a full review always leaves one (#122 amendment 7767434209).
   const recorded = await storeRoundRecord({ gh, agent, w, result, outDir });
+  // A sampled incremental round queues its shadow full review (#165). Best effort: it never fails this apply.
+  if (agent === 'code-reviewer') await dispatchAudit({ gh, w, result, outDir, threads });
   if (IMPLEMENTERS.includes(agent)) recordPackage(outDir, pushed?.sha, result);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.

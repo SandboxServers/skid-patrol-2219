@@ -13,6 +13,8 @@ const LEDGER_RE = new RegExp(`<!-- ${SCORECARD_TAG} (\\{[\\s\\S]*?\\}) -->`);
 const REPAIR_EVENT_RE = /(^|\.)factory\.reconcile$/;
 /** The review modes a reviewer run can record (run.json review_mode). Anything else is not recorded. */
 export const REVIEW_MODES = ['full', 'incremental'];
+/** Misses kept per audit in the ledger. The exact count is always kept (audit_misses); this bounds the detail (#165). */
+const AUDIT_MISS_LEDGER = 10;
 const MAX_RUNS = 100;
 /** Review threads kept per ledger: a thread is a short record, so this bounds the card well under MAX_BODY. */
 export const MAX_THREADS = 150;
@@ -60,6 +62,15 @@ export function runEntry(t) {
     else entry.review_triggers = null;
     if (t.review_mode === 'incremental' && Array.isArray(t.review_changed)) entry.review_files = t.review_changed.length;
   }
+  // The audit of an incremental round (#165). An incremental run says whether its round was sampled (review_audit) and,
+  // when it was not audited, why (audit_skip). A shadow full review says which run it audits (audit_of), what it found
+  // and what it missed. Missing fields stay missing: a reader shows them as –, never as zero.
+  if (typeof t.review_audit === 'boolean') entry.review_audit = t.review_audit;
+  if (t.review_audit_of != null) entry.audit_of = String(t.review_audit_of);
+  if (t.audit_result != null) entry.audit_result = t.audit_result;
+  if (t.audit_skip != null) entry.audit_skip = t.audit_skip;
+  for (const k of ['audit_findings', 'audit_misses', 'audit_missed_in_unchanged']) if (Number.isInteger(t[k])) entry[k] = t[k];
+  if (Array.isArray(t.audit_miss_detail)) entry.audit_miss_detail = t.audit_miss_detail.slice(0, AUDIT_MISS_LEDGER).map((m) => ({ path: String(m.path ?? ''), lens: m.lens ?? null, changed: m.changed === true, area: m.area ?? null }));
   // A run woken by factory.reconcile is a repair, not first-time work: tagged, so the roll-up can say what repairs cost.
   if (REPAIR_EVENT_RE.test(entry.event ?? '')) entry.repair = true;
   return entry;
