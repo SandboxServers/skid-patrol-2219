@@ -11,6 +11,7 @@
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs labels                        sync factory labels to the repository
+//   node factory/cli.mjs --commands                    print the subcommand names, one per line (the finalize step asks the default branch's copy)
 
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, copyFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -1298,10 +1299,11 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
+  if (a.commands === true) { process.stdout.write(`${Object.keys(COMMANDS).join('\n')}\n`); process.exit(0); }
   const cmd = COMMANDS[a._[0]];
   if (!cmd) { console.error(`usage: factory/cli.mjs <${Object.keys(COMMANDS).join('|')}>`); process.exit(64); }
   Promise.resolve(cmd(a)).catch((e) => { console.error(e.message); process.exit(1); });

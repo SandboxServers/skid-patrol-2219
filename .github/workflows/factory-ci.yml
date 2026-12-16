@@ -57,6 +57,26 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
 
+  # A workflow change that calls a cli.mjs subcommand the default branch lacks must name it in the description
+  # (`New CLI subcommands: <name>`): apply's finalize skips until the change merges, and the reviewer should know.
+  subcommands:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: New subcommands are in the description
+        run: node factory/check-subcommands.mjs --base "$BASE" --event "$GITHUB_EVENT_PATH"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+
   unreal:
     needs: scope
     # Self-hosted: same-repository branches only, never forks. Only when the change reaches the game.

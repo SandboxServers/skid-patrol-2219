@@ -361,7 +361,22 @@ jobs:
       - id: finalize
         name: Finalize outcome
         if: always()
-        run: node factory/cli.mjs finalize --wake "$WAKE" --out out
+        run: |
+          # This job runs the default branch's cli.mjs (the trusted checkout above). A workflow PR that adds a
+          # subcommand reaches this step before main has it, so ask main for its names first. Only when main lacks
+          # finalize does the step skip: a notice, no outcome, no out/ files, no preserve output. Every other failure
+          # keeps its exit code. main answers --commands with its names; a main without that flag answers with its
+          # usage line (exit 64, "usage: factory/cli.mjs <a|b|...>"), and that line is read instead.
+          probe=$(mktemp)
+          names=$(node factory/cli.mjs --commands 2>"$probe") || names=$(sed -n 's/^usage: factory\/cli\.mjs <\(.*\)>$/\1/p' "$probe" | head -n 1 | tr '|' '\n')
+          rm -f "$probe"
+          if [ -n "$names" ] && ! printf '%s\n' "$names" | grep -qx 'finalize'; then
+            msg="finalize: \`factory/cli.mjs finalize\` is not in the default branch's cli.mjs (a workflow PR adding it?). Skipped. The outcome is not recorded for this run."
+            echo "::notice::$msg"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '### Finalize skipped\n\n%s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"; fi
+            exit 0
+          fi
+          node factory/cli.mjs finalize --wake "$WAKE" --out out
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           PUSH_OUTCOME: ${{ steps.push.outcome }}
