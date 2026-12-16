@@ -340,7 +340,8 @@ test('factory-reconcile.yml: no model call, scan job is read-only, only write jo
   const text = readFileSync(join(ROOT, '.github/workflows/factory-reconcile.yml'), 'utf8');
   const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
   assert.doesNotMatch(code, /claude|anthropic|factory\/cli\.mjs run\b|self-hosted/i);
-  assert.doesNotMatch(code, /^\s*(pull_request|push|issues|issue_comment|repository_dispatch|workflow_run)\s*:/m, 'only schedule and workflow_dispatch');
+  const on = code.slice(code.indexOf('\non:'), code.indexOf('\npermissions:'));
+  assert.doesNotMatch(on, /pull_request|push|issues|issue_comment|repository_dispatch|workflow_run/, 'only schedule and workflow_dispatch');
   const scan = code.slice(code.indexOf('\n  scan:'), code.indexOf('\n  write:'));
   const write = code.slice(code.indexOf('\n  write:'));
   assert.ok(scan.length > 0 && write.length > 0);
