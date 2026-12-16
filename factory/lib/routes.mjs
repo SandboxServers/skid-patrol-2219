@@ -32,7 +32,13 @@ export const ROSTER = {
   'verify':               { lane: 'windows', model: 'sonnet', effort: 'medium' },
   // Works the bulk-fix nits issue. Hosted for docs and factory text; an area under Source/ is moved to the Windows lane (wake()).
   'nit-sweeper':          { lane: 'hosted',  model: 'haiku', effort: 'medium' },
+  // The weekly line review (#73). Always woken on its schedule so the report posts; it calls the model only when the
+  // run's own detection finds a candidate (line-review.mjs). Sonnet at medium effort, per the amendment.
+  'line-reviewer':        { lane: 'hosted',  model: 'sonnet', effort: 'medium' },
 };
+
+/** The weekly line review's cron (factory.yml). The nit and docs sweep keeps the 09:00 cron; the review runs at 10:00. */
+export const LINE_REVIEW_CRON = '0 10 * * 1';
 
 /** A sweep runs one group per area, biggest first, up to this many; a backlog under NIT_SPLIT_AT is one group. */
 export const NIT_GROUPS_MAX = 6;
@@ -98,6 +104,15 @@ export function docsDecision(ctx = {}) {
     mergedPrs: merged,
   };
   return { wake: [wake('docs-keeper', { type: 'docs' }, { data })] };
+}
+
+/**
+ * The weekly line review: one line-reviewer wake per run, its subject the review date (the branch date and the
+ * report's week). The run reads the telemetry itself and calls the model only with candidates.
+ */
+export function routeLineReview(ctx = {}) {
+  const now = ctx.now ?? new Date();
+  return { wake: [wake('line-reviewer', { type: 'line-review', date: now.toISOString().slice(0, 10) })] };
 }
 
 /**
@@ -351,6 +366,8 @@ function routeWake(event, payload, ctx = {}) {
     if (issue.pull_request) return { wake: [], ignore: 'pull request, not an issue' };
     // The bulk-fix checklist is the factory's own bookkeeping: triage must never run on it.
     if (labels.includes(LABELS.nits)) return { wake: [], ignore: 'the bulk-fix nits issue is not triaged' };
+    // The weekly line-review report is the factory's own bookkeeping too: triage and spec-writer never run over it.
+    if (labels.includes(LABELS.lineReview)) return { wake: [], ignore: 'the line-review report is not triaged' };
     const subject = { type: 'issue', number: issue.number };
 
     // A sub-issue made by the decompose step (#92) is planned already: triage and spec-writer never run over it.
@@ -594,6 +611,9 @@ function routeWake(event, payload, ctx = {}) {
 
   // The weekly sweep, or a person starting one by hand: the nit-sweeper works the bulk-fix checklist and the docs-keeper the docs batch.
   if (event === 'workflow_dispatch' && payload?.inputs?.republish_run) return { wake: [], ignore: 'republish is handled by the republish job' };
+  // The weekly line review (its own cron, or a hand-started run with line_review=true) wakes only the line-reviewer.
+  if (event === 'schedule' && payload.schedule === LINE_REVIEW_CRON) return routeLineReview(ctx);
+  if (event === 'workflow_dispatch' && String(payload?.inputs?.line_review ?? '') === 'true') return routeLineReview(ctx);
   if (event === 'schedule' || event === 'workflow_dispatch') return routeSweeps(ctx);
 
   return { wake: [], ignore: `event ${event} is not routed` };

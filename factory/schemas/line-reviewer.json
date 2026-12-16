@@ -1,0 +1,14 @@
+{"type":"object","additionalProperties":false,"required":["status","branch","title","body_markdown","proposals"],
+ "properties":{
+  "status":{"type":"string","enum":["ready","none"],"description":"ready: the branch holds one commit per proposal. none: no proposal could be made; say why in body_markdown."},
+  "branch":{"type":"string","maxLength":120,"description":"factory/line-review-<YYYY-MM-DD> for the run's date, or an empty string when status is none."},
+  "title":{"type":"string","maxLength":120,"description":"Line review: <short summary>, or an empty string when status is none."},
+  "body_markdown":{"type":"string","maxLength":20000,"description":"The pull request body: each proposal with its citations, and what would show the change worked."},
+  "proposals":{"type":"array","maxItems":3,"description":"At most three. Each names the candidate it addresses by class_key.","items":{"type":"object","additionalProperties":false,
+    "required":["class_key","kind","summary","files","evidence"],
+    "properties":{
+      "class_key":{"type":"string","maxLength":120,"description":"The candidate's class_key exactly as the evidence gives it."},
+      "kind":{"type":"string","enum":["prompt","lens","model","route"],"description":"prompt: an agent prompt file. lens: a review lens in a prompt file. model: model or effort frontmatter. route: report-only, never changed in a pull request."},
+      "summary":{"type":"string","maxLength":400},
+      "files":{"type":"array","maxItems":10,"items":{"type":"string","maxLength":200,"description":"A path under plugins/skid-factory/agents/ or factory/tasks/ only."}},
+      "evidence":{"type":"array","minItems":1,"maxItems":50,"description":"The run keys (<run id>:<attempt>:<agent>:<hop>) and PR numbers the proposal cites, all from the evidence.","items":{"type":"string","maxLength":120}}}}}}}

@@ -2,16 +2,40 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
-import { factoryBotLogin } from './config.mjs';
+import { LABELS, factoryBotLogin } from './config.mjs';
 import { blockingOpen, diffIndex, foldSection, inlineComment, normalizeThread, partitionComments, resolvable } from './threads.mjs';
 import { setClosingLine } from './closing.mjs';
 import { isFactoryBranch } from './effects.mjs';
+import { reportTitle } from './line-review.mjs';
 
 /** A line for the run log and the job summary. Thread and review trouble is logged here, never fatal. */
 export function note(msg) {
   console.error(`[factory] ${msg}`);
   const file = process.env.GITHUB_STEP_SUMMARY;
   if (file) { try { appendFileSync(file, `- ${msg}\n`); } catch { /* no summary file: the console line is enough */ } }
+}
+
+/**
+ * The weekly line review report (#73): one open report issue at a time. An open report with the same title (the same
+ * window) is updated in place, so a replay is idempotent. Otherwise a new report is filed and each earlier open report
+ * is closed with a link to it. Only issues labelled factory:line-review are read or closed.
+ */
+export async function lineReport(gh, e) {
+  if (typeof e.title !== 'string' || e.title !== reportTitle(e.date)) throw new Error(`lineReport: title "${e.title}" is not the report title for ${e.date}`);
+  const open = await gh.req('GET', `/repos/{repo}/issues?state=open&labels=${encodeURIComponent(LABELS.lineReview)}&per_page=100`);
+  const reports = open.filter((i) => !i.pull_request && (i.labels ?? []).some((l) => (l.name ?? l) === LABELS.lineReview));
+  const same = reports.find((i) => i.title === e.title);
+  if (same) {
+    if ((same.body ?? '') === e.body) { e.skipped = 'unchanged'; return same; }
+    await gh.req('PATCH', `/repos/{repo}/issues/${same.number}`, { body: e.body });
+    return same;
+  }
+  const created = await gh.req('POST', `/repos/{repo}/issues`, { title: e.title, body: e.body, labels: [LABELS.lineReview] });
+  for (const prev of reports) {
+    await gh.req('POST', `/repos/{repo}/issues/${prev.number}/comments`, { body: `Superseded by #${created.number}.` });
+    await gh.req('PATCH', `/repos/{repo}/issues/${prev.number}`, { state: 'closed', state_reason: 'completed' });
+  }
+  return created;
 }
 import { recordNits } from './nits.mjs';
 import { issuesWithMarker, keepOldestFinding } from './playtest-findings.mjs';
@@ -327,6 +351,9 @@ export async function execute(gh, effects, { dryRun = false, onEffect = null } =
         note(`PR #${e.pr} body now says ${e.closes === false ? 'Refs' : 'Closes'} #${e.issue}`);
         break;
       }
+      case 'lineReport':
+        e.result = await lineReport(gh, e);
+        break;
       case 'recordNits':
         e.result = await recordNits(gh, e.items); break;
       case 'review':

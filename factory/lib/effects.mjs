@@ -20,6 +20,7 @@ import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs'
 import { fixedMarker } from './nits.mjs';
 import { closingLine, neutraliseClosing, setClosingLine } from './closing.mjs';
 import { playtestFindingMarker, reportKey } from './playtest-findings.mjs';
+import { checkCitations, fileProblems, lineBranch, limitPlan, prMarker, reportMarker, reportTitle, THRESHOLDS } from './line-review.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -75,6 +76,9 @@ export function pushPlan(agent, out, subject = {}) {
     local = remote = subject.type === 'pr' ? subject.headRef : out.branch;
   } else if (agent === 'review-fixer' && out.status === 'ready' && subject.autofix === true && subject.type === 'pr') {
     local = remote = subject.headRef;
+  } else if (agent === 'line-reviewer' && out.status === 'ready' && subject.type === 'line-review' && out.branch === lineBranch(subject.date)) {
+    // The weekly proposal branch: one per date, new each week, pushed under a lease like an implementer's branch.
+    local = remote = out.branch;
   } else if (agent === 'docs-keeper' && out.status === 'ready' && out.branch === DOCS_BRANCH) {
     // The docs batch has no pull request to fix: its one branch is factory/docs, and only one of its pull requests is open at a time.
     local = remote = DOCS_BRANCH;
@@ -676,6 +680,55 @@ function planEffectsRaw(agent, out, ctx) {
       const reason = String(out.reason ?? out.summary_markdown ?? 'no reason given').replace(/\s+/g, ' ').trim().slice(0, 200);
       fx.push({ op: 'comment', issue: n, body: say(`## Evidence: none captured\n\n${reason}`, auto('the ready ping goes out without screenshots; the tests still stand.')) });
       fx.push({ op: 'status', sha, context: STATUS.verify, state: 'error', description: `No evidence: ${reason}`.slice(0, 140), targetUrl: ctx.runUrl });
+      break;
+    }
+    case 'line-reviewer': {
+      // The weekly line review (#73). The report always goes out: the deterministic body from detection (`ctx.lineReview`,
+      // the evidence file the run wrote) plus a note on each proposal. A proposal pull request opens only when at least one
+      // proposal survives the checks: it names a candidate, cites evidence we have, changes only allowed files (route
+      // proposals are report-only), and the plan is within the limits. Without evidence nothing is reported or opened.
+      if (!ctx.lineReview) throw new Error('line-reviewer: no evidence file (line-review.json); refusing to report');
+      const review = ctx.lineReview;
+      const date = review.date;
+      const title = reportTitle(date);
+      const candidates = new Set((review.candidates ?? []).map((c) => c.class_key));
+      const known = new Set(review.citable ?? []);
+      const notes = [];
+      const kept = [];
+      for (const p of out.status === 'ready' ? out.proposals ?? [] : []) {
+        const why = p.kind === 'route' ? 'route change: report only'
+          : !candidates.has(p.class_key) ? `no candidate ${p.class_key}`
+          : !checkCitations(p, known) ? 'no citation names evidence we have'
+          : !p.files?.length ? 'no files to change: report only'
+          : fileProblems(p.files).length ? `refused files: ${fileProblems(p.files).join(', ')}`
+          : null;
+        if (why) notes.push({ p, why });
+        else kept.push({ ...p, evidence: checkCitations(p, known).evidence });
+      }
+      const changed = ctx.changedLines ?? Infinity;
+      const plan = limitPlan(kept, changed);
+      if (plan.tooLarge) notes.push({ p: null, why: `over ${THRESHOLDS.maxChangedLines} changed lines (${Number.isFinite(changed) ? changed : 'unknown'}): no pull request` });
+      for (const p of plan.extra) notes.push({ p, why: `over ${THRESHOLDS.maxProposals} proposals: report only` });
+      const open = !plan.tooLarge ? plan.kept : [];
+      const decided = open.length ? `Proposals in pull request ${lineBranch(date)}:\n${open.map((p) => `- \`${p.class_key}\` (${p.kind}): ${p.summary}`).join('\n')}` : 'No pull request this week.';
+      const reportNotes = [
+        out.status === 'blocked' ? `The line reviewer did not finish: ${String(out.body_markdown ?? '').slice(0, 300)}` : null,
+        out.status === 'ready' && out.body_markdown ? `### Line reviewer notes\n\n${String(out.body_markdown).trim()}` : null,
+        notes.length ? `### Not proposed\n\n${notes.map((n) => `- ${n.p ? `\`${n.p.class_key}\`: ` : ''}${n.why}`).join('\n')}` : null,
+        decided,
+      ].filter(Boolean).join('\n\n');
+      fx.push({ op: 'lineReport', date, title, body: `${review.report_markdown.replace(reportMarker(date), '').trimEnd()}\n\n${reportNotes}\n\n${reportMarker(date)}` });
+      if (!open.length || out.status !== 'ready') break;
+      if (out.branch !== lineBranch(date)) throw new Error(`line-review branch "${out.branch}" is not ${lineBranch(date)}`);
+      if (!pushPlan(agent, out, subject)) throw new Error(`line-review branch "${out.branch}" cannot be pushed`);
+      if (ctx.pushed === false) {
+        fx.push({ op: 'note', message: `line-reviewer reported ready but ${lineBranch(date)} has no new commits; no pull request` });
+        break;
+      }
+      const prTitle = out.title.startsWith('Line review: ') ? out.title : `Line review: ${out.title}`;
+      const classes = open.map((p) => p.class_key);
+      const prBody = `${open.map((p) => `### ${p.class_key} (${p.kind})\n\n${p.summary}\n\nEvidence: ${p.evidence.map((k) => `\`${k}\``).join(', ')}\n\nFiles: ${p.files.map((f) => `\`${f}\``).join(', ')}`).join('\n\n')}\n\n${prMarker(classes)}`;
+      fx.push({ op: 'createPr', head: lineBranch(date), base: ctx.defaultBranch ?? 'main', title: prTitle, body: say(prBody, human('review and merge. Only a person merges; the next weekly run reads the merged change.')) });
       break;
     }
     case 'docs-keeper': {

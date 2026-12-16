@@ -49,6 +49,8 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | tag `v*` | release-captain (notes); `release.yml` packages | Windows |
 | weekly schedule, manual `workflow_dispatch` of `factory.yml`, or a code pull request merged to `main` (`pull_request` closed and merged), when the [docs batch](#docs-batch) rules say so | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)), one batch on `factory/docs` | hosted |
 | weekly schedule or manual `workflow_dispatch` of `factory.yml`, while the `factory:nits` issue has open items | nit-sweeper, one run per area group (at most six; a group touching `Source/` runs on the Windows lane so it can compile) | hosted, or Windows |
+| weekly line-review cron (`0 10 * * 1`, Mondays 10:00 UTC), or a manual `workflow_dispatch` of `factory.yml` with `line_review` set to `true` | line-reviewer ([agent](../plugins/skid-factory/agents/line-reviewer.md)); the run detects candidates in code and calls the model only when there are some. See [line review](#line-review) | hosted |
+| `issues` event on a `factory:line-review` report (the weekly report issue) | none: the report is the factory's own bookkeeping, so triage and spec-writer never run over it | none |
 | `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
 | `spec:approved` added **by a human** to a parent whose pinned plan is decomposed (#92) | none: no implementer. The `decompose` job creates the sub-issues in the apply lane. An invalid decomposition is refused with the failed rules named | apply lane (`decompose`) |
 | `spec:approved` added **by a human** to a work package (a child from [decomposition](#decomposition)) with an open blocker | none: refused with "Not started: blocked by #a (open)". If the blockers cannot be read it fails closed the same way | none |
@@ -117,6 +119,26 @@ A code pull request is any merged change outside `docs/`, `CLAUDE.md` and the wa
 **Scope.** docs-keeper changes only `docs/`, `CLAUDE.md` and the watermark file. It never changes story data, `docs/story/`, `docs/art-briefs/`, `docs/originality/`, code or binaries; `apply` refuses the bundle when it does. Where the code contradicts a design decision, it leaves the doc alone and lists the contradiction in the pull request body.
 
 **Docs hint.** On a code pull request, code-reviewer may make one `docs-hint` comment naming a doc that the change makes stale. The hint shows once in the review body as `Docs hint: …`. It is never blocking, opens no thread, never changes the verdict or status, never triggers `review.changes` and never goes to the nits issue. It applies only to a code pull request that does not already touch `docs/` or `CLAUDE.md`, and never to a `factory/docs` pull request. A second tagged comment is dropped with a note, and a tagged `blocking` is demoted to a hint.
+
+## Line review
+
+The line review is a weekly read of the factory's own run telemetry. It looks for patterns that cost time or money, and proposes at most three changes to the factory itself. The rules live in `factory/lib/line-review.mjs` (thresholds, detection, report layout), `factory/lib/line-evidence.mjs` (turns ledgers into evidence), `factory/lib/line-review-gh.mjs` (the read side) and `factory/lib/effects.mjs` (the `line-reviewer` plan). The constants are in `THRESHOLDS`.
+
+**When it runs.** The cron `0 10 * * 1` in `factory.yml` (Mondays, 10:00 UTC, an hour after the nit sweep). The route job picks it by the cron that fired, which it reads from `FACTORY_SCHEDULE` (set from `github.event.schedule`), not by the sweep cron. A manual dispatch with `line_review=true` runs it too. Each run is one line-reviewer wake, dated for that day.
+
+**Thresholds.** Window: 7 days. A candidate needs a repeated finding (the same nit class on at least 3 pull requests), a watch item (2 pull requests), a slow pattern (at least 3 pull requests with 3 or more fix rounds), a costly share (at least 0.25 of cost on at least 5 runs), or stalled chains (at least 2). With fewer than 5 pull requests or 20 runs in the window, the report says "Too little data" and proposes nothing. Repeated findings count nits-keyed items only (the bulk-fix checklist); blocking findings are a follow-up.
+
+**Cooldown.** A class named by a line-review pull request within the last 14 days is not proposed again; the report lists it as not proposed.
+
+**What the model sees.** Only the candidates, as data, and the evidence keys it may cite: `<run id>:<attempt>:<agent>:<hop>` for runs and `#<n>` for pull requests. A proposal that cites no known key is dropped. The model runs at most once a week, and never when there are no candidates.
+
+**What it may change.** Only `plugins/skid-factory/agents/*.md` and `factory/tasks/*.md`, with at most 3 proposals and 200 changed lines per pull request. Refused, whatever a proposal says: `policy.mjs`, the hop and fix-round limits, label gates, workflows, routes, story data and binaries. A route change is report-only, and so is a proposal with no files.
+
+**The report.** One plain issue titled `Line review: week ending <date>`, labelled `factory:line-review`, posted whether or not a pull request opens. Exactly one is open at a time: the previous one is closed with a link to the new one. Posting is idempotent for the same window: an unchanged report is not written again, and a changed one is edited in place. A pull request opens on `factory/line-review-<date>` with the title `Line review: <summary>`, carrying the proposal evidence and a cooldown marker. It goes through the normal reviewers and a human merge. When it is marked ready, `ready.mjs` adds `factory:changes` as it does for any pull request that touches factory files.
+
+**Failure.** If the evidence cannot be read, or the model run does not finish, the report says so and no pull request opens.
+
+**Dry run.** `node factory/cli.mjs line-review --out out/line-review.json` reads GitHub (read-only) and prints the report. It calls no model.
 
 ## What blocks a PR
 

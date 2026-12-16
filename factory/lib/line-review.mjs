@@ -135,3 +135,45 @@ export function reportMarker(week) {
 export function prMarker(classes) {
   return `<!-- skid-factory:line-review ${JSON.stringify({ classes })} -->`;
 }
+
+/** The report issue's title for the window that ends on `date` (YYYY-MM-DD). One open report per window. */
+export function reportTitle(date) {
+  return `Line review: week ending ${date}`;
+}
+
+/** The pull request branch for a proposal set (one per date). */
+export const lineBranch = (date) => `factory/line-review-${date}`;
+
+/**
+ * The deterministic report body: what the window counted, the candidates and the watch list. The model's notes (when it
+ * ran) are appended by the caller. Pure, so the same evidence always renders the same text.
+ */
+export function renderReport(result, { date, extra = '' }) {
+  const { enough, sample, candidates = [], watching = [] } = result;
+  const lines = [
+    `# ${reportTitle(date)}`,
+    '',
+    `Window: the last ${sample.days} days. Sample: ${sample.prs} pull request(s) with a ledger, ${sample.runs} run(s).`,
+    '',
+  ];
+  if (!enough) {
+    lines.push(`Too little data: a line review needs at least ${THRESHOLDS.minPrs} pull requests and ${THRESHOLDS.minRuns} runs. No proposals this week.`, '');
+  } else {
+    lines.push('## Candidates', '');
+    if (!candidates.length) lines.push('None: no problem class crossed its threshold.', '');
+    for (const c of candidates) {
+      const prs = c.prs.length ? ` in ${c.prs.map((n) => `#${n}`).join(', ')}` : '';
+      const cites = c.citations.length ? ` Evidence: ${c.citations.map((k) => `\`${k}\``).join(', ')}.` : '';
+      lines.push(`- \`${c.class_key}\` (${c.signal})${prs}.${cites}`);
+    }
+    lines.push('');
+    if (watching.length) {
+      lines.push('## Watching', '');
+      for (const w of watching) lines.push(`- \`${w.class_key}\` (${w.signal}) in ${w.prs.map((n) => `#${n}`).join(', ')}: below the threshold, not proposed.`);
+      lines.push('');
+    }
+  }
+  if (extra) lines.push(extra.trim(), '');
+  lines.push(reportMarker(date));
+  return lines.join('\n');
+}

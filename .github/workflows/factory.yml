@@ -18,8 +18,10 @@ on:
   push:
     tags: ['v*']
   # The nit-sweeper's weekly sweep of the bulk-fix checklist (Mondays, 09:00 UTC), and a sweep started by hand.
+  # The weekly line review (#73) has its own cron (Mondays, 10:00 UTC): route picks it by the cron string.
   schedule:
     - cron: '0 9 * * 1'
+    - cron: '0 10 * * 1'
   workflow_dispatch:
     inputs:
       republish_run:
@@ -28,6 +30,10 @@ on:
         default: ''
       agent:
         description: 'The agent of that run (for example cpp-implementer); needed with republish_run'
+        type: string
+        default: ''
+      line_review:
+        description: 'Run the weekly line review now (true). Leave empty for the nit sweep.'
         type: string
         default: ''
 
@@ -87,6 +93,7 @@ jobs:
           node factory/cli.mjs route
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          FACTORY_SCHEDULE: ${{ github.event.schedule }}   # the cron that fired (schedule events): picks the line review
 
   # Reconcile watchdog (#135). Beside route, not in it: this job alone holds actions: write, to start one reconcile
   # sweep when the newest is over 25 minutes old. It wakes no agent, adds no label, posts no comment, and never

@@ -28,6 +28,8 @@ export const LABELS = {
   factoryChanges: 'factory:changes',
   // On the bulk-fix issue that collects non-blocking nits. Never agent-applied: the issue is opened by apply.
   nits: 'factory:nits',
+  // On the weekly line-review report issue. Factory-owned: only the factory sets it, agents never apply it, and it is not on AGENT_LABEL_ALLOW.
+  lineReview: 'factory:line-review',
   // Set while a PR waits on something a human or Lore must supply (see dependency.mjs). Integrated Unreal checks are held.
   awaitingLore: 'awaiting:lore',
   // Set on a parent issue once its work packages became sub-issues (decompose.mjs). A tracker: it closes with its children.
