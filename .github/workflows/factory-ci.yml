@@ -44,8 +44,10 @@ jobs:
   # Unreal tests. A skipped job counts as passing for the required `unreal` check.
   scope:
     runs-on: ubuntu-latest
+    # actions: read lets the scope step read the previous head's Factory CI result before it skips anything (#208 review).
     permissions:
       contents: read
+      actions: read
     outputs:
       runtime: ${{ steps.scope.outputs.runtime }}
       harness: ${{ steps.scope.outputs.harness }}
@@ -64,6 +66,8 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           # The head before a push to a pull request (synchronize only); empty for any other event.
           PREVIOUS: ${{ github.event.action == 'synchronize' && github.event.before || '' }}
+          # Reads the previous head's Factory CI run (gh api, actions: read). GITHUB_REPOSITORY is set by Actions.
+          GH_TOKEN: ${{ github.token }}
 
   # A workflow change that calls a cli.mjs subcommand the default branch lacks must name it in the description
   # (`New CLI subcommands: <name>`): apply's finalize skips until the change merges, and the reviewer should know.

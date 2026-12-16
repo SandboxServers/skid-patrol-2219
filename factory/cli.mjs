@@ -54,7 +54,7 @@ import { REVIEW_MODES } from './lib/scorecard.mjs';
 import { unattributedIn } from './lib/workflow-cost-gh.mjs';
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
-import { scopeDecision, parseAuthors } from './lib/scope.mjs';
+import { scopeDecision, parseAuthors, onlyFactoryNoCodeCommits, previousCiPassed } from './lib/scope.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
 import { decompose, blockersOf } from './lib/decompose.mjs';
 import { packageMarkerOf, planIsDecomposed } from './lib/packages.mjs';
@@ -1806,11 +1806,24 @@ async function cmdDispatch(a) {
 }
 
 /**
+ * The previous head's Factory CI result, read through the Actions API (`actions: read` on the scope job). Any failure,
+ * or no repository name, reads as not passed, so the checks run in full (#208 review).
+ */
+function previousHeadCiPassed(sha) {
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!repo) return false;
+  const r = spawnSync('gh', ['api', `repos/${repo}/actions/workflows/factory-ci.yml/runs?event=pull_request&head_sha=${encodeURIComponent(sha)}&per_page=10`], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.status !== 0) return false;
+  try { return previousCiPassed(JSON.parse(r.stdout), sha); } catch { return false; }
+}
+
+/**
  * `scope --base A --head B [--previous P]`: does the change reach the game (runtime=true) or only docs, the factory and
  * story text (runtime=false)? CI skips the Windows build and Unreal tests when it doesn't. Anything it can't work out
  * counts as runtime. Content/Data/Story is runtime here: Unreal tests may read it.
  * `--previous` is the head before a push to a pull request (#179). When the new commits are all the factory's and
- * change no checked file, both runtime and harness are false: the heavy jobs are skipped (lib/scope.mjs).
+ * change no checked file, and the previous head's own Factory CI concluded success, both runtime and harness are false:
+ * the heavy jobs are skipped (lib/scope.mjs). Any other previous-head result runs the checks in full.
  */
 function cmdScope(a) {
   const real = (v) => v !== undefined && v !== true && v !== '' && !/^0+$/.test(String(v));
@@ -1818,14 +1831,17 @@ function cmdScope(a) {
   const files = r && r.status === 0 ? r.stdout.split('\n').map((l) => l.trim()).filter(Boolean) : [];
   let commitFiles = null;
   let commitAuthors = null;
+  let previousCi = false;
   if (real(a.previous) && real(a.head)) {
     const range = `${String(a.previous)}..${String(a.head)}`;
     const d = spawnSync('git', ['diff', '--name-only', String(a.previous), String(a.head)], { cwd: ROOT, encoding: 'utf8' });
     const l = spawnSync('git', ['log', '--format=%an%x09%ae', range], { cwd: ROOT, encoding: 'utf8' });
     if (d.status === 0) commitFiles = d.stdout.split('\n').map((x) => x.trim()).filter(Boolean);
     if (l.status === 0) commitAuthors = parseAuthors(l.stdout);
+    // One API call, and only when the new commits could skip: any other case runs the checks without asking.
+    if (onlyFactoryNoCodeCommits({ commitFiles, commitAuthors })) previousCi = previousHeadCiPassed(String(a.previous));
   }
-  const d = scopeDecision({ prFiles: files, commitFiles, commitAuthors });
+  const d = scopeDecision({ prFiles: files, commitFiles, commitAuthors, previousCi });
   setOutput('runtime', String(d.runtime));
   setOutput('harness', String(d.harness));
   console.log(`scope: ${files.length} changed file(s); runtime=${d.runtime}; harness=${d.harness} (${d.reason})`);
