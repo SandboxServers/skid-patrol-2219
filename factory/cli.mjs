@@ -484,7 +484,8 @@ export function telemetry({ agent, w, model, effort, started, stdout, outcome, m
   };
 }
 
-async function cmdRun(a) {
+/** `gh` may be injected (tests); otherwise the job's own client is used. */
+export async function cmdRun(a, { gh: given } = {}) {
   const started = Date.now();
   const w = parseWake(a);
   const agent = a.agent ?? w.agent;
@@ -499,7 +500,7 @@ async function cmdRun(a) {
   writeFileSync(join(outDir, 'wake.json'), JSON.stringify(wakeRecord(w, { agent, round: w.round ?? 0 }), null, 2));
   writeFileSync(join(outDir, 'pins.json'), '{}\n');
   // How long this job waited for a runner, looked up once now that the job is running. Best effort: null if unknown.
-  const queued = await queuedFor({ runId: a.offline === true ? undefined : process.env.GITHUB_RUN_ID, agent, gh: a.offline === true ? null : tryClient() });
+  const queued = await queuedFor({ runId: a.offline === true ? undefined : process.env.GITHUB_RUN_ID, agent, gh: a.offline === true ? null : (given ?? tryClient()) });
   // An implementer's work package, as far as this run knows it: the criteria in the brief, and the review round.
   // apply adds what the change touched.
   let work = null;
@@ -528,7 +529,7 @@ async function cmdRun(a) {
   let contextRole = 'subject';
   let gh = null;
   if (a.offline !== true) {
-    gh = client();
+    gh = given ?? client();
     if (w.subject?.type === 'issue') {
       try { context = await issueContext(gh, w.subject.number, { related: agent === 'triage' }); }
       catch (e) {
