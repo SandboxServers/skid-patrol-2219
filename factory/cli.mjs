@@ -43,7 +43,7 @@ import { client, threadTexts, prFiles, prFileShas, execute, issueContext, linked
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { readSnapshot } from './lib/reconcile-gh.mjs';
 import { nextWatermark, reconcile, renderTracking, scanNote, trackingSignature, watermarkDue } from './lib/reconcile.mjs';
-import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract, supersedesOf } from './lib/contract.mjs';
+import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, pinMarker, parsePin, samePin, resolveContract, supersedesOf } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS, INCREMENTAL_REVIEW_ENABLED } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
@@ -289,11 +289,11 @@ async function sameFailureComment(gh, issue, sf) {
   await execute(gh, [existing ? { op: 'updateComment', id: existing.id, body } : { op: 'comment', issue, body }]);
 }
 
-async function cmdRoute(a) {
+export async function cmdRoute(a, { gh: given } = {}) {
   const event = a.event ?? process.env.GITHUB_EVENT_NAME;
   const payload = readJson(a.payload ?? process.env.GITHUB_EVENT_PATH);
   const offline = a.offline === true;
-  const gh = offline ? null : client();
+  const gh = offline ? null : (given ?? client());
 
   // An issue comment is never a model call. It is checked for an amendment and answered here, if at all.
   if (event === 'issue_comment') {
@@ -468,10 +468,16 @@ async function cmdRoute(a) {
     for (const s of amend.effective.superseded) summary(`Comment ${s.target}${s.item ? ` item ${s.item}` : ''} superseded by amendment ${s.by}.`);
     for (const n of amend.effective.noop) summary(`Amendment ${n.by} listed, no effect: ${n.reason}.`);
     const pinBody = pinComment(spec, payload.sender?.login, { amendments: amend.amendments, withdrawn: amend.withdrawn, ignored: amend.ignored, unlisted, superseded: amend.effective.superseded, noop: amend.effective.noop });
+    const pinMark = pinMarker({ brief: spec.brief, plan: spec.plan, amendments: contract.amendments });
     const notes = amend.ignored
       .map((i) => amendNotice({ issue: threadNumber, commentId: i.id, allowed: false, reason: i.reason, association: i.association, alreadyPosted: noticePosted(approvalCtx, bot, 'ignored', i.id) }))
       .filter(Boolean);
-    if (gh) await execute(gh, [{ op: 'comment', issue: threadNumber, body: pinBody }, ...notes]);
+    // A re-approval whose hashes the newest pin already records posts no second pin (#149). The notices and the wake do not depend on it.
+    const skip = samePin(latestPinRecord(approvalCtx, { bot })?.pin ?? null, parsePin(pinMark));
+    if (gh) {
+      await postPinOnce(gh, { issue: threadNumber, body: pinBody, marker: pinMark, skip, after: latestPinRecord(approvalCtx, { bot })?.id ?? 0, bot });
+      if (notes.length) await execute(gh, notes);
+    }
     wake = wake.map((w) => ({ ...w, contract }));
   }
   // Say so on the thread now; apply edits this same comment with the outcome. Not for steps that call no model.
@@ -544,6 +550,38 @@ const restAssociation = (ctx, id) => (ctx?.comments ?? []).find((c) => c.id === 
 
 /** Whether the factory already left this kind of notice for this comment (each is posted once). */
 const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c.author === bot && String(c.body ?? '').includes(amendMarker(kind, id)));
+
+/**
+ * Posts the contract pin, at most once per pinned hash set (#149). `skip` is the pre-check: the newest bot pin already
+ * records these hashes. Two approvals can both pass the pre-check before either post lands, so after posting this
+ * re-reads the thread: among the bot's pins carrying this marker and newer than `after` (the newest pin seen before posting) the lowest comment id stays, and a loser deletes
+ * only its own. A failed delete is logged and leaves the duplicate in place; it does not fail the job.
+ */
+export async function postPinOnce(gh, { issue, body, marker, skip = false, after = 0, bot = factoryBotLogin() }) {
+  if (skip) { summary(`Contract already pinned on #${issue} for these hashes; no second pin posted.`); return null; }
+  const post = { op: 'comment', issue, body };
+  await execute(gh, [post]);
+  const mine = post.result?.id;
+  if (mine === undefined) return null;
+  let fresh;
+  try { fresh = await gh.paged(`/repos/{repo}/issues/${issue}/comments`); }
+  catch (err) { note(`pin on #${issue}: re-read failed, the pin is kept: ${err.message}`); return mine; }
+  const ids = fresh
+    // Only pins newer than the newest one seen before posting count: an older pin for the same hashes (A, then B, then A
+    // again) is history, not a concurrent duplicate, and must not make the new pin delete itself.
+    .filter((c) => c.user?.login === bot && Number(c.id) > Number(after) && String(c.body ?? '').includes(marker))
+    .map((c) => Number(c.id))
+    .sort((a, b) => a - b);
+  if (!ids.length || ids[0] === Number(mine)) return mine;
+  try {
+    await gh.req('DELETE', `/repos/{repo}/issues/comments/${mine}`);
+    summary(`Duplicate contract pin ${mine} on #${issue} deleted; ${ids[0]} stays.`);
+    return ids[0];
+  } catch (err) {
+    note(`duplicate contract pin ${mine} on #${issue} not deleted: ${err.message}`);
+    return mine;
+  }
+}
 
 /**
  * A new `/amend` on an issue. Posts at most one notice: that it is not pinned (the factory keeps working from
