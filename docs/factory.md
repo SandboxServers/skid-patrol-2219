@@ -139,7 +139,7 @@ When a factory pull request has nothing left for the factory to do, the bot requ
 - the latest Factory CI run for that exact commit concluded `success` (checked directly, and linked in the announcement).
 - While verify is on (`VERIFY_ENABLED`), `factory/verify` is set: success, or an error whose description begins `No evidence:`. Verify is advisory, so a "No evidence" result still pings, with the reason in bold. The ping links the evidence comment and lists any `not_matched` criteria in bold (see [Verify](#verify)). While verify is off (this build), the ping does not wait for `factory/verify` and has no verify line.
 
-The check runs after each of those agents applies its result (`factory/lib/ready.mjs`). It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
+The check runs in its own `ready` job after apply (`factory/lib/ready.mjs`, `node factory/cli.mjs ready`). That job is serialized per PR by the concurrency group `factory-ready-pr-<n>` in `.github/workflows/factory.yml`, so two reviewers that finish together never race: the group has no agent in its key. The check posts the ping first, then re-reads the PR's comments; the lowest comment id carrying this head SHA's marker wins, and a losing post deletes itself and sends no reviewer request or label. It announces once per head commit, so a review fix that passes again gives a fresh signal. Human branches get no signal, because their author already knows. Draft and halted PRs get none either.
 
 ## Acting on reviews
 
