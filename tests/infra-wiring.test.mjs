@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DISK_FLOOR_WORKSPACE_GB, PROBE_TIMEOUT_S, PREFLIGHT_BUDGET_S, PREFLIGHT_KILL_S } from '../factory/lib/config.mjs';
+import { runnerSlot } from '../factory/lib/infra.mjs';
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 const idx = (text, needle) => { const i = text.indexOf(needle); assert.ok(i >= 0, `missing: ${needle}`); return i; };
@@ -104,9 +105,49 @@ test('the release job runs the preflight before packaging', () => {
   assert.ok(idx(wf, 'run-preflight.ps1') < idx(wf, 'scripts/unreal/package.ps1'));
 });
 
-test('CI does not send build.failed when the runner failed its preflight', () => {
+test('CI does not send build.failed when the runner failed its preflight, but a real harness failure still does', () => {
   const wf = read('.github/workflows/factory-ci.yml');
-  assert.match(wf, /needs\.unreal\.outputs\.infra != 'true'/);
+  const report = wf.slice(wf.indexOf('  report-failure:'));
+  const ifLine = /^\s+if: (.*)$/m.exec(report.slice(report.indexOf('name: Dispatch build.failed')))[1];
+  // The harness job runs on ubuntu, in parallel with unreal: its failure is never hidden by an unreal infra flag.
+  assert.match(ifLine, /needs\.harness\.result == 'failure' \|\| \(/);
+  assert.match(ifLine, /needs\.unreal\.outputs\.infra != 'true'/);
+  assert.match(ifLine, /steps\.classify\.outputs\.infra != 'true'/);
+  assert.ok(ifLine.indexOf("needs.harness.result == 'failure'") < ifLine.indexOf("needs.unreal.outputs.infra"), 'the harness alternative is not behind the unreal gate');
+});
+
+test('runnerSlot resolves --slot, then SKID_RUNNER_SLOT, then SKID_MCP_PORT - 8000, and is null otherwise', () => {
+  assert.equal(runnerSlot('3', { SKID_RUNNER_SLOT: '2', SKID_MCP_PORT: '8004' }), '3', 'the flag wins');
+  assert.equal(runnerSlot(undefined, { SKID_RUNNER_SLOT: '2', SKID_MCP_PORT: '8004' }), '2', 'the runner env is next');
+  assert.equal(runnerSlot(undefined, { SKID_MCP_PORT: '8002' }), '2', 'a runner registered before SKID_RUNNER_SLOT existed');
+  assert.equal(runnerSlot(undefined, { SKID_MCP_PORT: '8000' }), '0', 'the workstation editor port is slot 0');
+  assert.equal(runnerSlot(undefined, {}), null, 'a build runner with no editor port has no slot');
+  assert.equal(runnerSlot(undefined, { SKID_MCP_PORT: 'nope' }), null);
+  assert.equal(runnerSlot(true, {}), null, 'a bare --slot with no value is not a slot');
+});
+
+test('the infra CLI resolves the slot from the runner env, so a failed preflight and a healthy stamp both record it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'infra-slot-'));
+  const bad = join(dir, 'bad.txt');
+  writeFileSync(bad, 'CHECK git fail fatal: not a git repository\n{"ok":false}\n');
+  const good = join(dir, 'good.txt');
+  writeFileSync(good, 'CHECK git ok\n{"ok":true}\n');
+  const cli = fileURLToPath(new URL('../factory/cli.mjs', import.meta.url));
+  const env = { ...process.env, SKID_MCP_PORT: '8002' };
+  delete env.SKID_RUNNER_SLOT;
+  spawnSync('node', [cli, 'infra', '--text', bad, '--out', join(dir, 'f'), '--runner', 'editor-2'], { encoding: 'utf8', env });
+  assert.equal(JSON.parse(readFileSync(join(dir, 'f', 'infra.json'), 'utf8')).slot, '2');
+  spawnSync('node', [cli, 'infra', '--text', good, '--out', join(dir, 'h'), '--runner', 'editor-2'], { encoding: 'utf8', env });
+  assert.equal(JSON.parse(readFileSync(join(dir, 'h', 'runner.json'), 'utf8')).slot, '2');
+  const envRunner = { ...env, SKID_RUNNER_SLOT: '5' };
+  spawnSync('node', [cli, 'infra', '--text', good, '--out', join(dir, 'e'), '--runner', 'editor-5'], { encoding: 'utf8', env: envRunner });
+  assert.equal(JSON.parse(readFileSync(join(dir, 'e', 'runner.json'), 'utf8')).slot, '5', 'SKID_RUNNER_SLOT beats the port');
+});
+
+test('register-runner.ps1 writes SKID_RUNNER_SLOT next to SKID_MCP_PORT for an editor runner', () => {
+  const ps = read('scripts/setup/register-runner.ps1');
+  assert.match(ps, /SKID_MCP_PORT=\$\(8000 \+ \$Slot\)/);
+  assert.match(ps, /SKID_RUNNER_SLOT=\$Slot/);
 });
 
 test('the editor we started is stopped only after Mark start, so a job that failed earlier never stops one', () => {

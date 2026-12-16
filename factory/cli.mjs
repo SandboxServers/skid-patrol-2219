@@ -47,7 +47,7 @@ import { finalizeRun } from './lib/finalize.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
-import { classifyPreflight, classifyText } from './lib/infra.mjs';
+import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1489,7 +1489,8 @@ async function cmdInfra(a) {
   const textFile = String(logMode ? a.log : (a.text ?? ''));
   const text = textFile && existsSync(textFile) ? readFileSync(textFile, 'utf8') : '';
   const outDir = String(a.out ?? 'out');
-  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: a.slot ? String(a.slot) : null, infraAttempt: Number(a.attempt ?? 1) || 1 };
+  // The slot is resolved once, here, so the failure path and the healthy stamp read the same value (#93).
+  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
   if (logMode) {
     const hit = classifyText(text, ctx);
     if (!hit) { console.log('infra: no infrastructure signature in the log'); return; }
@@ -1504,7 +1505,7 @@ async function cmdInfra(a) {
   if (!cls) {
     // Healthy: record which runner passed, so finalize stamps this run with it (runner, slot, attempt). A pass after
     // the guarded clean is a recovery that worked: the same runner ran the job, so nothing is retried (#93).
-    const slot = ctx.slot ?? (process.env.SKID_RUNNER_SLOT ? String(process.env.SKID_RUNNER_SLOT) : null);
+    const slot = ctx.slot;
     let recovery = null;
     if (a['cleaned-from'] && existsSync(String(a['cleaned-from']))) {
       const first = classifyPreflight(readFileSync(String(a['cleaned-from']), 'utf8'), ctx);

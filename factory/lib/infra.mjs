@@ -115,6 +115,19 @@ export function parsePreflight(text = '') {
 }
 
 /**
+ * The runner's slot, resolved once per `infra` call (#93): the explicit --slot flag, then SKID_RUNNER_SLOT (which
+ * register-runner.ps1 writes), then SKID_MCP_PORT - 8000 for a runner registered before that variable existed.
+ * Returns null when none of them is set, so a build runner with no editor port has no slot.
+ */
+export function runnerSlot(flag, env = {}) {
+  if ((typeof flag === 'string' || typeof flag === 'number') && String(flag) !== '') return String(flag);
+  if (env.SKID_RUNNER_SLOT) return String(env.SKID_RUNNER_SLOT);
+  const port = Number(env.SKID_MCP_PORT);
+  if (Number.isInteger(port) && port >= 8000) return String(port - 8000);
+  return null;
+}
+
+/**
  * Classify a preflight result. Returns null when every check passed (warnings do not block). A failed check maps to
  * its class; a run that printed no summary, or failed without a known check, is `unknown`.
  */

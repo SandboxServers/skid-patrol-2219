@@ -260,9 +260,11 @@ jobs:
               echo "::warning::the log classifier failed (exit $rc); the failure is treated as a build failure"
             fi
           done
-      # An infrastructure failure is not a build failure: no agent is woken to fix code (#93).
+      # An infrastructure failure is not a build failure: no agent is woken to fix code (#93). Only the unreal stage is
+      # gated on the infra flags: a real harness failure is a code failure and always reaches build-doctor, even when
+      # the unreal runner failed its preflight (the harness job runs on ubuntu and has no runner check).
       - name: Dispatch build.failed
-        if: steps.app.outputs.token != '' && needs.unreal.outputs.infra != 'true' && steps.classify.outputs.infra != 'true'
+        if: steps.app.outputs.token != '' && (needs.harness.result == 'failure' || (needs.unreal.outputs.infra != 'true' && steps.classify.outputs.infra != 'true'))
         run: |
           STAGE=$([ "$HARNESS" = failure ] && echo harness || echo unreal)
           TAIL=$(cat logs/*.log 2>/dev/null | tail -c 6000 || true)
