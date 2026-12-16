@@ -11,6 +11,7 @@
 //   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
+//   node factory/cli.mjs reconcile --mode scan|write [--dir out/reconcile]   find stuck work; write repairs (factory-reconcile.yml)
 //   node factory/cli.mjs labels                        sync factory labels to the repository
 
 import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, copyFileSync, rmSync } from 'node:fs';
@@ -32,6 +33,8 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
+import { readSnapshot } from './lib/reconcile-gh.mjs';
+import { reconcile, renderTracking, trackingSignature } from './lib/reconcile.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
 import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK, DOCS_BRANCH, DOCS_FIRST_RUN_DAYS } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem, parseWatermark } from './lib/docs.mjs';
@@ -77,6 +80,10 @@ const parseWake = (a) => (typeof a.wake === 'string' ? JSON.parse(a.wake) : a.wa
 // The PR a dispatch wakes an agent on. build-doctor needs the file list too (it picks hosted or Windows from it),
 // so build.failed counts as well as review.changes.
 export function dispatchPrNumber(event, payload) {
+  if (event === 'repository_dispatch' && payload.action === 'factory.reconcile') {
+    const s = payload.client_payload?.subject;
+    return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
+  }
   const pr = payload.client_payload?.pr;
   return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
@@ -219,8 +226,9 @@ async function cmdRoute(a) {
   const dispatchPr = dispatchPrNumber(event, payload);
   const files = ['pull_request', 'workflow_run', 'repository_dispatch'].includes(event) && gh && (filesPr ?? dispatchPr) ? await prFiles(gh, filesPr ?? dispatchPr) : (a.files ? String(a.files).split(',') : []);
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
-  const pr = event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && gh && Number.isInteger(payload.client_payload?.pr)
-    ? await prInfo(gh, payload.client_payload.pr) : undefined;
+  const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
+    : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+  const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // verify is skipped for docs-only or story-only changes, and for pull requests that close no pinned issue.
   const pinned = event === 'repository_dispatch' && payload.action === 'verify.requested' && gh && Number.isInteger(payload.client_payload?.pr)
     ? (await specForPr(gh, payload.client_payload.pr).catch((e) => { console.error(`could not read the contract of #${payload.client_payload.pr}: ${e.message}`); return { pinned: false }; })).pinned : undefined;
@@ -280,12 +288,14 @@ async function cmdRoute(a) {
   // A blocking review starts a fix round: the round count goes up and the hop count restarts at 1, so a
   // PR is capped at MAX_FIX_ROUNDS rounds rather than at five steps in all.
   const isFix = event === 'repository_dispatch' && payload.action === 'review.changes';
+  // A reconcile repair carries the hop and round its item's markers gave it (reconcile.mjs); route checks them.
+  const isReconcile = event === 'repository_dispatch' && payload.action === 'factory.reconcile';
   const rawRound = event === 'repository_dispatch' ? Number(payload.client_payload?.round ?? 0) : undefined;
   // A malformed round (NaN, negative, fractional) counts as 0 rather than poisoning the cap.
   const dispatchRound = rawRound === undefined ? undefined : Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : 0;
   const inRound = senderIsHuman ? 0 : dispatchRound ?? (threadNumber && gh ? latestRound(texts.length ? texts : await threadTexts(gh, threadNumber)) : 0);
-  const round = isFix ? inRound + 1 : inRound;
-  const hop = isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
+  const round = isReconcile ? Number(payload.client_payload?.round) : isFix ? inRound + 1 : inRound;
+  const hop = isReconcile ? Number(payload.client_payload?.hop) : isFix ? 1 : nextHop(incomingHop({ senderIsHuman, dispatchHop, threadTexts: texts }));
 
   if (hop === null) {
     const msg = `Factory halted: this chain has run ${MAX_HOPS} agent steps without a human. Remove \`${LABELS.halted}\` and act to restart it.`;
@@ -1109,6 +1119,59 @@ function cmdScope(a) {
   console.log(`scope: ${files.length} changed file(s); runtime=${runtime}`);
 }
 
+/**
+ * `reconcile --mode scan|write`: find stuck factory work and plan the repairs. No model call.
+ * scan: reads GitHub with the read-only token, plans, and writes findings.json, repairs.json and tracking.json
+ *       to the directory (default out/reconcile) plus the job summary. It writes nothing to GitHub.
+ * write: with the App token, executes the planned repairs and the summary edit. It reads only that directory.
+ * The summary comment is edited only when its signature changes; a repair that throws is reported and fails the job.
+ */
+async function cmdReconcile(a) {
+  const dir = resolve(String(a.dir ?? join(ROOT, 'out', 'reconcile')));
+  mkdirSync(dir, { recursive: true });
+  if (a.mode === 'scan') return reconcileScan(dir);
+  if (a.mode === 'write') return reconcileWrite(dir);
+  throw new Error('reconcile needs --mode scan or --mode write');
+}
+
+async function reconcileScan(dir) {
+  const now = Date.now();
+  const snapshot = await readSnapshot(client(), { env: process.env, root: ROOT, now });
+  const plan = reconcile(snapshot, now);
+  const prev = snapshot.tracking?.body ?? null;
+  const { sig, body } = renderTracking({ findings: plan.findings, repairs: plan.repairs, prev, now });
+  const changed = trackingSignature(prev) !== sig;
+  writeFileSync(join(dir, 'findings.json'), JSON.stringify(plan.findings, null, 2));
+  writeFileSync(join(dir, 'repairs.json'), JSON.stringify(plan.repairs, null, 2));
+  writeFileSync(join(dir, 'tracking.json'), JSON.stringify({ issue: snapshot.trackingIssue, id: snapshot.tracking?.id ?? null, changed, body, sig }, null, 2));
+  const note = snapshot.trackingIssue ? (changed ? 'The summary comment is updated by the write job.' : 'The summary is unchanged; the write job will not edit it.') : 'FACTORY_RECONCILE_ISSUE is not set, so no summary comment is kept.';
+  summary(`${body}\n\n${note}`);
+  console.log(`reconcile: ${plan.findings.length} finding(s), ${plan.repairs.length} repair(s), summary ${changed ? 'changed' : 'unchanged'}`);
+}
+
+async function reconcileWrite(dir) {
+  const repairs = JSON.parse(readFileSync(join(dir, 'repairs.json'), 'utf8'));
+  const tracking = JSON.parse(readFileSync(join(dir, 'tracking.json'), 'utf8'));
+  const gh = client();
+  const failed = [];
+  for (const r of repairs) {
+    try {
+      await execute(gh, [r.effect]);
+    } catch (e) {
+      // The attempt stays recorded in the summary, so the guard counts it: a failed write is not retried at once.
+      failed.push(`${r.key}: ${e.message}`);
+      console.error(`reconcile repair ${r.key} failed: ${e.message}`);
+    }
+  }
+  if (tracking.changed && tracking.issue) {
+    const body = `${tracking.body}\n${marker(0, 'reconcile', 0)}`;
+    const effect = tracking.id ? { op: 'updateComment', id: tracking.id, body } : { op: 'comment', issue: tracking.issue, body };
+    await execute(gh, [effect]);
+  }
+  summary(`Reconcile wrote ${repairs.length - failed.length}/${repairs.length} repair(s)${failed.length ? `; failed: ${failed.join('; ')}` : ''}.`);
+  if (failed.length) throw new Error(`${failed.length} reconcile repair(s) failed`);
+}
+
 async function cmdLabels() {
   const gh = client();
   const existing = new Map((await gh.paged('/repos/{repo}/labels')).map((l) => [l.name, l]));
@@ -1302,7 +1365,7 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
-const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, reconcile: cmdReconcile, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

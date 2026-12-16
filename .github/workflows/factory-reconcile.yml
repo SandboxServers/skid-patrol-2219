@@ -1,0 +1,84 @@
+# Reconcile: every 20 minutes, find factory work that has stalled (an approved issue nobody started, a
+# "started" comment whose run ended, a PR missing its reviewers, a blocking review nobody answered) and repair
+# what is safe to repair without a model. No model call anywhere in this workflow.
+# Design: docs/factory.md#reconcile · Logic: factory/lib/reconcile.mjs · Reader: factory/lib/reconcile-gh.mjs
+name: Factory reconcile
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  FACTORY_BOT_LOGIN: ${{ vars.FACTORY_BOT_LOGIN || 'skid-factory[bot]' }}
+  FACTORY_AUTOFIX_USERS: ${{ vars.FACTORY_AUTOFIX_USERS }}
+  FACTORY_RECONCILE_ISSUE: ${{ vars.FACTORY_RECONCILE_ISSUE }}   # the issue whose one comment holds the summary
+
+jobs:
+  # Read-only: this job has no write token. It plans the repairs and writes them to an artifact only.
+  scan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    concurrency:
+      group: factory-reconcile
+      cancel-in-progress: false
+    steps:
+      # Trusted code only: the default branch.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Plan repairs (read-only token)
+        run: node factory/cli.mjs reconcile --mode scan --dir out/reconcile
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reconcile-plan
+          path: out/reconcile/
+          retention-days: 3
+          if-no-files-found: error
+
+  # The only job with write scopes. It runs the plan the scan job wrote, and nothing else: it makes no GitHub reads
+  # of its own and computes no new decisions.
+  write:
+    needs: scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # fallback token only: repository_dispatch needs it; the App token is preferred
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: factory-reconcile
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: reconcile-plan
+          path: out/reconcile
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Execute planned repairs
+        run: node factory/cli.mjs reconcile --mode write --dir out/reconcile
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}

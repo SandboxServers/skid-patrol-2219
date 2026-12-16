@@ -1,7 +1,7 @@
 // The factory's routing table: which GitHub event wakes which agent, on which lane.
 // Workflows call `factory route`; nothing else decides who runs.
 
-import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
+import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLOW_NAME, MAX_HOPS, MAX_FIX_ROUNDS, HAIKU_FIX_ROUNDS, VERIFY_ENABLED, factoryBotLogin, autofixOn } from './config.mjs';
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
@@ -162,7 +162,7 @@ const wake = (agent, subject, extra = {}) => {
 };
 
 /** Who implements an approved issue of each kind. */
-const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
+export const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
 
 /**
  * The model for a fix round. The first HAIKU_FIX_ROUNDS rounds run on Haiku, because a round follows the
@@ -221,6 +221,31 @@ export function amendNotice({ issue, commentId, pin = null, pinCommentId, pinAt,
 }
 
 /**
+ * A `factory.reconcile` repair (factory-reconcile.yml, write job) wakes one agent on an item it found stuck.
+ * reconcile.mjs computed the hop and round from the item's own markers; route checks them and passes them on.
+ * The round is never incremented: a repair continues the pull request's current fix round.
+ */
+function routeReconcile(p, ctx) {
+  const s = p.subject ?? {};
+  const hop = Number(p.hop);
+  const round = Number(p.round);
+  if (!Number.isInteger(hop) || hop < 1 || hop > MAX_HOPS) return { wake: [], ignore: `reconcile repair has hop ${p.hop}; the chain is halted` };
+  if (!Number.isInteger(round) || round < 0 || round > MAX_FIX_ROUNDS) return { wake: [], ignore: `reconcile repair has round ${p.round}; it is outside 0..${MAX_FIX_ROUNDS}` };
+  if (!ROSTER[p.wake]) return { wake: [], ignore: `reconcile repair names unknown agent ${p.wake}` };
+  const number = Number(s.number);
+  if (!Number.isInteger(number) || number < 1) return { wake: [], ignore: 'reconcile repair has no subject number' };
+  if (s.type === 'issue') {
+    return { wake: [{ ...wake(p.wake, { type: 'issue', number }, { data: p }), hop, round }] };
+  }
+  if (s.type !== 'pr') return { wake: [], ignore: `reconcile repair has subject type ${s.type}` };
+  const why = livePrRefusal({ pr: number, head_ref: s.headRef, head_sha: s.headSha }, ctx.pr);
+  if (why) return { wake: [], ignore: why };
+  const subject = { type: 'pr', number, headRef: s.headRef, headSha: s.headSha };
+  const fixer = [...Object.values(IMPLEMENTER_FOR), 'review-fixer'].includes(p.wake);
+  return { wake: [{ ...wake(p.wake, subject, { data: p, ...(fixer ? fixModel(round) : {}), ...hostedLane(ctx.files ?? []) }), hop, round }] };
+}
+
+/**
  * An issue comment that may be an amendment. Pure: it never wakes anyone. The caller resolves the author's
  * permission and the pin (both need the network) for a `candidate`.
  */
@@ -252,6 +277,11 @@ function routeComment(payload, sender) {
 export function route(event, payload, ctx = {}) {
   const env = ctx.env ?? process.env;
   const sender = classifySender(payload.sender, env);
+  // The tracking issue holds the reconcile summary; its edits and comments must never wake an agent or loop.
+  const tracking = Number(env.FACTORY_RECONCILE_ISSUE);
+  if ((event === 'issues' || event === 'issue_comment') && Number.isInteger(tracking) && tracking > 0 && Number(payload.issue?.number) === tracking) {
+    return { wake: [], ignore: `issue #${tracking} is the reconcile tracking issue; it never wakes an agent` };
+  }
   if (event === 'issue_comment') return routeComment(payload, sender);
   if (sender === 'other-bot') return { wake: [], ignore: `sender ${payload.sender.login} is not the factory app` };
 
@@ -321,6 +351,7 @@ export function route(event, payload, ctx = {}) {
 
   if (event === 'repository_dispatch') {
     const p = payload.client_payload ?? {};
+    if (payload.action === 'factory.reconcile') return routeReconcile(p, ctx);
     const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
     if (payload.action === 'build.failed') {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };

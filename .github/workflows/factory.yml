@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed]
   repository_dispatch:
-    types: [build.failed, playtest.reported, review.changes, session.summary, verify.requested]
+    types: [build.failed, playtest.reported, review.changes, session.summary, verify.requested, factory.reconcile]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]
@@ -44,6 +44,7 @@ env:
   FACTORY_BOT_LOGIN: ${{ vars.FACTORY_BOT_LOGIN || 'skid-factory[bot]' }}
   FACTORY_REVIEWERS: ${{ vars.FACTORY_REVIEWERS }}
   FACTORY_AUTOFIX_USERS: ${{ vars.FACTORY_AUTOFIX_USERS }}   # unset: the reviewers' PRs are fixed by default
+  FACTORY_RECONCILE_ISSUE: ${{ vars.FACTORY_RECONCILE_ISSUE }}   # the reconcile summary issue; route never wakes on it
 
 jobs:
   route:
