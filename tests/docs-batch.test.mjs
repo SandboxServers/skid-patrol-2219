@@ -321,7 +321,8 @@ test('factory.yml keeps the weekly schedule and manual dispatch, with no workflo
   // Job ids live under the top-level `jobs:` key only (not under `on:`).
   const jobsBlock = text.slice(text.indexOf('\njobs:\n'));
   const jobs = [...jobsBlock.matchAll(/^  ([a-z][a-z-]*):$/gm)].map((m) => m[1]);
-  assert.deepEqual(jobs, ['route', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'apply']);
+  // `decompose` (#92) runs after route on approval of a decomposed parent; no agent runs in it.
+  assert.deepEqual(jobs, ['route', 'agent-hosted', 'agent-windows', 'republish', 'ready', 'decompose', 'apply']);
 });
 
 test('the hosted agent job holds a read-only token and a per-agent concurrency group; apply has its own group', () => {
