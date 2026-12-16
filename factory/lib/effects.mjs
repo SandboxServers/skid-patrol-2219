@@ -16,6 +16,7 @@ import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs'
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
 import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
 import { fixedMarker } from './nits.mjs';
+import { closingLine, neutraliseClosing, setClosingLine } from './closing.mjs';
 
 const signed = (text, hop, agent) => `${text.trim()}\n\n<sub>skid-factory · ${agent} · hop ${hop}/${MAX_HOPS}</sub>\n${marker(hop, agent)}`;
 
@@ -353,6 +354,21 @@ function stamp(fx, round) {
   return round > 0 ? fx.map((e) => (typeof e.body === 'string' && e.op !== 'replyThread' ? { ...e, body: withRound(e.body, round) } : e)) : fx;
 }
 
+/**
+ * A fix run whose result states `closes` moves the pull request's closing line only when its live body says otherwise
+ * (#118). Returns the updatePrBody effect and the sentence for the comment, or null when nothing would change.
+ */
+function closingUpdate(out, ctx, pr) {
+  const live = ctx.livePr;
+  if (typeof out.closes !== 'boolean' || !live || !Number.isInteger(live.issue)) return null;
+  const current = String(live.body ?? '');
+  if (setClosingLine(current, live.issue, out.closes) === current) return null;
+  const note = out.closes
+    ? `PR body now says \`Closes #${live.issue}\`: #${live.issue} closes on merge.`
+    : `PR body now says \`Refs #${live.issue}\`: #${live.issue} stays open on merge.`;
+  return { effect: { op: 'updatePrBody', pr, issue: live.issue, closes: out.closes }, note };
+}
+
 function stopEffectsRaw(agent, stop, ctx) {
   const n = ctx.subject?.number;
   if (!Number.isInteger(n)) return [];
@@ -365,8 +381,10 @@ function stopEffectsRaw(agent, stop, ctx) {
 /**
  * @param {string} agent
  * @param {object} out  validated agent output
- * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean }} ctx
- *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent)
+ * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean, livePr?: { body: string, issue: number } }} ctx
+ *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent).
+ *   `livePr` is the pull request's body as GitHub has it now and the issue it links to; apply reads it only for a fix
+ *   run whose result states `closes` (#118). Absent (a dry run) means no closing line is changed.
  */
 export function planEffects(agent, out, ctx) {
   const fx = stamp(planEffectsRaw(agent, out, ctx), ctx.round);
@@ -429,7 +447,9 @@ function planEffectsRaw(agent, out, ctx) {
           fx.push({ op: 'addLabels', issue: n, labels: [LABELS.blocker] });
         } else {
           if (!pushPlan(agent, out, subject)) throw new Error(`branch "${subject.headRef}" is not a factory/ branch`);
-          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}`, auto('reviewers and Factory CI re-run on the new commit.'), /Lore/i.test(loreAssetsNote(out, ctx)) ? human('submit the listed Lore assets from the editor before merging.') : null) });
+          const closing = closingUpdate(out, ctx, n);
+          if (closing) fx.push(closing.effect);
+          fx.push({ op: 'comment', issue: n, body: say(`## Review addressed${ctx.data?.reviewer ? ` (${ctx.data.reviewer})` : ''}\n\n${out.body_markdown}${loreAssetsNote(out, ctx)}${closing ? `\n\n${closing.note}` : ''}`, auto('reviewers and Factory CI re-run on the new commit.'), /Lore/i.test(loreAssetsNote(out, ctx)) ? human('submit the listed Lore assets from the editor before merging.') : null) });
           fx.push(...fixerReplies(agent, out, ctx));
         }
         break;
@@ -447,7 +467,11 @@ function planEffectsRaw(agent, out, ctx) {
         break;
       }
       // The PR is awaiting Lore from the start: its dependency comment is written once the PR number exists (cli).
-      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, ...(out.lore_assets?.length ? { dependency: loreRecord(out.lore_assets) } : {}), body: signed(`${out.body_markdown}${loreAssetsNote(out, ctx)}\n\nCloses #${n}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
+      // closes: false means this pull request is only a part of the issue (#118): it refs the issue, and any closing
+      // keyword the implementer wrote for it is rewritten, because GitHub closes on any such keyword in the body.
+      const text = out.closes === false ? neutraliseClosing(out.body_markdown, n) : { text: out.body_markdown, count: 0 };
+      fx.push({ op: 'createPr', head: out.branch, base: ctx.defaultBranch ?? 'main', title: out.title, ...(out.lore_assets?.length ? { dependency: loreRecord(out.lore_assets) } : {}), body: signed(`${text.text}${loreAssetsNote(out, ctx)}\n\n${closingLine(n, out.closes)}`, hop, agent).replace(/\n\n<sub>skid-factory/, `${nextSteps([auto('test-engineer, code-reviewer (and originality-reviewer for story changes) and Factory CI run on this PR; blocking reviews wake the implementer to fix them.'), human('when reviews and checks are green the factory @-mentions reviewers: review and merge. Only a person merges.')], hop)}\n\n<sub>skid-factory`), issue: n });
+      if (text.count) fx.push({ op: 'comment', issue: n, body: signed(`The pull request text had ${text.count} closing keyword(s) for #${n}; they now read \`Refs #${n}\`, so merging it leaves #${n} open.`, hop, agent) });
       fx.push({ op: 'addLabels', issue: n, labels: [LABELS.inPr] });
       break;
     }

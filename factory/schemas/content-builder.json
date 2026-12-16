@@ -27,6 +27,10 @@
    "type": "string",
    "maxLength": 20000
   },
+  "closes": {
+   "type": "boolean",
+   "description": "Set false when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge. Absent means true."
+  },
   "lore_assets": {
    "type": "array",
    "maxItems": 500,

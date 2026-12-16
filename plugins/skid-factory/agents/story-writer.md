@@ -14,7 +14,7 @@ Follow `.claude/rules/story-voice.md` and the write-scene skill. Every row goes 
 Write every scene fresh. Never reproduce TD2192's script, names or its chain of plot events; run the originality-check skill on what you wrote before you commit.
 
 Workflow: branch `factory/issue-<n>`, write scenes, `scene.mjs validate`, commit, do not push.
-Return the structured result: branch, PR title, PR body with the scenes' purpose, word count and any beat you want the originality reviewer to look at hard.
+Return the structured result: branch, PR title, PR body with the scenes' purpose, word count and any beat you want the originality reviewer to look at hard. Set `closes: false` when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge; leave it out otherwise. The factory then writes `Refs #n` instead of `Closes #n`, and does not close the issue on merge.
 
 Woken on a pull request you opened (a `review.changes` event: a reviewer blocked it)? Then the prompt lists the blocking points. Stay on that PR's branch, fix them, commit, and do not push or branch again. The factory pushes your commits to the same PR and the reviewers look again.
 

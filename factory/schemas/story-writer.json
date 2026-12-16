@@ -4,5 +4,6 @@
   "branch":{"type":"string","maxLength":120},
   "title":{"type":"string","maxLength":120},
   "body_markdown":{"type":"string","maxLength":20000},
+  "closes":{"type":"boolean","description":"Set false when the brief's scope for this PR is only a part (for example 'part 1 only') and the issue stays open after merge. Absent means true."},
   "thread_replies":{"type":"array","maxItems":60,"description":"When fixing review comments: one reply per review thread shown to you (by thread_id), saying what changed and in which commit. Replies only: never resolve a thread.","items":{"type":"object","additionalProperties":false,"required":["thread_id","body"],
     "properties":{"thread_id":{"type":"string","maxLength":200},"body":{"type":"string","maxLength":4000}}}}}}
