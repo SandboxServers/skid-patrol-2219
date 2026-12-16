@@ -43,8 +43,11 @@ export const ARTIFACT_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 export const OVERLAP_MS = 60 * 60 * 1000;
 /** How far back the scan reads when it has no usable watermark (and the oldest a watermark may be). */
 export const LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
-/** The stored watermark moves at most this often, so a quiet repo does not edit the tracking comment. */
-export const WATERMARK_EVERY_MS = 24 * 60 * 60 * 1000;
+/**
+ * The stored watermark moves at most this often. A daily move left every sweep rescanning a day of runs (about 1,500
+ * runs and every failed one's job list); at 20 minutes the window stays near OVERLAP_MS and the cost is one comment edit.
+ */
+export const WATERMARK_EVERY_MS = 20 * 60 * 1000;
 /** Repair dispatches are counted over this window. */
 export const DISPATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
 /**
