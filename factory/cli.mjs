@@ -10,6 +10,7 @@
 //   node factory/cli.mjs ready --wake <json>            announce a PR is ready (its own job, serialized per PR)
 //   node factory/cli.mjs republish --run ID [--agent A] [--out out] [--dry-run]   human-only re-publish of a preserved run
 //   node factory/cli.mjs dispatch --type build.failed --payload JSON
+//   node factory/cli.mjs decompose --issue N [--dry-run]   create and link the sub-issues of an approved decomposed plan (apply lane)
 //   node factory/cli.mjs dispatch --type playtest.reported --file notes.txt --build <sha>
 //   node factory/cli.mjs reconcile --mode scan|write [--dir out/reconcile]   find stuck work; write repairs (factory-reconcile.yml)
 //   node factory/cli.mjs labels                        sync factory labels to the repository
@@ -48,6 +49,8 @@ import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scoreca
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
+import { decompose, blockersOf } from './lib/decompose.mjs';
+import { parsePackageMarker } from './lib/packages.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
@@ -286,6 +289,9 @@ async function cmdRoute(a) {
   const approvalCtx = approving && gh ? await issueContext(gh, payload.issue.number) : null;
   const spec = approvalCtx ? findSpec(approvalCtx) : undefined;
   const amend = approvalCtx ? await amendmentsFor(gh, approvalCtx) : undefined;
+  // A work package from a decomposed plan (#92) is refused while a native blocker is open. Read live, failing closed.
+  const childOfPlan = approvalCtx && parsePackageMarker(approvalCtx.body);
+  const blockers = childOfPlan && gh ? await blockersOf(gh, payload.issue.number) : undefined;
   await closeHooks(gh, event, payload);
   if (gh) await settleSweep(gh, event, payload);
   // A sweep works the open items of the bulk-fix issue; read them now so routing can split them by area.
@@ -300,7 +306,7 @@ async function cmdRoute(a) {
   const mergeOnly = event === 'pull_request' && payload.action === 'synchronize' && gh && payload.pull_request
     ? await gatherMergeOnly(gh, { number: prNumber, pr: payload.pull_request, before: payload.before, after: payload.pull_request.head?.sha, baseSha: payload.pull_request.base?.sha, touchesOriginality: ORIGINALITY_TOUCHED(files) })
     : undefined;
-  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, ...depCtx });
+  let decision = route(event, payload, { files, pr, issue, spec, pinned, amend, nits, docs, mergeOnly, blockers, ...depCtx });
   // A carried review is written to the new head before anyone is told there is nothing to do. If the write fails,
   // the reviewers run instead: the check fails closed.
   if (decision.carry && gh) {
@@ -365,7 +371,8 @@ async function cmdRoute(a) {
     return;
   }
 
-  if (!decision.wake.length) {
+  // A decomposed approval wakes no agent but still pins the contract (below) and hands the issue to the decompose step.
+  if (!decision.wake.length && !decision.decompose) {
     summary(`No agent woken: ${decision.ignore}`);
     // A refusal a human caused and needs to fix (an approval the factory cannot act on) is said on the thread.
     if (decision.notice && gh && threadNumber) await execute(gh, [{ op: 'comment', issue: threadNumber, body: decision.notice }]);
@@ -442,6 +449,20 @@ async function cmdRoute(a) {
   setOutput('wake', wake);
   setOutput('count', String(wake.length));
   for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+  setOutput('decompose', decision.decompose ? String(decision.decompose.issue) : '');
+  if (decision.decompose) summary(`Decomposing #${decision.decompose.issue} into ${decision.decompose.count} sub-issues (no agent)`);
+}
+
+/** `decompose --issue N [--dry-run]`: create and link the sub-issues of an approved, decomposed plan (apply lane only). */
+async function cmdDecompose(a) {
+  const issue = Number(a.issue);
+  if (!Number.isInteger(issue) || issue < 1) throw new Error('decompose needs --issue <n>');
+  const dryRun = Boolean(a['dry-run']);
+  const res = await decompose(client(), { issue, dryRun });
+  for (const x of res.actions) summary(`${dryRun ? 'would ' : ''}${x}`);
+  for (const f of res.failures) console.error(`decompose link failed (fell back to text where possible): ${f}`);
+  if (!res.ok) { console.error(`decompose refused on #${issue}: ${res.refused}`); process.exitCode = 1; return; }
+  console.error(`decompose #${issue}: ${res.children.length} work package(s)${dryRun ? ' (dry run, nothing written)' : ''}`);
 }
 
 /** The open items of the bulk-fix issue, for the nit-sweeper's routing; undefined when there is no issue yet. */
@@ -1710,7 +1731,7 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-export const COMMANDS = { route: cmdRoute, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+export const COMMANDS = { route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

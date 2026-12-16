@@ -50,6 +50,43 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | weekly schedule, manual `workflow_dispatch` of `factory.yml`, or a code pull request merged to `main` (`pull_request` closed and merged), when the [docs batch](#docs-batch) rules say so | docs-keeper ([prompt](../factory/tasks/docs-keeper.md)), one batch on `factory/docs` | hosted |
 | weekly schedule or manual `workflow_dispatch` of `factory.yml`, while the `factory:nits` issue has open items | nit-sweeper, one run per area group (at most six; a group touching `Source/` runs on the Windows lane so it can compile) | hosted, or Windows |
 | `issue_comment` created, first line `/amend` (on an issue, by a project member with triage or higher) | none: the route job pins nothing until approval. After approval it posts at most one stale-pin notice (or one ignored notice) per comment and wakes no agent | none |
+| `spec:approved` added **by a human** to a parent whose pinned plan is decomposed (#92) | none: no implementer. The `decompose` job creates the sub-issues in the apply lane. An invalid decomposition is refused with the failed rules named | apply lane (`decompose`) |
+| `spec:approved` added **by a human** to a work package (a child from [decomposition](#decomposition)) with an open blocker | none: refused with "Not started: blocked by #a (open)". If the blockers cannot be read it fails closed the same way | none |
+| `issues` opened, carrying the work-package marker | none: a child made by decomposition is planned already, so triage and spec-writer do not run over it | none |
+
+## Decomposition
+
+Oversized work is split before it is implemented (#92). The architect sizes each plan (`execution`: complexity, `estimated_turns` for the whole issue as one run, `decomposition_required`). When the plan needs splitting, it lists `work_packages`. The factory validates them with no model in the loop. Only a human's `spec:approved` creates anything.
+
+**Schema.** `factory/schemas/architect.json` takes both fields as optional, so an older default-branch schema strips them with a warning (the [schema rollout](#schema-rollout) rule) and the run still passes. `execution` is required whenever the architect sizes an issue. `work_packages` holds 2 to 8 packages when `decomposition_required` is true, and is empty or absent otherwise. Each package has an `id` (`WP1`, `WP2`, …), a `title` (100 characters), `depends_on`, `acceptance` (1 to 8 lines of 300 characters), `estimated_turns` (1 to 60) and a `scope` (1500 characters). The limits and thresholds (decomposition above 80 estimated turns, 60 turns per package, 8 packages, 8 children per approval) live in `factory/lib/config.mjs` (`DECOMPOSITION`).
+
+**Rules.** `factory/lib/packages.mjs` (`validatePlan`) is pure and shared by `apply`, the route job and `decompose`. A plan is valid when:
+
+- `decomposition_required` is false and there are no packages, or it is true and there are 2 to 8 packages;
+- ids are unique and match `^WP[0-9]+$`, and titles are unique;
+- every `depends_on` id exists, none points at its own package, and the graph has no cycle;
+- at least one package has no dependencies;
+- every package has at least one acceptance line and `estimated_turns` of 60 or less;
+- an `estimated_turns` above 80 with `decomposition_required` false is invalid.
+
+Each failed rule is named (`unknown-dependency`, `cycle`, `package-turns`, …). Whether the packages add up to the parent is the approver's call; the validator checks only that every package has acceptance lines.
+
+**Where the packages live.** `apply` writes the `## Module plan` comment with a rendered package table and a hidden `<!-- skid-factory:work-packages {json} -->` block. The contract pin hashes that comment, so approval pins the packages. Editing the comment afterwards stops the next run with the existing "Stopped before starting" check. An invalid decomposition is still posted, with a `**Decomposition invalid:**` list, and approval is refused with a notice.
+
+**Execution.** When a human adds `spec:approved` to a valid decomposed parent, the route job wakes no implementer. It wakes the `decompose` job (`node factory/cli.mjs decompose --issue <n>`). That job runs default-branch code with the factory App token, and no agent runs in it. For each package, in dependency order:
+
+- it creates an issue titled `<parent title> — WP<k>: <package title>`, labelled with the parent's one `kind:*`, its `area:*` labels and `spec:ready` (never `spec:approved`, `needs-spec` or `needs-plan`);
+- the body links the parent and the pinned plan, and carries `<!-- skid-factory:package parent=<n> id=WP<k> plan=<sha> -->`;
+- it posts a `## Design brief` comment built from the package (goal, scope, acceptance), and for a `kind:systems` child also a `## Module plan` comment (the package scope and a link to the parent's plan);
+- it attaches the child as a native sub-issue of the parent, then adds each `depends_on` edge as a native "blocked by" dependency.
+
+If a link call fails, the issue is still created: the step adds `Depends on #a, #b` to the body and records the failure in the job summary. A failed link never fails the job. The parent then gets one comment listing the children in order with their dependencies, and the `factory:decomposed` label. The parent is a tracker. It closes when its sub-issues close, and it is not implemented itself.
+
+**Idempotent.** The package marker lets a re-run (remove and re-add `spec:approved`, or a retry after a partial failure) find existing children and skip them. It creates only the missing ones and repairs missing briefs, labels and links. `--dry-run` prints the planned writes and makes none. If the pinned plan has changed since the children were made, the step creates nothing, posts one notice on the parent naming the difference, and leaves the existing children alone. Orphaned children are not closed or relabelled; a human decides that.
+
+**Child gate.** A human adds `spec:approved` to each child on its own, as before. The route refuses it while any native blocker is open ("Not started: blocked by #a (open). Re-add `spec:approved` when it merges."). It is accepted once they close, and the implementer then starts on the child's own PR (`Closes #<child>`). If the blockers cannot be read, the child is refused, not started. A child whose own plan is decomposed again is refused: nested decomposition is out of scope, so a human re-plans it.
+
+**Not in this step.** Auto-approval of the children; parallel execution of packages; re-splitting existing issues; nested decomposition; a review UI for packages; calibration of `estimated_turns` against `run.json`.
 
 ## Docs batch
 

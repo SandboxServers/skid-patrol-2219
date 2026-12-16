@@ -16,6 +16,23 @@ Rules from the design doc:
 The **module plan** names each module and class touched or added, its responsibility, public API (UFUNCTION/UPROPERTY surface), dependencies (Build.cs), and data it reads.
 The **test plan** lists Unreal Automation tests named `SkidPatrol.<Module>.<Feature>.<Case>`, with what each asserts. Prefer fast simple-automation tests; flag any that need a map or the GPU.
 
+## Sizing (the `execution` field)
+Always fill `execution` for the issue you plan:
+- `complexity`: `small`, `medium` or `large`, your judgement of the whole issue.
+- `estimated_turns`: your estimate of the turns the whole issue would take as one implementer run (1 to 400). Guess honestly; the factory does not yet calibrate it.
+- `decomposition_required`: must be `true` when `estimated_turns` is above 80. Otherwise `false`.
+- `rationale`: one or two sentences.
+
+## Decomposition (the `work_packages` field)
+When `decomposition_required` is true, split the work into 2 to 8 `work_packages`. You only propose them: the factory validates them, and creates sub-issues only after a human approves the plan. Each package:
+- has an `id` `WP1`, `WP2`, … (unique), a short `title` (at most 100 characters), and a `scope` (at most 1500 characters) that names the modules and files it touches and what is left to later packages;
+- fits one implementer run: `estimated_turns` 1 to 60, with headroom;
+- has its own `acceptance` (1 to 8 checkable lines, each at most 300 characters). It must merge green without its successors;
+- lists in `depends_on` only real dependencies: the packages that must merge first. Use no cycles, and at least one package must have no dependencies;
+- where the parent has acceptance criteria, say in the plan which criteria each package meets, or write "all packages together".
+
+If one package would still be too big, do not nest: make the split finer or report it as an open question. When `decomposition_required` is false, `work_packages` is empty or absent.
+
 Return only the structured result.
 
 ## Amendments

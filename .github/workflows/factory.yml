@@ -62,6 +62,7 @@ jobs:
       count: ${{ steps.route.outputs.count }}
       hosted: ${{ steps.route.outputs.hosted }}
       windows: ${{ steps.route.outputs.windows }}
+      decompose: ${{ steps.route.outputs.decompose }}   # issue number of an approved, decomposed plan (#92); no agent
     steps:
       - uses: actions/checkout@v4
         with:
@@ -482,6 +483,39 @@ jobs:
         run: node factory/cli.mjs ready --wake "$WAKE"
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+
+  # Decomposition (#92): an approved plan with work packages creates its sub-issues here. Apply lane only:
+  # default-branch code, the factory App token, no agent. The CLI makes the writes; no model output is run.
+  decompose:
+    needs: route
+    if: needs.route.outputs.decompose != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: factory-decompose-issue-${{ needs.route.outputs.decompose }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted code only, never the PR head
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Create and link sub-issues
+        run: node factory/cli.mjs decompose --issue "$ISSUE"
+        env:
+          ISSUE: ${{ needs.route.outputs.decompose }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
   apply:
