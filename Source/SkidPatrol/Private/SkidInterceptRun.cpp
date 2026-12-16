@@ -237,7 +237,8 @@ ESkidInterceptState USkidInterceptRun::GetState() const
 
 void USkidInterceptRun::HandleFixedStep(float StepSeconds, int64 /*MovementStepIndex*/)
 {
-	if (!bHasRun || !Objective || bInStep)
+	// A held run takes no step at all: the courier, the clock and the objective all wait for the release.
+	if (!bHasRun || !Objective || bInStep || bHeld)
 	{
 		return;
 	}

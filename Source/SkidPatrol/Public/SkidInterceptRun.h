@@ -68,6 +68,13 @@ public:
 	 */
 	void RequestRestart(bool bImmediate = false);
 
+	/**
+	 * Holds the run: while held, a fixed step does nothing (no courier, no clock, no terminal). The game mode holds the run
+	 * for the length of each scene, so the briefing and debrief do not run the clock.
+	 */
+	void SetHeld(bool bHold) { bHeld = bHold; }
+	bool IsHeld() const { return bHeld; }
+
 	/** Test seam: one fixed step, the same handler the skid's movement calls. The skid itself does not move. */
 	void StepForTest(float StepSeconds);
 
@@ -159,6 +166,7 @@ private:
 
 	float HoverZCm = 0.f;
 	bool bHasRun = false;
+	bool bHeld = false;
 	bool bInStep = false;
 	bool bRestartPending = false;
 	int64 LocalStep = 0;

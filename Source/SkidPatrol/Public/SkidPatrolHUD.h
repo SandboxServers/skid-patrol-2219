@@ -10,6 +10,7 @@
 #include "SkidInterceptObjective.h"
 #include "SkidPatrolHUD.generated.h"
 
+class ASkidPatrolGameMode;
 class ASkidPatrolPlayerController;
 class USkidInterceptRun;
 
@@ -67,6 +68,12 @@ public:
 	/** The six result lines in order: headline, time, armour lost, grade, par, retry. Pure. */
 	static void ResultLines(ESkidInterceptState State, const FSkidMissionResult& Result, TArray<FString>& Out);
 
+	/** The scene panel's four lines: speaker, line, "Line 2 of 6", and the Next and Skip prompt. Pure. */
+	static void ScenePanelLines(const FString& Speaker, const FString& Line, int32 Index, int32 Count, TArray<FString>& Out);
+
+	/** "Enter or A: Next    Backspace or B: Skip", from the keys' own display names. */
+	static FString SceneControlsLine();
+
 	/** Results panel scale: the viewport height over 1080, clamped to 0.5..2. */
 	static float ResultPanelScale(float ViewportHeight);
 
@@ -95,5 +102,7 @@ private:
 	void DrawWeaponHeat(ASkidPatrolPlayerController* PC, float Scale, UFont* Font);
 	void DrawDroneBars(ASkidPatrolPlayerController* PC, float Scale, UFont* Font);
 	void DrawInterceptResults(const USkidInterceptRun* Run, UFont* Font);
+	/** The active scene's panel: a placeholder portrait, the speaker and line, and the Next and Skip prompt. */
+	void DrawScenePanel(const ASkidPatrolGameMode* Mode, UFont* Font);
 	void DrawResultGlyph(ESkidInterceptState State, FVector2D Center, float Scale, const FLinearColor& Color);
 };

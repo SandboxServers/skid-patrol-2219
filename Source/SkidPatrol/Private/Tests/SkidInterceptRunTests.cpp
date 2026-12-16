@@ -1024,4 +1024,47 @@ bool FSkidInterceptRunResetClearsLatch::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunHeldClockDoesNotAdvance, "SkidPatrol.Game.InterceptRun.HeldClockDoesNotAdvance", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunHeldClockDoesNotAdvance::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	if (!TestNotNull(TEXT("run starts"), Run))
+	{
+		return false;
+	}
+
+	// An unheld run steps: the clock and the step counter both move.
+	const float StepSeconds = static_cast<float>(FSkidFixedStepClock::StepSeconds);
+	for (int32 Step = 0; Step < 60; ++Step)
+	{
+		Run->StepForTest(StepSeconds);
+	}
+	const double Running = Run->GetSimSeconds();
+	const int64 RunningSteps = Run->GetLocalStep();
+	TestTrue(TEXT("the free run's clock advances"), Running > 0.0);
+
+	// Held: sixty more steps leave the clock, the step counter and the state exactly where they were.
+	Run->SetHeld(true);
+	TestTrue(TEXT("the run reports held"), Run->IsHeld());
+	for (int32 Step = 0; Step < 60; ++Step)
+	{
+		Run->StepForTest(StepSeconds);
+	}
+	TestTrue(TEXT("held: the sim clock does not advance"), Run->GetSimSeconds() == Running);
+	TestTrue(TEXT("held: the step counter does not advance"), Run->GetLocalStep() == RunningSteps);
+	TestTrue(TEXT("held: the run is still running"), Run->GetState() == ESkidInterceptState::Running);
+
+	// Released: the clock picks up from where it stopped.
+	Run->SetHeld(false);
+	TestFalse(TEXT("the run reports released"), Run->IsHeld());
+	Run->StepForTest(StepSeconds);
+	TestTrue(TEXT("released: the sim clock advances"), Run->GetSimSeconds() > Running);
+	TestTrue(TEXT("released: the step counter advances"), Run->GetLocalStep() > RunningSteps);
+	return true;
+}
+
 #endif
