@@ -8,6 +8,8 @@ import { lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } f
 import { join } from 'node:path';
 import { LIMITS, buildManifest, checkpointStatus, progressFrom, refusePath, scanSecrets, shouldPreserve } from './checkpoint.mjs';
 import { pushPlan } from './effects.mjs';
+// Re-exported for the trusted-side resolver (checkpoint-resolve.mjs): the one route to checkpoint.mjs for the CLI.
+export { CHECKPOINT_MARKER, KEEP_POINTERS, LIMITS, refusePath, restoreDecision, scanSecrets, verifyManifest } from './checkpoint.mjs';
 
 const MAX_BUFFER = 512 * 1024 * 1024;
 /** Paths the agent job writes for itself (its result, bundle and transcript). They are never part of a checkpoint. */
