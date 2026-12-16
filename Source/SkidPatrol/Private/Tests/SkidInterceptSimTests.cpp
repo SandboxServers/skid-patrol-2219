@@ -4,6 +4,7 @@
 #include "Misc/PackageName.h"
 #include "SkidCourierRoute.h"
 #include "SkidFixedStepClock.h"
+#include "SkidInterceptObjective.h"
 #include "SkidInterceptSim.h"
 #include "SkidPracticeDroneModel.h"
 #include "UObject/UObjectGlobals.h"
@@ -165,6 +166,72 @@ bool FSkidInterceptSimFrameRateAgreement::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("the stop time at %d fps agrees within one fixed step"), Rate),
 			FMath::Abs(Result.TerminalSeconds - Reference) <= SkidInterceptSimTestSupport::Step + 1e-9);
 	}
+
+	Route->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptSimInvalidRoute, "SkidPatrol.Game.Intercept.InvalidRouteDoesNotRun", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptSimInvalidRoute::RunTest(const FString& Parameters)
+{
+	const FSkidInterceptSimResult NullRoute = FSkidInterceptSim::Run(nullptr, ESkidReferencePilot::Idle, SkidInterceptSimTestSupport::Step);
+	TestFalse(TEXT("a null route does not win"), NullRoute.bWon);
+	TestFalse(TEXT("a null route does not cross the gate"), NullRoute.bGateCrossed);
+	TestEqual(TEXT("a null route never ends"), NullRoute.TerminalSeconds, 0.0);
+
+	USkidCourierRoute* Route = SkidInterceptSimTestSupport::MakeSyntheticRoute();
+	const FSkidInterceptSimResult ZeroFrame = FSkidInterceptSim::Run(Route, ESkidReferencePilot::Idle, 0.0);
+	TestEqual(TEXT("a zero frame time never ends"), ZeroFrame.TerminalSeconds, 0.0);
+
+	Route->ServiceLanePlayerPathCm.Reset();
+	const FSkidInterceptSimResult NoPilotPath = FSkidInterceptSim::Run(Route, ESkidReferencePilot::ServiceLaneClean, SkidInterceptSimTestSupport::Step);
+	TestFalse(TEXT("a pilot with no path does not win"), NoPilotPath.bWon);
+	TestEqual(TEXT("MeasurePar is zero when the clean pilot cannot run"), FSkidInterceptSim::MeasurePar(Route), 0.f);
+
+	Route->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptSimLaneGatedStops, "SkidPatrol.Game.Intercept.NoStopBeforeFinalStraight", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptSimLaneGatedStops::RunTest(const FString& Parameters)
+{
+	USkidCourierRoute* Route = SkidInterceptSimTestSupport::MakeSyntheticRoute();
+	// Courier reaches the straight at (950 m) / 20 m/s. Twenty shots take at least 19 fire intervals more.
+	const double StraightOpensSeconds = Route->GetFinalStraightStartCm() / Route->CruiseSpeedCmPerSec;
+	TestTrue(TEXT("the synthetic straight opens at 47.5 s"), FMath::IsNearlyEqual(StraightOpensSeconds, 47.5, 0.01));
+
+	const ESkidReferencePilot Pilots[3] = {ESkidReferencePilot::ServiceLaneClean, ESkidReferencePilot::MainChannel, ESkidReferencePilot::ServiceLaneBotched};
+	for (ESkidReferencePilot Pilot : Pilots)
+	{
+		const FSkidInterceptSimResult Result = FSkidInterceptSim::Run(Route, Pilot, SkidInterceptSimTestSupport::Step);
+		TestTrue(TEXT("the pilot wins"), Result.bWon);
+		TestTrue(TEXT("no shot counts before the straight opens, so the stop is after it"), Result.TerminalSeconds > StraightOpensSeconds);
+		TestEqual(TEXT("twenty hits stop the courier, no fewer"), Result.HitsLanded, 20);
+	}
+
+	Route->RemoveFromRoot();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptSimMeasuredParGrades, "SkidPatrol.Game.Intercept.MeasuredParGrades", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptSimMeasuredParGrades::RunTest(const FString& Parameters)
+{
+	USkidCourierRoute* Route = SkidInterceptSimTestSupport::MakeSyntheticRoute();
+	Route->ParSeconds = FSkidInterceptSim::MeasurePar(Route);
+	TestTrue(TEXT("measured par is under 54 s, so a 90 s clear can miss S"), Route->ParSeconds > 0.f && Route->ParSeconds < 54.f);
+
+	const FSkidInterceptSimResult Clean = FSkidInterceptSim::Run(Route, ESkidReferencePilot::ServiceLaneClean, SkidInterceptSimTestSupport::Step);
+	const FSkidInterceptRunStats Stats = FSkidInterceptRunStats::FromRoute(Route, 0.f);
+
+	FSkidInterceptObjective Reference;
+	Reference.Raise(ESkidInterceptEvent::CourierStopped, Clean.TerminalSeconds);
+	Reference.SettleStep(1);
+	TestEqual(TEXT("the reference clear at full hull grades S against its own par"), FSkidMissionScore::Grade(Reference.GetResult(Stats)), ESkidMissionGrade::S);
+
+	FSkidInterceptObjective Slow;
+	Slow.Raise(ESkidInterceptEvent::CourierStopped, 90.0);
+	Slow.SettleStep(1);
+	TestTrue(TEXT("a 90 s clear at full hull misses S against the measured par"), FSkidMissionScore::Grade(Slow.GetResult(Stats)) != ESkidMissionGrade::S);
 
 	Route->RemoveFromRoot();
 	return true;
