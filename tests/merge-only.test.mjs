@@ -193,8 +193,12 @@ test('announced: a carry of a review nobody pinged is not announced; the flag do
 
 // ---------- the reads (fake gh) ----------
 
-/** A fake gh: compare results by head sha, a commit's statuses, issue comments and threads. */
-function fakeGh({ compare = {}, statuses = {}, comments = [], threads = [], failCompare = false, failStatuses = false, failThreads = false, failComments = false, files = null } = {}) {
+/**
+ * A fake gh: compare results by head sha, a commit's statuses, comments and threads. Comments are answered per issue
+ * number: `comments` are the PR's (PR 7), `issueComments` the linked issue's (issue 123), where the contract pins live.
+ * Any other number is an error, so a read from the wrong thread fails the test.
+ */
+function fakeGh({ compare = {}, statuses = {}, comments = [], issueComments = [], threads = [], failCompare = false, failStatuses = false, failThreads = false, failComments = false, failIssueComments = false, files = null } = {}) {
   const calls = [];
   const gh = { repo: 'o/r', calls };
   gh.req = async (method, path) => {
@@ -211,9 +215,17 @@ function fakeGh({ compare = {}, statuses = {}, comments = [], threads = [], fail
       const sha = path.split('/commits/')[1].split('/')[0];
       return statuses[sha] ?? [];
     }
-    if (/\/comments$/.test(path)) {
-      if (failComments) throw new Error('comments 503');
-      return comments;
+    const thread = path.match(/\/issues\/(\d+)\/comments$/);
+    if (thread) {
+      if (thread[1] === '7') {
+        if (failComments) throw new Error('comments 503');
+        return comments;
+      }
+      if (thread[1] === '123') {
+        if (failIssueComments) throw new Error('issue comments 503');
+        return issueComments;
+      }
+      throw new Error(`unexpected comments read on issue ${thread[1]}`);
     }
     return [];
   };
@@ -281,10 +293,10 @@ test('gather: a blocking thread that is open is counted, and a passing review th
 
 test('gather: a contract pin newer than the review wakes the reviewers; an older pin does not', async () => {
   const pin = (created) => ({ body: '<!-- skid-factory:contract brief=x plan=y amend=z -->', created_at: created });
-  const newer = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [pin('2026-12-03T00:00:00Z')] }));
+  const newer = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, issueComments: [pin('2026-12-03T00:00:00Z')] }));
   assert.equal(newer.pinnedSince, true);
   assert.equal(mergeOnlyVerdict(newer).skip, false);
-  const older = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [pin('2026-11-30T00:00:00Z')] }));
+  const older = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, issueComments: [pin('2026-11-30T00:00:00Z')] }));
   assert.equal(older.pinnedSince, false);
   assert.equal(mergeOnlyVerdict(older).skip, true);
 });
@@ -295,11 +307,31 @@ test('gather: a pin between the original review and a carry counts, even though 
   const origin = passStatus(A, '2026-12-01T10:00:00Z');
   const pin = { body: '<!-- skid-factory:contract brief=x plan=y amend=z -->', created_at: '2026-12-03T00:00:00Z' };
   // The origin's status is read by the 7-character SHA the carry description names.
-  const gh = fakeGh({ statuses: { [B]: [carried], aaaaaaa: [origin] }, comments: [pin] });
+  const gh = fakeGh({ statuses: { [B]: [carried], aaaaaaa: [origin] }, issueComments: [pin] });
   const facts = await gather(gh, { before: B, after: 'd'.repeat(40) });
   assert.equal(facts.pinnedSince, true);
   assert.ok(gh.calls.includes('PAGED /repos/{repo}/commits/aaaaaaa/statuses'));
   assert.equal(mergeOnlyVerdict(facts).skip, false);
+});
+
+test('gather: a pin that lives only on the linked issue (not the PR) is read and wakes the reviewers', async () => {
+  // cli.mjs posts the contract pin on the approved issue. The PR has no pin, so the read must go to the issue.
+  const pin = { body: '<!-- skid-factory:contract brief=x plan=y amend=z -->', created_at: '2026-12-03T00:00:00Z' };
+  const gh = fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [], issueComments: [pin] });
+  const facts = await gather(gh);
+  assert.ok(gh.calls.includes('PAGED /repos/{repo}/issues/123/comments'), 'the pins are read from the linked issue');
+  assert.equal(facts.pinnedSince, true);
+  assert.equal(mergeOnlyVerdict(facts).skip, false);
+});
+
+test('gather: a pin is not read from the PR thread, and an unreadable issue wakes the reviewers (fail closed)', async () => {
+  const pin = { body: '<!-- skid-factory:contract brief=x plan=y amend=z -->', created_at: '2026-12-03T00:00:00Z' };
+  // A pin that sits on the PR alone is not a contract pin for this issue: the PR comments are only read for ready markers.
+  const onPr = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [pin] }));
+  assert.equal(onPr.pinnedSince, false);
+  const unreadable = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, failIssueComments: true }));
+  assert.equal(unreadable.pinnedSince, null);
+  assert.equal(mergeOnlyVerdict(unreadable).skip, false);
 });
 
 test('gather: a PR with no linked issue has no contract to pin, so pinnedSince is false', async () => {

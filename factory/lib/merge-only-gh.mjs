@@ -64,16 +64,19 @@ export async function gatherMergeOnly(gh, { number, pr, before, after, baseSha, 
   }
   facts.announced = pingedHead(comments.map((c) => c.body ?? ''), before);
 
-  // A contract pin newer than the review it would carry. A review that was itself carried is dated from the head it
-  // reviewed, so a pin between that review and the carry still counts.
+  // A contract pin newer than the review it would carry. The pins are posted on the linked issue when it is approved
+  // (cli.mjs posts them to the issue, not the PR), so they are read from there. A review that was itself carried is
+  // dated from the head it reviewed, so a pin between that review and the carry still counts.
+  // Unreadable pins fail closed: pinnedSince is null and the reviewers are woken.
   try {
     const issue = linkedIssueNumber(pr?.body, pr?.head?.ref);
     if (!issue) facts.pinnedSince = false;
     else {
+      const issueComments = await gh.paged(`/repos/{repo}/issues/${issue}/comments`);
       let reviewedAt = facts.codeReview?.createdAt ?? null;
       const origin = carriedFromOf(facts.codeReview?.description);
       if (origin) reviewedAt = latestStatuses(await gh.paged(`/repos/{repo}/commits/${origin}/statuses`)).get(STATUS.codeReview)?.created_at ?? null;
-      const pins = comments.filter((c) => String(c.body ?? '').includes(PIN_PREFIX));
+      const pins = issueComments.filter((c) => String(c.body ?? '').includes(PIN_PREFIX));
       facts.pinnedSince = reviewedAt === null ? null : pins.some((c) => String(c.created_at ?? '') > String(reviewedAt));
     }
   } catch {
