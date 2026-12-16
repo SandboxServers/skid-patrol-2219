@@ -335,3 +335,18 @@ test('factory.yml dispatches factory.reconcile and never triggers on unlabeled (
   assert.match(text, /factory\.reconcile/);
   assert.doesNotMatch(text, /\bunlabeled\b/);
 });
+
+test('factory-reconcile.yml: no model call, scan job is read-only, only write job holds write scopes', () => {
+  const text = readFileSync(join(ROOT, '.github/workflows/factory-reconcile.yml'), 'utf8');
+  const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.doesNotMatch(code, /claude|anthropic|factory\/cli\.mjs run\b|self-hosted/i);
+  assert.doesNotMatch(code, /^\s*(pull_request|push|issues|issue_comment|repository_dispatch|workflow_run)\s*:/m, 'only schedule and workflow_dispatch');
+  const scan = code.slice(code.indexOf('\n  scan:'), code.indexOf('\n  write:'));
+  const write = code.slice(code.indexOf('\n  write:'));
+  assert.ok(scan.length > 0 && write.length > 0);
+  assert.doesNotMatch(scan, /:\s*write/, 'scan job must hold no write scope');
+  assert.doesNotMatch(scan, /create-github-app-token|FACTORY_APP_PRIVATE_KEY/);
+  assert.match(scan, /reconcile --mode scan/);
+  assert.match(write, /reconcile --mode write/);
+  assert.match(write, /needs: scan/);
+});
