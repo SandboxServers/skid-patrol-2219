@@ -11,6 +11,7 @@ public class SkidPatrol : ModuleRules
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "SkidPatrolCore", "SkidPatrolSkid", "SkidPatrolWeapons", "SkidPatrolMissions" });
 		// Missions types (courier route, lane rule) appear in public headers: the shot-target interface and the run.
 		// Slate: the controller listens for window activation (focus loss) on FSlateApplication, which lives in Slate.
-		PrivateDependencyModuleNames.AddRange(new string[] { "SkidPatrolAI", "SkidPatrolStory", "ImageWrapper", "RenderCore", "Slate" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "SkidPatrolAI", "SkidPatrolStory", "ImageWrapper", "RenderCore", "Slate", "Json" });
+			// Json: the controls doc test reads docs/controls.json (SkidPlaytestControlsDocTests.cpp).
 	}
 }

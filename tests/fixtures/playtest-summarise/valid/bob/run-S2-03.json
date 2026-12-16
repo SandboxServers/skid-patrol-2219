@@ -1,0 +1,13 @@
+{
+  "cause": "none",
+  "mission": "E1M01",
+  "outcome": "won",
+  "post_skipped": true,
+  "pre_skipped": false,
+  "retries": 2,
+  "route": "main",
+  "scheme": "modern",
+  "scheme_switches": 1,
+  "schema": 2,
+  "time_seconds": 47.25
+}

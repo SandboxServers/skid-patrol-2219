@@ -1,0 +1,44 @@
+Skid Patrol 2219: playtest build
+=================================
+
+Build
+  Git SHA:          0123456789abcdef0123456789abcdef01234567
+  Engine:           Unreal Engine 5.9
+  Tuning preset:    m1-default
+  Lore manifest (lore-manifest.json, sha256):
+    aeb9e3df3089924e58c243526ff62c9f8f25d3f368bb1ffe92c21c88dfeeb76e
+
+Playtest question
+  Does a first-time player try the other route, or deliberately improve a
+  turn, on their second attempt?
+
+Controls
+  Classic and Modern are two control schemes. Tab switches between them during
+  play.
+  Classic:
+    Thrust forward and reverse: W, S (reverse)
+    Turn right and left: D (right), A (left)
+    Boost-drift: Left Shift
+    Reset the run (retry): R, Left special button
+    Quit: Escape
+    Switch between Classic and Modern: Tab
+    Fire: Space, Left mouse button, Right trigger
+    Advance a scene: Enter, South face button
+    Skip a scene: Backspace, East face button
+  Modern:
+    Move, camera-relative: W, S (reverse), D (right), A (left), Left stick
+    Aim: Right stick
+    Boost-drift: Left Shift
+    Reset the run (retry): R, Left special button
+    Quit: Escape
+    Switch between Classic and Modern: Tab
+    Fire: Space, Left mouse button, Right trigger
+    Advance a scene: Enter, South face button
+    Skip a scene: Backspace, East face button
+
+Windows Firewall
+  Windows Firewall asks to allow the packaged exe on first launch. Allow it on
+  the playtest machine, or the first launch looks hung behind the dialog.
+
+Credit
+Inspired by TD2192 by P-Squared Productions.

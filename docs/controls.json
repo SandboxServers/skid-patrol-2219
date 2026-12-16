@@ -1,0 +1,134 @@
+{
+  "_why": "The controls a playtest build ships with. BUILD.txt is written from this file (scripts/unreal/write-build-info.ps1). SkidPatrol.Game.Playtest.ControlsDocMatchesMapping fails when it and ASkidPatrolPlayerController::BuildInput disagree on any action, key, modifier or trigger.",
+  "schema": 1,
+  "schemes": {
+    "classic": {
+      "throttle": {
+        "label": "Thrust forward and reverse",
+        "bindings": [
+          { "key": "W", "display": "W" },
+          { "key": "S", "display": "S (reverse)", "modifiers": ["InputModifierNegate"] }
+        ]
+      },
+      "steer": {
+        "label": "Turn right and left",
+        "bindings": [
+          { "key": "D", "display": "D (right)" },
+          { "key": "A", "display": "A (left)", "modifiers": ["InputModifierNegate"] }
+        ]
+      },
+      "boost": {
+        "label": "Boost-drift",
+        "bindings": [
+          { "key": "LeftShift", "display": "Left Shift" }
+        ]
+      },
+      "reset": {
+        "label": "Reset the run (retry)",
+        "bindings": [
+          { "key": "R", "display": "R", "triggers": ["InputTriggerPressed"] },
+          { "key": "Gamepad_Special_Left", "display": "Left special button", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "quit": {
+        "label": "Quit",
+        "bindings": [
+          { "key": "Escape", "display": "Escape", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "toggle_scheme": {
+        "label": "Switch between Classic and Modern",
+        "bindings": [
+          { "key": "Tab", "display": "Tab", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "fire": {
+        "label": "Fire",
+        "bindings": [
+          { "key": "SpaceBar", "display": "Space" },
+          { "key": "LeftMouseButton", "display": "Left mouse button" },
+          { "key": "Gamepad_RightTriggerAxis", "display": "Right trigger" }
+        ]
+      },
+      "advance": {
+        "label": "Advance a scene",
+        "bindings": [
+          { "key": "Enter", "display": "Enter", "triggers": ["InputTriggerPressed"] },
+          { "key": "Gamepad_FaceButton_Bottom", "display": "South face button", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "skip": {
+        "label": "Skip a scene",
+        "bindings": [
+          { "key": "BackSpace", "display": "Backspace", "triggers": ["InputTriggerPressed"] },
+          { "key": "Gamepad_FaceButton_Right", "display": "East face button", "triggers": ["InputTriggerPressed"] }
+        ]
+      }
+    },
+    "modern": {
+      "move": {
+        "label": "Move, camera-relative",
+        "bindings": [
+          { "key": "W", "display": "W", "modifiers": ["InputModifierSwizzleAxis"] },
+          { "key": "S", "display": "S (reverse)", "modifiers": ["InputModifierSwizzleAxis", "InputModifierNegate"] },
+          { "key": "D", "display": "D (right)" },
+          { "key": "A", "display": "A (left)", "modifiers": ["InputModifierNegate"] },
+          { "key": "Gamepad_Left2D", "display": "Left stick" }
+        ]
+      },
+      "aim_stick": {
+        "label": "Aim",
+        "bindings": [
+          { "key": "Gamepad_Right2D", "display": "Right stick" }
+        ]
+      },
+      "boost": {
+        "label": "Boost-drift",
+        "bindings": [
+          { "key": "LeftShift", "display": "Left Shift" }
+        ]
+      },
+      "reset": {
+        "label": "Reset the run (retry)",
+        "bindings": [
+          { "key": "R", "display": "R", "triggers": ["InputTriggerPressed"] },
+          { "key": "Gamepad_Special_Left", "display": "Left special button", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "quit": {
+        "label": "Quit",
+        "bindings": [
+          { "key": "Escape", "display": "Escape", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "toggle_scheme": {
+        "label": "Switch between Classic and Modern",
+        "bindings": [
+          { "key": "Tab", "display": "Tab", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "fire": {
+        "label": "Fire",
+        "bindings": [
+          { "key": "SpaceBar", "display": "Space" },
+          { "key": "LeftMouseButton", "display": "Left mouse button" },
+          { "key": "Gamepad_RightTriggerAxis", "display": "Right trigger" }
+        ]
+      },
+      "advance": {
+        "label": "Advance a scene",
+        "bindings": [
+          { "key": "Enter", "display": "Enter", "triggers": ["InputTriggerPressed"] },
+          { "key": "Gamepad_FaceButton_Bottom", "display": "South face button", "triggers": ["InputTriggerPressed"] }
+        ]
+      },
+      "skip": {
+        "label": "Skip a scene",
+        "bindings": [
+          { "key": "BackSpace", "display": "Backspace", "triggers": ["InputTriggerPressed"] },
+          { "key": "Gamepad_FaceButton_Right", "display": "East face button", "triggers": ["InputTriggerPressed"] }
+        ]
+      }
+    }
+  }
+}

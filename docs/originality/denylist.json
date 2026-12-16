@@ -12,5 +12,11 @@
     "Vultures",
     "P-Squared",
     "Cyborg Psychosis"
+  ],
+  "allowlist": [
+    {
+      "line": "Inspired by TD2192 by P-Squared Productions.",
+      "note": "The required inspiration credit (CLAUDE.md: credit TD2192 and P-Squared Productions in every release), reviewed under issue #214. The originality check passes only this whole line, trimmed, and only where it is exact. It is the BUILD.txt credit line, and no other line or term is exempt."
+    }
   ]
 }

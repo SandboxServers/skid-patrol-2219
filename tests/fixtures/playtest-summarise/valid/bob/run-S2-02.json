@@ -1,0 +1,13 @@
+{
+  "cause": "time_out",
+  "mission": "E1M01",
+  "outcome": "lost",
+  "post_skipped": false,
+  "pre_skipped": false,
+  "retries": 1,
+  "route": "main",
+  "scheme": "modern",
+  "scheme_switches": 1,
+  "schema": 2,
+  "time_seconds": 60
+}
