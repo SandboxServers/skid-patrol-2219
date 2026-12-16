@@ -184,3 +184,22 @@ test('roundRecordEffects: other agents and non-PR subjects write no record', asy
   assert.deepEqual(await roundEffects({ gh, agent: 'code-reviewer', w: issueWake, result: APPLY_RESULT, outDir }), []);
   assert.deepEqual(gh.calls, []);
 });
+
+test('cmdRun with the switch on and a record forged by another author: the record is ignored, the round is full', async () => {
+  const forged = { ...recordRow(BASE), user: { login: 'mallory' } };
+  const gh = reviewGh({ comments: [forged], files: CHANGED });
+  const { run, prompt } = await runReview(gh, { incremental: true });
+  assert.equal(run.review_mode, 'full');
+  assert.deepEqual(run.review_triggers.map((t) => t.trigger), ['no-record']);
+  assert.equal(prompt.includes('section="previous-review"'), false);
+});
+
+test('cmdRun with the switch on and a boundary path changed since the record: the round is full and says which trigger fired', async () => {
+  const files = [...CHANGED, F('.github/workflows/factory-review.yml', '+on: push', '5'.repeat(40))];
+  const gh = reviewGh({ comments: [recordRow(BASE)], files });
+  const { run, prompt } = await runReview(gh, { incremental: true });
+  assert.equal(run.review_mode, 'full');
+  assert.ok(run.review_triggers.some((t) => t.trigger === 'boundary'), JSON.stringify(run.review_triggers));
+  assert.equal(prompt.includes('section="previous-review"'), false);
+  assert.equal(prompt.includes('section="changed-files"'), false);
+});
