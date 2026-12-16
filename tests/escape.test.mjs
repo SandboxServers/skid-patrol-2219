@@ -233,10 +233,11 @@ const triageOut = (over = {}) => ({ kind: 'bug', labels: [], duplicate_of: null,
 const escapeComments = (fx) => fx.filter((e) => e.op === 'comment' && String(e.body).includes('## Escape check (proposal)'));
 
 test('escape: escapeBlock is pending when a PR is named and none when none is', () => {
-  const named = escapeBlock(checkEscape(goodEscape, escapeCands.candidates));
-  assert.deepEqual(named, { pr: 41, miss: 'coder', outcome: 'pending', degraded: false });
-  const none = escapeBlock(checkEscape(null, []));
-  assert.deepEqual(none, { pr: null, miss: 'unknown', outcome: 'none', degraded: false });
+  const named = escapeBlock(checkEscape(goodEscape, escapeCands.candidates), escapeCands.candidates.length);
+  assert.deepEqual(named, { pr: 41, candidates: 1, miss: 'coder', outcome: 'pending', degraded: false });
+  const none = escapeBlock(checkEscape(null, []), 0);
+  assert.deepEqual(none, { pr: null, candidates: 0, miss: 'unknown', outcome: 'none', degraded: false });
+  assert.equal(escapeBlock(checkEscape(null, [])).candidates, 0, 'the count defaults to none');
 });
 
 test('escape: a bug with a candidate gets one escape comment next to the triage comment', () => {
@@ -315,14 +316,15 @@ test('escape: the playtest prompt asks for the regressed behaviour and the paths
 });
 
 test('escape: the run keeps its escape block and the scorecard shows it on the card, the report and the JSON', () => {
-  const run = runEntry({ agent: 'triage', outcome: 'ok', started_at: '2026-12-01T00:00:00Z', escape: { pr: 41, miss: 'coder', outcome: 'pending', degraded: false } });
-  assert.deepEqual(run.escape, { pr: 41, miss: 'coder', outcome: 'pending', degraded: false });
+  const run = runEntry({ agent: 'triage', outcome: 'ok', started_at: '2026-12-01T00:00:00Z', escape: { pr: 41, candidates: 2, miss: 'coder', outcome: 'pending', degraded: false } });
+  assert.deepEqual(run.escape, { pr: 41, candidates: 2, miss: 'coder', outcome: 'pending', degraded: false });
+  assert.equal(runEntry({ agent: 'triage', outcome: 'ok', escape: { pr: 41, miss: 'coder', outcome: 'pending' } }).escape.candidates, null, 'an older block with no count reads as unknown');
   assert.equal(runEntry({ agent: 'triage', outcome: 'ok' }).escape, undefined, 'runs without a block have none');
   const ledger = { v: 1, runs: [run], threads: [] };
   assert.match(render({ ledger, facts: {}, subject: { type: 'issue', number: 7 } }), /Escape: #41, coder, pending\./);
   const items = [{ kind: 'issue', number: 7, ledger, facts: {} }];
   const agg = aggregate(items);
-  assert.deepEqual(agg.escapes, [{ number: 7, kind: 'issue', at: '2026-12-01T00:00:00Z', pr: 41, miss: 'coder', outcome: 'pending', degraded: false }]);
+  assert.deepEqual(agg.escapes, [{ number: 7, kind: 'issue', at: '2026-12-01T00:00:00Z', pr: 41, candidates: 2, miss: 'coder', outcome: 'pending', degraded: false }]);
   assert.match(renderReport(agg), /Escape checks: 1\. #7 #41, coder, pending/);
   assert.equal(JSON.parse(JSON.stringify(agg)).escapes.length, 1);
 });

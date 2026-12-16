@@ -46,8 +46,15 @@ export function runEntry(t) {
   if (t.publish != null) entry.publish = t.publish;
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
-  // The escape check of a triage run (#72): { pr, miss, outcome, degraded }. Absent for every other run.
-  if (t.escape != null && typeof t.escape === 'object') entry.escape = { pr: t.escape.pr ?? null, miss: t.escape.miss ?? 'unknown', outcome: t.escape.outcome ?? 'none', degraded: t.escape.degraded === true };
+  // The escape check of a triage run (#72): { pr, candidates, miss, outcome, degraded }. Absent for every other run.
+  // candidates is the helper's count (null when an older run did not record it).
+  if (t.escape != null && typeof t.escape === 'object') entry.escape = {
+    pr: t.escape.pr ?? null,
+    candidates: Number.isInteger(t.escape.candidates) ? t.escape.candidates : null,
+    miss: t.escape.miss ?? 'unknown',
+    outcome: t.escape.outcome ?? 'none',
+    degraded: t.escape.degraded === true,
+  };
   // Per-finding class keys (#164): compact [severity, reason, rule, hash] tuples, blocking first, at most MAX_CLASSES.
   // A run from before the field existed has no `finding_classes` at all, so it reads as unknown, not as none.
   // The CLASS_VERSION the keys were made under (#164) travels with them, so a reader can tell key versions apart.

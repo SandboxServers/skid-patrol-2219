@@ -1455,7 +1455,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir), escape: escapeCands });
   // run.json carries the escape block the scorecard rolls up (#72); pending until a reply, none when no PR owns it.
   const escaped = escapeCheckFor(result, escapeCands);
-  if (escaped) mergeRunJson(outDir, { escape: escapeBlock(escaped.check) });
+  if (escaped) mergeRunJson(outDir, { escape: escapeBlock(escaped.check, escapeCands?.candidates?.length ?? 0) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
