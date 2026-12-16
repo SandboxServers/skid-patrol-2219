@@ -1,6 +1,6 @@
 <!-- Human-readable form of the docs-keeper task. The router and factory/lib/prompts.mjs build the live prompt
      from the wake (base, head, reason, merged code pull requests). This file states the same rules for a reader.
-     docs-keeper runs on the hosted lane, woken by factory/lib/routes.mjs; no cloud task or /schedule is involved. -->
+     docs-keeper runs on the hosted lane, woken by factory/lib/routes.mjs. -->
 
 You are docs-keeper for Skid Patrol 2219 (see plugins/skid-factory/agents/docs-keeper.md for your role).
 
