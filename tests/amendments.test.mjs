@@ -20,6 +20,7 @@ import {
   AMEND_MAX_CHARS, AMEND_MAX_COUNT,
 } from '../factory/lib/contract.mjs';
 import { LABELS } from '../factory/lib/config.mjs';
+import { supersedesOf, amendmentItems, renderAmendmentBody, effectiveAmendments, refusalForEdges } from '../factory/lib/contract.mjs';
 
 process.env.FACTORY_BOT_LOGIN = 'skid-factory[bot]';
 
@@ -505,4 +506,292 @@ test('SkidPatrol.Factory.Docs.Describe: the factory docs and CLAUDE.md say how a
 test('SkidPatrol.Factory.Notice.Marker: the hidden markers are stable per comment and kind', () => {
   assert.equal(amendMarker('stale', 55), '<!-- skid-factory:amend-stale id=55 -->');
   assert.equal(amendMarker('ignored', '55'), '<!-- skid-factory:amend-ignored id=55 -->');
+});
+
+// ---------------------------------------------------------------- Supersede: replace an earlier decision without editing history
+
+
+const acc = (id, body) => ({ id, author: 'Cadacious', body, sha256: sha256(body), text: body });
+
+test('SkidPatrol.Factory.Amend.Supersede.Parse.Header: only the header block (first line and lines to the first blank) names a target', () => {
+  assert.deepEqual(supersedesOf('/amend supersedes: 5\nmore text'), [{ target: 5, item: null }]);
+  assert.deepEqual(supersedesOf('/amend\nsupersedes: 5, item 2\nmore'), [{ target: 5, item: 2 }]);
+  assert.deepEqual(supersedesOf('/amend keep it\n> supersedes: 5'), [], 'a quoted line is never a header');
+  assert.deepEqual(supersedesOf('/amend keep it\n\nsupersedes: 5'), [], 'a line below the first blank is ordinary text');
+  assert.deepEqual(supersedesOf('/amend keep it\nsupersedes: 5\nsupersedes: 6'), [{ target: 5, item: null }, { target: 6, item: null }], 'several headers, each an edge');
+  assert.deepEqual(supersedesOf('/amend keep it\nsupersedes: nope'), [{ target: null, item: null, malformed: 'supersedes: nope' }], 'a malformed header is refused, not ignored');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Parse.HeaderOnly: a header alone on the first line, and a header on its own line, both parse', () => {
+  assert.deepEqual(supersedesOf('/amend supersedes: 7755732650, item 1'), [{ target: 7755732650, item: 1 }]);
+  assert.deepEqual(supersedesOf('/amend'), []);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Parse.Items: numbered items, text above the first item is not one, and a 4-space indent is not an item', () => {
+  const body = '/amend head\nintro line\n1. one\n2) two\n3: three\nItem 4 four\n    5. indented four spaces';
+  const items = amendmentItems(body);
+  assert.deepEqual([...items.keys()], [1, 2, 3, 4]);
+  assert.equal(items.get(1).from, 2, 'item 1 starts at its own line, after the intro');
+  assert.equal(items.get(1).to, 3, 'an item runs to the next item line');
+  assert.equal(items.get(4).to, body.split('\n').length, 'the last item runs to the end of the body');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.ItemDrop: a superseded item is replaced by a placeholder, the other items stay', () => {
+  const body = '/amend keep the drone slow\n1. Drone speed 300.\n2. Shields stay on.\n3. Boost is free.';
+  const out = renderAmendmentBody(body, { 1: 9 });
+  assert.match(out, /\[Item 1 superseded by amendment 9\]/);
+  assert.doesNotMatch(out, /Drone speed 300/, 'the superseded text is never shown');
+  assert.match(out, /2\. Shields stay on\./);
+  assert.match(out, /3\. Boost is free\./);
+  assert.equal(renderAmendmentBody(body, {}), body, 'with nothing superseded the body is unchanged');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.WholeDrop: a whole supersede removes the target from the active set and lists the edge', () => {
+  const accepted = [acc(1, '/amend keep the drone slow'), acc(2, '/amend supersedes: 1\nNew rule.')];
+  const r = effectiveAmendments(accepted, {});
+  assert.deepEqual(r.active.map((a) => a.id), [2]);
+  assert.deepEqual(r.superseded, [{ by: 2, target: 1, item: null }]);
+  assert.deepEqual(r.invalid, []);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Chain: superseding is never undone; a later edge onto a superseded target is listed as a no-op', () => {
+  const accepted = [
+    acc(1, '/amend first rule'),
+    acc(2, '/amend supersedes: 1\nsecond rule'),
+    acc(3, '/amend supersedes: 2\nthird rule'),
+    acc(4, '/amend supersedes: 1\nfourth rule, which tries to revive nothing'),
+  ];
+  const r = effectiveAmendments(accepted, {});
+  assert.deepEqual(r.active.map((a) => a.id), [3, 4], 'the latest rule and the new amendment stand');
+  assert.deepEqual(r.superseded.map((s) => [s.by, s.target]), [[2, 1], [3, 2]]);
+  assert.equal(r.noop.length, 1);
+  assert.equal(r.noop[0].by, 4);
+  assert.match(r.noop[0].reason, /comment 1 is already superseded by comment 2/);
+  assert.deepEqual(r.invalid, []);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Invalid.UnknownId: an edge to a comment not on the issue refuses approval', () => {
+  const comments = [comment(1, 'Cadacious', 'OWNER', '/amend keep it')];
+  const r = effectiveAmendments([acc(1, '/amend keep it'), acc(2, '/amend supersedes: 999\nnew')], { comments });
+  assert.equal(r.invalid.length, 1);
+  assert.equal(r.invalid[0].by, 2);
+  assert.match(r.invalid[0].reason, /comment 999 is not on this issue/);
+  assert.match(refusalForEdges(r.invalid), /1 supersedes line\(s\) cannot be applied \(amendment 2: comment 999 is not on this issue\)/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Invalid.NotAnAmendment: an edge to the brief or any other non-amendment refuses approval', () => {
+  const comments = [comment(1, 'Cadacious', 'OWNER', briefBody), comment(2, 'Cadacious', 'OWNER', '/amend supersedes: 1\nnew')];
+  const r = effectiveAmendments([acc(2, '/amend supersedes: 1\nnew')], { comments });
+  assert.match(r.invalid[0].reason, /comment 1 is not an amendment/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Invalid.Self: an amendment cannot supersede itself', () => {
+  const r = effectiveAmendments([acc(3, '/amend supersedes: 3\nself')], { comments: [comment(3, 'Cadacious', 'OWNER', '/amend supersedes: 3\nself')] });
+  assert.match(r.invalid[0].reason, /an amendment cannot supersede itself/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Invalid.Later: an edge to a later comment refuses approval; supersede an earlier one', () => {
+  const accepted = [acc(5, '/amend supersedes: 6\nearly'), acc(6, '/amend later')];
+  const r = effectiveAmendments(accepted, { comments: [comment(5, 'Cadacious', 'OWNER', accepted[0].body), comment(6, 'Cadacious', 'OWNER', accepted[1].body)] });
+  assert.equal(r.invalid.length, 1);
+  assert.match(r.invalid[0].reason, /comment 6 comes after this amendment; supersede an earlier one/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Invalid.MissingItem: an item the target does not have refuses approval', () => {
+  const accepted = [acc(1, '/amend keep it\n1. one\n2. two'), acc(2, '/amend supersedes: 1, item 3\nnew')];
+  const r = effectiveAmendments(accepted, { comments: [comment(1, 'Cadacious', 'OWNER', accepted[0].body), comment(2, 'Cadacious', 'OWNER', accepted[1].body)] });
+  assert.match(r.invalid[0].reason, /comment 1 has no item 3/);
+  assert.deepEqual(r.active.map((a) => a.id), [1, 2], 'an invalid edge changes nothing');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Invalid.Malformed: a header that does not parse refuses approval', () => {
+  const r = effectiveAmendments([acc(2, '/amend supersedes: five\nnew')], {});
+  assert.match(r.invalid[0].reason, /unreadable supersedes line: supersedes: five/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Approval.Refused: the approval route refuses with the invalid edge and wakes nothing', () => {
+  const invalid = [{ by: 5, target: 999, item: null, reason: 'comment 999 is not on this issue' }];
+  const r = route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, ['kind:systems']) },
+    { env, spec: { brief: { id: 1 }, plan: { id: 2 } }, amend: { overLimit: null, effective: { invalid, noop: [], superseded: [], active: [] } } });
+  assert.deepEqual(r.wake, []);
+  assert.match(r.notice, /Not started: 1 supersedes line\(s\) cannot be applied \(amendment 5: comment 999 is not on this issue\)/);
+  const ok = route('issues', { action: 'labeled', sender: human, label: { name: LABELS.specApproved }, issue: issue(9, ['kind:systems']) },
+    { env, spec: { brief: { id: 1 }, plan: { id: 2 } }, amend: { overLimit: null, effective: { invalid: [], noop: [{ by: 6, target: 1, item: null, reason: 'x' }], superseded: [], active: [] } } });
+  assert.equal(ok.wake[0].agent, 'cpp-implementer', 'a no-op is listed and does not refuse');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.NoOp: a no-op is listed in the pin under its own heading and changes nothing', () => {
+  const spec = { brief: { id: 1, sha256: sha256(briefBody) }, plan: null };
+  const text = pinComment(spec, 'Cadacious', { amendments: [], noop: [{ by: 6, target: 1, item: null, reason: 'comment 1 was withdrawn, so it is not part of the contract' }] });
+  assert.match(text, /\*\*No effect \(listed, changes nothing\):\*\*/);
+  assert.match(text, /- comment 6: comment 1 was withdrawn, so it is not part of the contract/);
+  assert.doesNotMatch(pinComment(spec, 'Cadacious', {}), /No effect/, 'no heading when there is nothing to list');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.BelowTriage: a superseding amendment from someone below triage is ignored, so its edge never applies', () => {
+  const context = { number: 9, comments: [
+    comment(1, 'Cadacious', 'OWNER', '/amend keep the drone slow'),
+    comment(2, 'rhea-dev', 'NONE', '/amend supersedes: 1\nspeed up'),
+  ] };
+  const canAmend = (c) => (c.id === 2 ? { allowed: false, permission: 'read' } : { allowed: true, permission: 'admin' });
+  const found = findAmendments(context, { canAmend, bot: BOT });
+  assert.deepEqual(found.amendments.map((a) => a.id), [1]);
+  assert.equal(found.ignored[0].reason, 'below triage (permission: read)');
+  assert.deepEqual(found.effective.superseded, []);
+  assert.deepEqual(found.effective.active.map((a) => a.id), [1], 'the target stays in force');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.LiveAuthority: a superseding amendment counts only when the live permission allows it', async () => {
+  const body = '/amend supersedes: 41\nnew rule';
+  const gh = fakeGh([raw(41, 'Cadacious', 'NONE', '/amend keep it'), raw(42, 'Cadacious', 'NONE', body)], { role_name: 'admin', permission: 'admin' });
+  const found = await amendmentsFor(gh, await issueContext(gh, 9));
+  assert.deepEqual(found.effective.superseded, [{ by: 42, target: 41, item: null }]);
+  assert.deepEqual(found.effective.active.map((a) => a.id), [42]);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.BotAndPullRequest: a bot-written supersedes line is ignored; a pull request sees none', () => {
+  const context = { number: 9, comments: [
+    comment(1, 'Cadacious', 'OWNER', '/amend keep it'),
+    comment(2, BOT, 'NONE', '/amend supersedes: 1\nbot says so'),
+  ] };
+  const found = findAmendments(context, { canAmend: everyone, bot: BOT });
+  assert.equal(found.ignored.find((i) => i.id === 2).reason, 'bot');
+  assert.deepEqual(found.effective.superseded, []);
+  const pr = findAmendments(context, { canAmend: everyone, bot: BOT, isPullRequest: true });
+  assert.deepEqual(pr.amendments, []);
+  assert.equal(pr.ignored.every((i) => i.reason === 'on a pull request'), true);
+});
+
+/** A pinned issue: brief, plan, and the given amendment comments, approved with the pin written by approval. */
+function pinnedWith(amendComments) {
+  const spec = {
+    brief: { id: 1, sha256: sha256(briefBody), body: briefBody, author: 'Cadacious' },
+    plan: { id: 2, sha256: sha256(planBody), body: planBody, author: 'Cadacious' },
+  };
+  const context = { number: 9, comments: [
+    comment(1, 'Cadacious', 'OWNER', briefBody, '2026-01-01T00:00:00Z'),
+    comment(2, 'Cadacious', 'OWNER', planBody, '2026-01-01T00:00:00Z'),
+    ...amendComments.map((c) => comment(c.id, 'Cadacious', 'OWNER', c.body, '2026-01-01T12:00:00Z')),
+  ] };
+  const found = findAmendments(context, { canAmend: everyone, bot: BOT });
+  const text = pinComment(spec, 'Cadacious', { amendments: found.amendments, superseded: found.effective.superseded, noop: found.effective.noop });
+  context.comments.push(comment(3, BOT, 'NONE', text, '2026-01-02T00:00:00Z'));
+  return { context, found };
+}
+
+const droneBody = '/amend keep the drone slow\n1. Drone speed 300.\n2. Shields stay on.';
+
+test('SkidPatrol.Factory.Amend.Supersede.Prompt.Pinned: a run sees a superseded item only as a placeholder, and the intro says what it is', () => {
+  const { context } = pinnedWith([
+    { id: 123456, body: droneBody },
+    { id: 123457, body: '/amend supersedes: 123456, item 1\nDrone speed 450 instead.' },
+  ]);
+  const contract = resolveContract(context, { bot: BOT });
+  assert.equal(contract.ok, true);
+  const p = buildPrompt('cpp-implementer', {
+    subject: { type: 'issue', number: 9 }, hop: 2, event: 'issues.labeled', nonce: 'p1', context, contract, projectOnly: true,
+  });
+  assert.match(p, /\[Item 1 superseded by amendment 123457\]/);
+  assert.doesNotMatch(p, /Drone speed 300/, 'the superseded item text is not a requirement');
+  assert.match(p, /2\. Shields stay on\./);
+  assert.match(p, /A line in square brackets is a record of a replaced amendment, not a requirement\./);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Prompt.WholePinned: a wholly superseded amendment is a placeholder line and its text is not in the contract', () => {
+  const { context } = pinnedWith([
+    { id: 123456, body: droneBody },
+    { id: 123457, body: '/amend supersedes: 123456\nDrone rules are dropped.' },
+  ]);
+  const contract = resolveContract(context, { bot: BOT });
+  const p = buildPrompt('cpp-implementer', {
+    subject: { type: 'issue', number: 9 }, hop: 2, event: 'issues.labeled', nonce: 'p2', context, contract, projectOnly: true,
+  });
+  assert.match(p, /\[Amendment 123456 superseded by amendment 123457\]/);
+  assert.doesNotMatch(p, /Drone speed 300/);
+  assert.match(p, /Drone rules are dropped\./);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Prompt.PreApproval: a spec writer sees the superseded placeholder for amendments not yet pinned', () => {
+  const context = { number: 9, title: 't', author: 'a', labels: [], body: 'b', comments: [] };
+  const p = buildPrompt('spec-writer', {
+    subject: { type: 'issue', number: 9 }, hop: 1, event: 'issues.labeled', nonce: 'p3', context,
+    amendments: { pinned: false, list: [{ id: 2, author: 'Cadacious', body: '/amend supersedes: 1, item 1\nnew' }], superseded: [{ by: 2, target: 1, item: 1 }] },
+  });
+  assert.match(p, /## Amendments to fold in \(not yet pinned\)/);
+  assert.match(p, /A line in square brackets is a record of a replaced amendment, not a requirement\./);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.PinCoverage: a superseded amendment stays in the pin, so editing it stops the run', () => {
+  const { context } = pinnedWith([
+    { id: 123456, body: droneBody },
+    { id: 123457, body: '/amend supersedes: 123456\nDrone rules are dropped.' },
+  ]);
+  assert.equal(resolveContract(context, { bot: BOT }).ok, true);
+  const edited = { ...context, comments: context.comments.map((c) => (c.id === 123456 ? { ...c, body: droneBody + '\n3. Extra.' } : c)) };
+  const r = resolveContract(edited, { bot: BOT });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /amendment 123456 was edited after approval/);
+  const pinned = resolveContract(context, { bot: BOT });
+  assert.deepEqual(pinned.pinnedAmendments.map((a) => a.id), [123456, 123457], 'the pin records both, superseded included');
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.PinMarker.Legacy: a pin from before the amend field parses with no amendments', () => {
+  const a = sha256('brief');
+  const legacy = `<!-- skid-factory:contract brief=5:${a} plan=none -->`;
+  assert.deepEqual(parsePin(legacy), { brief: { id: 5, sha256: a }, plan: null, amendments: [] });
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Undo: editing the superseding comment to /withdraw makes the target active again', () => {
+  const comments = [
+    comment(1, 'Cadacious', 'OWNER', '/amend keep the drone slow'),
+    comment(2, 'Cadacious', 'OWNER', '/amend supersedes: 1\nspeed up'),
+  ];
+  const before = findAmendments({ number: 9, comments }, { canAmend: everyone, bot: BOT });
+  assert.deepEqual(before.effective.active.map((a) => a.id), [2]);
+  const undone = findAmendments({ number: 9, comments: [comments[0], comment(2, 'Cadacious', 'OWNER', '/withdraw\nsupersedes: 1')] }, { canAmend: everyone, bot: BOT });
+  assert.deepEqual(undone.withdrawn.map((w) => w.id), [2]);
+  assert.deepEqual(undone.effective.superseded, []);
+  assert.deepEqual(undone.effective.active.map((a) => a.id), [1]);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Limits: 10 active is fine, 11 active refuses, 21 pinned refuses even when most are superseded', () => {
+  const plain = (id) => comment(id, 'Cadacious', 'OWNER', `/amend rule ${id}`);
+  const ten = Array.from({ length: 9 }, (_, i) => plain(100 + i));
+  const target = plain(200);
+  const superseder = comment(201, 'Cadacious', 'OWNER', '/amend supersedes: 200\nreplaces 200');
+  const fine = findAmendments({ number: 9, comments: [...ten, target, superseder] }, { canAmend: everyone, bot: BOT });
+  assert.equal(fine.overLimit, null, 'nine plain plus one superseder is ten active');
+  assert.equal(fine.effective.active.length, 10);
+
+  const eleven = findAmendments({ number: 9, comments: [...ten, plain(210), plain(211)] }, { canAmend: everyone, bot: BOT });
+  assert.match(eleven.overLimit, /the issue has 11 amendments; the limit is 10/);
+
+  const twenty = Array.from({ length: 20 }, (_, i) => plain(300 + i));
+  const headers = Array.from({ length: 20 }, (_, i) => `supersedes: ${300 + i}`).join('\n');
+  const all = findAmendments({ number: 9, comments: [...twenty, comment(400, 'Cadacious', 'OWNER', `/amend\n${headers}\nreplaces them all`)] }, { canAmend: everyone, bot: BOT });
+  assert.equal(all.effective.active.length, 1);
+  assert.match(all.overLimit, /the issue has 21 pinned amendments, superseded ones included; the limit is 20/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.StaleNotice: a stale amendment with a supersedes line says the edge waits for re-approval', () => {
+  const n = amendNotice({ issue: 9, commentId: 55, allowed: true, pin: { brief: { id: 5 } }, pinCommentId: 40, pinAt: '2026-01-02T00:00:00Z', reason: null, supersedes: [{ target: 1, item: null }] });
+  assert.match(n.body, /Its supersedes line takes effect only when the issue is re-approved\./);
+  assert.match(n.body, /Remove and re-add `spec:approved`/);
+});
+
+test('SkidPatrol.Factory.Amend.Supersede.Fixture85: the #85 supersession, as fetched, supersedes item 1 of the map-path amendment and nothing else', () => {
+  const fixture = JSON.parse(read('tests/fixtures/amend-85/issue-context.json'));
+  const bot = 'skid-patrol-factory[bot]';
+  const found = findAmendments({ number: fixture.number, comments: fixture.comments }, { canAmend: everyone, bot });
+  assert.deepEqual(found.effective.superseded, [{ by: 7757116620, target: 7755732650, item: 1 }]);
+  assert.deepEqual(found.effective.invalid, []);
+  assert.deepEqual(found.effective.active.map((a) => a.id), [7755732650, 7757116620], 'the superseded item leaves the target active');
+  const target = fixture.comments.find((c) => c.id === 7755732650).body;
+  const rendered = renderAmendmentBody(target, { 1: 7757116620 });
+  assert.match(rendered, /\[Item 1 superseded by amendment 7757116620\]/);
+  assert.doesNotMatch(rendered, /Map path/, 'the superseded item text is not shown');
+  assert.match(rendered, /2\. /, 'items 2 to 4 stand');
+  assert.match(rendered, /4\. /);
+  const brief = fixture.comments.find((c) => c.id === 7752273652).body;
+  assert.match(brief, /\/Game\/Maps\/Course\/L_Harborline_Course/, 'the brief is not edited: its map path still conflicts and a human decides');
 });
