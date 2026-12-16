@@ -22,7 +22,7 @@ const FIX_EVENT = /(^|\.)review\.changes$/;
 /** Load aliases, checked in order; the first column found wins. Names are normalised to lower_snake_case. */
 export const LOAD_ALIASES = {
   time: ['time', 'timestamp', 'datetime', 'date_time', 'ts', 'at'],
-  ram: ['free_ram_gb', 'ram_free_gb', 'free_ram_mb', 'ram_free_mb', 'free_ram', 'ram_free'],
+  ram: ['free_ram_gb', 'ram_free_gb', 'free_ram_mb', 'ram_free_mb', 'free_ram', 'ram_free', 'ram_gb', 'ram_mb', 'ram'],
   active: ['active_jobs', 'jobs_active', 'running_jobs', 'active', 'jobs'],
   cpu: ['cpu_pct', 'cpu_percent', 'cpu_util', 'cpu_usage_pct', 'cpu'],
   gpu: ['gpu_pct', 'gpu_percent', 'gpu_util', 'gpu_usage_pct', 'gpu'],
@@ -337,6 +337,16 @@ export function loadSummary(parsed, { editorRamGb = null } = {}) {
   };
 }
 
+/** One row per run that recorded its work package (implementers): what the change was and what it cost. */
+function workFigures(items) {
+  return items.flatMap((i) => i.ledger.runs.filter((r) => r.work).map((r) => ({
+    subject: `${i.kind} #${i.number}`, agent: r.agent, at: r.at ?? null,
+    criteria: r.work.criteria ?? null, modules: r.work.modules ?? null, files_added: r.work.files_added ?? null,
+    turns: r.turns ?? null, wall_s: r.wall_s ?? null, review_round: r.work.review_round ?? null,
+    unattended: r.work.unattended ?? null,
+  })));
+}
+
 /** All figures, over items [{ number, kind, ledger, facts }]. `load` is the parseLoad() result, or null. */
 export function lifecycle(items, { load = null, editorRamGb = null } = {}) {
   const all = items.flatMap((i) => i.ledger.runs);
@@ -363,6 +373,7 @@ export function lifecycle(items, { load = null, editorRamGb = null } = {}) {
     publish_failed: rec.publish_failed,
     recovery: rec.recovery,
     reopened: reopenedFigures(items),
+    work: workFigures(items),
     load: loadSummary(load, { editorRamGb }),
     load_error: load && !load.ok ? load.error : (load == null ? 'no load file given' : null),
   };
@@ -418,6 +429,17 @@ export function renderMetrics(m) {
     `| Incidents recovered without inference | ${fmt(m.recovery)} |`,
     '');
 
+  L.push('## Work package size', '');
+  if (!m.work?.length) L.push('No implementer run has recorded its work package yet.', '');
+  else {
+    L.push('| Subject | Agent | Criteria | Modules | Files added | Turns | Wall s | Review round | Unattended |', '|---|---|---|---|---|---|---|---|---|');
+    for (const r of m.work) {
+      const mods = r.modules == null ? '–' : (r.modules.join(', ') || 'none');
+      const unattended = r.unattended == null ? '–' : (r.unattended ? 'yes' : 'no');
+      L.push(`| ${r.subject} | ${r.agent} | ${cellOr(r.criteria)} | ${mods} | ${cellOr(r.files_added)} | ${cellOr(r.turns)} | ${cellOr(r.wall_s)} | ${cellOr(r.review_round)} | ${unattended} |`);
+    }
+    L.push('');
+  }
   L.push('## Runner load', '');
   if (m.load) {
     const l = m.load;
