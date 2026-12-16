@@ -63,7 +63,7 @@ test('refuses an --agent that is not the run agent', () => {
 });
 
 test('refuses a run that kept no result or bundle', () => {
-  const r = run(['--run', '123', '--out', outDir({ 'wake.json': wake })]);
+  const r = run(['--run', '123', '--out', outDir({ 'wake.json': wake, 'run.json': { outcome: 'publication_failed', run_id: 123 } })]);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /republish refused: validation_failed: the run kept no result.json or branch.bundle/);
 });

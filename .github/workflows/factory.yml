@@ -281,19 +281,15 @@ jobs:
           path: out
           run-id: ${{ inputs.republish_run }}
           github-token: ${{ github.token }}
-      - id: full
-        if: steps.preserved.outcome == 'failure'
-        uses: actions/download-artifact@v4
-        with:
-          name: factory-${{ inputs.agent }}
-          path: out
-          run-id: ${{ inputs.republish_run }}
-          github-token: ${{ github.token }}
+      # No fallback to the agent's full artifact: its run.json shows the agent's outcome, not the publish's, and it
+      # expires after 3 days. Only the preserved artifact can be republished; the CLI refuses without its run.json.
       - name: Republish
         env:
           RUN: ${{ inputs.republish_run }}
           AGENT: ${{ inputs.agent }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          # Read by the CLI as a plain switch. Off unless a maintainer sets it after granting the App `workflows`.
+          FACTORY_CAN_WRITE_WORKFLOWS: ${{ vars.FACTORY_CAN_WRITE_WORKFLOWS }}
         run: |
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out
@@ -387,3 +383,4 @@ jobs:
             out/pins.json
             out/base.json
             out/failure.json
+            out/run.json

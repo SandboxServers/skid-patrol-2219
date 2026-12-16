@@ -45,7 +45,7 @@ test('the preserved artifact is uploaded only when the finalizer asks, for 30 da
   assert.match(step, /if: always\(\) && steps\.finalize\.outputs\.preserve == 'true'/);
   assert.match(step, /retention-days: 30/);
   const files = [...step.matchAll(/out\/([\w.-]+)/g)].map((m) => m[1]);
-  assert.deepEqual(files.sort(), ['base.json', 'branch.bundle', 'failure.json', 'pins.json', 'result.json', 'wake.json']);
+  assert.deepEqual(files.sort(), ['base.json', 'branch.bundle', 'failure.json', 'pins.json', 'result.json', 'run.json', 'wake.json']);
   assert.doesNotMatch(step, /transcript/, 'the transcript never goes in the preserved artifact');
 });
 

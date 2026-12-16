@@ -190,7 +190,7 @@ An implementer that reports `ready` but pushed no commits gets a "Blocked" comme
 
 Every run writes `out/run.json` into its result artifact and a one-line job summary: agent, model, effort, lane, hop, event, subject and head SHA, checkout SHA, run id, schema SHA, start time, wall time, outcome (one of the nine in [Outcomes](#outcomes)), model calls, turns, `claude -p` duration, estimated cost and token usage including cache reads and writes. It is written on failure too. The finalize step decides the outcome and writes it into `run.json`, and the start comment shows the same word. Older runs recorded `result`, `stopped` or `failed`; these are read as `completed`, `blocked` and `agent_failed`, and never rewritten. The apply job folds each `run.json` into a scorecard (below).
 
-The run also leaves small records beside the result, so a later step can act without re-reading the thread: `out/wake.json` (what woke the run: agent, hop, round, event, subject), `out/pins.json` (the brief and plan hashes the run was approved against), `out/base.json` (the remote branch tip before the push), and `out/failure.json` (a failed push or apply: the step, its exit code and a sanitized error class, never raw git output). `run.json` is only in the full artifact; the preserved artifact below has the records a republish needs and no telemetry.
+The run also leaves small records beside the result, so a later step can act without re-reading the thread: `out/wake.json` (what woke the run: agent, hop, round, event, subject), `out/pins.json` (the brief and plan hashes the run was approved against), `out/base.json` (the remote branch tip before the push), and `out/failure.json` (a failed push or apply: the step, its exit code and a sanitized error class, never raw git output). The full artifact keeps `run.json` with the agent's own outcome. The preserved artifact below carries the finalized `run.json` (the publish outcome), the records a republish needs, and no transcript.
 
 ### Scorecards
 
@@ -218,23 +218,29 @@ Two rules decide the tricky cases. A `permission_denied` is only a refusal that 
 
 **Preserved runs.** `publication_failed` and `permission_denied` are the two preserved outcomes. Their result, branch bundle and records go into the artifact `factory-<agent>-preserved`, kept 30 days (the start comment says when it expires). Nothing else is preserved: a failed agent run has no finished work to keep.
 
-**Workflows-permission caveat.** Until the factory App is granted `workflows` (tracked in #60), a push that changes `.github/workflows/factory.yml` will be refused, and the run ends `permission_denied`. Its bundle is preserved. A human with the permission publishes it with `republish`; the factory does not retry on its own.
+**Workflows-permission caveat.** Until the factory App is granted `workflows` (tracked in #60), a push that changes `.github/workflows/` will be refused, and the run ends `permission_denied`. Its bundle is preserved. A human with the permission publishes it with `republish`; the factory does not retry on its own.
+
+GitHub gives no way to read an installation token's permissions, so republish cannot check the `workflows` grant itself. Instead it reads the repository variable `FACTORY_CAN_WRITE_WORKFLOWS` (passed to the republish job as a plain switch: only the value `true` counts). Set it to `true` only after granting the App `workflows`. A branch that changes no workflow file ignores the switch. A wrong `true` means a push that GitHub then refuses, so the trust decision rests with the maintainer who sets it.
 
 ## Republishing a preserved run
 
-`republish` publishes the saved work of a run whose write failed, without another model call. It is human-only: a person dispatches the factory workflow with `republish_run` (the run id) and `agent` (for example `cpp-implementer`). The `republish` job in `factory.yml` downloads the preserved artifact (falling back to the full artifact, whose `run.json` must show a preserved outcome for the same run id) and runs `node factory/cli.mjs republish --run <id> --agent <agent> --out out`.
+`republish` publishes the saved work of a run whose write failed, without another model call. It is human-only: a person dispatches the factory workflow with `republish_run` (the run id) and `agent` (for example `cpp-implementer`). The `republish` job in `factory.yml` downloads the preserved artifact `factory-<agent>-preserved` and runs `node factory/cli.mjs republish --run <id> --agent <agent> --out out`. There is no fallback to the agent's full artifact: its `run.json` shows the agent's outcome, and it expires after 3 days. Only the preserved artifact can be republished.
 
 Before anything is pushed or written, republish refuses, with the outcome and reason it records:
 
 - **A bot actor** (`GITHUB_ACTOR` ending in `[bot]`) is refused as `permission_denied`. Only a person may republish.
 - **A run that is not preserved** (anything but `publication_failed` or `permission_denied`) is refused as that outcome: republish cannot turn a `completed` or `blocked` run into a write.
-- **A missing or mismatched record** is `validation_failed`: no `wake.json`, the wrong `--agent`, a `run.json` for a different run id, no `result.json` or `branch.bundle`, a bundle that does not verify, or no `base.json`.
+- **A missing or mismatched record** is `validation_failed`: no `run.json` (the preserved artifact carries the finalized one), no `wake.json`, the wrong `--agent`, a `run.json` for a different run id, no `result.json` or `branch.bundle`, a bundle that does not verify, or no `base.json`.
+- **A branch that changes a workflow file** is `permission_denied` unless `FACTORY_CAN_WRITE_WORKFLOWS` is `true` (see the workflows caveat above). The check compares the saved bundle with `origin/main` before any write, and it also runs under `--dry-run`.
+- **A run already republished** is refused as `completed`. The start comment carries a republish marker for the run id; a second republish of the same run is a no-op refusal, so it cannot post a second PR or push again.
 - **A moved branch or closed issue** is `stale`: the live remote tip is neither the saved head nor the tip recorded before the run, or the issue is closed.
 - **A contract no longer approved** is `blocked`: the issue no longer carries `spec:approved`, or the pinned brief or plan no longer matches its hash.
 
-Only then does it push the bundle (if the remote does not already have it), create or update the PR, and record the republish on the start comment and in the scorecard as `republished_from` the original run. A republish that fails again writes `out/republish/failure.json` and ends in `permission_denied` or `publication_failed`.
+Only then does it push the bundle (if the remote does not already have it), create or update the PR, and record the republish on the start comment (with the republish marker) and in the scorecard. Its telemetry goes to `out/republish/run.json`: agent, hop and subject as the original run, `outcome: completed`, `model_calls: 0`, `cost_usd: 0`, and `republished_from` the original run id. The original `out/run.json` is left as it was, still showing the publish failure. A republish that fails again writes `out/republish/failure.json` and ends in `permission_denied` or `publication_failed`.
 
-Republish never adds `spec:approved` and never merges. Those stay human gates: a person approves the spec before the run, and a person merges after it. To see what a republish would do without writing anything, run it with `--dry-run`; it prints the plan as JSON and makes no GitHub write.
+**Known limitation: a retry can replay effects.** If the original run failed partway (some effects landed, then the start comment or a later write failed), the duplicate guard can only see the marker on the start comment. When that write itself failed, a republish can see no marker and repeat effects that already landed; the push and PR creation are idempotent in the usual case, but a second comment may appear.
+
+Republish never adds `spec:approved` and never merges. Those stay human gates: a person approves the spec before the run, and a person merges after it. To see what a republish would do without writing anything, run it with `--dry-run`; it prints the plan as JSON and makes no GitHub write, and it still runs the workflows check and the duplicate guard's read.
 
 ## Fix rounds
 
@@ -242,7 +248,7 @@ A blocking review starts a **fix round**, by either fixer: the implementer on a 
 
 ## Run transcripts
 
-The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json`, the `out/` records and Lore assets. A run whose publish failed also uploads `factory-<agent>-preserved` (30 days; see [Republishing a preserved run](#republishing-a-preserved-run)), which holds only the result, bundle and records a republish needs. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or reports a denied tool, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
+The result artifact (`factory-<agent>`, 14 days) holds only the validated result, the branch bundle, `perf.json`, the `out/` records and Lore assets. A run whose publish failed also uploads `factory-<agent>-preserved` (30 days; see [Republishing a preserved run](#republishing-a-preserved-run)), which holds only the result, bundle, the finalized `run.json` and the records a republish needs. The raw `claude -p` transcript can quote issue text and tool output, and this repository is public. It is written only when a run fails (non-zero exit, no structured output, schema failure) or reports a denied tool, to `transcript/`, uploaded as `factory-<agent>-transcript` and kept for 3 days. `denials.json` there lists denied tools and their inputs; the run log names the denied tools.
 
 Models and reasoning effort per agent are in `ROSTER` and in each agent's frontmatter; a test fails if they disagree.
 

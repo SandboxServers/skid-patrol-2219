@@ -41,7 +41,8 @@ import { finalizeRun } from './lib/finalize.mjs';
 import { renderReport } from './lib/scorecard.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
-import { normalizeOutcome, isPreserved, permissionDenied, sanitize } from './lib/outcome.mjs';
+import { permissionDenied, sanitize } from './lib/outcome.mjs';
+import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -1081,12 +1082,9 @@ async function cmdRepublish(a) {
   const agent = wake.agent;
   if (a.agent !== undefined && String(a.agent) !== agent) throw new Refused('validation_failed', `--agent ${a.agent} is not this run's agent (${agent})`);
   if (!ROSTER[agent]) throw new Refused('validation_failed', `unknown agent ${agent}`);
-  const run = readIfExists(join(outDir, 'run.json'));   // only in the full artifact; the preserved one has none
-  if (run) {
-    const outcome = String(normalizeOutcome(run.outcome));
-    if (!isPreserved(outcome)) throw new Refused(outcome, 'only a run whose publish failed can be republished');
-    if (String(run.run_id) !== runId) throw new Refused('validation_failed', `the artifact is for run ${run.run_id}, not ${runId}`);
-  }
+  // The preserved artifact carries the finalized run.json: the publish outcome of this apply run.
+  const refusal = runRefusal(readIfExists(join(outDir, 'run.json')), runId);
+  if (refusal) throw new Refused(refusal.outcome, refusal.reason);
 
   const resultPath = join(outDir, 'result.json');
   const bundle = resolve(outDir, 'branch.bundle');
@@ -1105,6 +1103,11 @@ async function cmdRepublish(a) {
   const pins = readIfExists(join(outDir, 'pins.json')) ?? {};
 
   const gh = client();
+  // A second republish of the same run would publish again: the start comment says whether one already went out.
+  if (wake.start) {
+    const start = await gh.req('GET', `/repos/{repo}/issues/comments/${wake.start}`);
+    if (alreadyRepublished(start.body, runId)) throw new Refused('completed', `run ${runId} was already republished`);
+  }
   // The bundle's own head counts as current: a push that landed before the failure is not stale.
   const stale = await staleReason(gh, wake.subject, head);
   if (stale) throw new Refused('stale', stale);
@@ -1128,6 +1131,18 @@ async function cmdRepublish(a) {
   const threads = await snapshotThreads(gh, wake.subject, agent);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : null;
   const effects = planEffects(agent, result, { hop: wake.hop, round: wake.round ?? 0, subject: wake.subject, data: wake.data, runUrl, defaultBranch: 'main', pushed: true, threads });
+  if (live !== head) {
+    // A push is about to happen: refuse before it if it would change workflow files this App may not be allowed to write.
+    // Fetched locally only; the push itself is still pushBundle's.
+    const incoming = `refs/factory-incoming/${plan.remote}`;
+    let changed;
+    try {
+      git(['fetch', '--no-tags', bundle, `+refs/heads/${plan.local}:${incoming}`]);   // a scratch ref: always the bundle's head
+      changed = git(['diff', '--name-only', `refs/remotes/origin/main...${incoming}`]).split('\n').filter(Boolean);
+    } catch (e) { throw new Refused('validation_failed', `cannot compare the branch with origin/main: ${sanitize(e.message)}`); }
+    const wf = workflowRefusal(changed, { allowed: workflowsAllowed(process.env) });
+    if (wf) throw new Refused(wf.outcome, wf.reason);
+  }
   if (a['dry-run']) {
     console.log(JSON.stringify({ dry_run: true, agent, branch: plan.remote, head, live, effects }, null, 2));
     return;
@@ -1150,16 +1165,20 @@ async function cmdRepublish(a) {
   const actor = /^[A-Za-z0-9-]+$/.test(login) ? '`' + login + '`' : 'a person';
   if (wake.start) {
     const note = finishedBody(agent, `republished by ${actor} as run ${runId}${pr ? ` (PR #${pr})` : ''}`, runUrl);
-    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body: `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}` }]); }
+    try { await execute(gh, [{ op: 'updateComment', id: wake.start, body: `${note}\n\n${marker(wake.hop, agent, wake.round ?? 0)}\n${republishedMarker(runId)}` }]); }
     catch (e) { console.error(`start comment not updated: ${e.message}`); }
   }
+  // The republish's own record. The original run.json (publication_failed) is left as it was.
+  const telemetry = republishedTelemetry({
+    agent, hop: wake.hop, event: wake.event, subject: wake.subject, head, runId,
+    runAttempt: process.env.GITHUB_RUN_ATTEMPT, runIdNow: process.env.GITHUB_RUN_ID,
+  });
   try {
-    await recordRun(gh, wake.subject, {
-      agent, hop: wake.hop, event: wake.event, subject: { type: wake.subject.type, number: wake.subject.number, head_sha: head },
-      run_id: Number(process.env.GITHUB_RUN_ID ?? 0), run_attempt: Number(process.env.GITHUB_RUN_ATTEMPT ?? 1), started_at: new Date().toISOString(),
-      wall_ms: 0, model_calls: 0, num_turns: 0, cost_usd: 0, usage: {}, outcome: 'completed', republished_from: Number(runId),
-    }, { events: [] });
-  } catch (e) { console.error(`scorecard not updated: ${e.message}`); }
+    mkdirSync(join(outDir, 'republish'), { recursive: true });
+    writeFileSync(join(outDir, 'republish', 'run.json'), JSON.stringify(telemetry, null, 2));
+  } catch (e) { console.error(`republish record not written: ${e.message}`); }
+  try { await recordRun(gh, wake.subject, telemetry, { events: [] }); }
+  catch (e) { console.error(`scorecard not updated: ${e.message}`); }
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
