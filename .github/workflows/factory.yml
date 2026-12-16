@@ -406,12 +406,22 @@ jobs:
           # Strict (-Require) for the Windows-lane agents that build or run the game (LORE_STRICT_AGENTS in
           # factory/lib/routes.mjs; tests/lore-sync.test.mjs fails if this list and that one differ). A missing
           # workspace fails the job here, before "Run agent", so no model call is made (#178).
+          SUBJECT_TYPE: ${{ matrix.wake.subject.type }}
+          SUBJECT_NUMBER: ${{ matrix.wake.subject.number }}
           LORE_REQUIRE: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel","test-engineer","cpp-implementer","build-doctor","review-fixer"]'), matrix.wake.agent) }}
         run: |
           $ErrorActionPreference = 'Stop'
           # A hashtable splats as a named switch; an array would pass '-Require' as a positional string (the Path).
           $lore = @{}
           if ($env:LORE_REQUIRE -eq 'true') { $lore['Require'] = $true }
+          # An issue wake checks out the default branch, but the work branch's manifest names the revision its assets are at
+          # (#188). When factory/issue-N exists, sync to ITS manifest. The number comes from the wake via env, never inline.
+          if ($env:SUBJECT_TYPE -eq 'issue' -and $env:SUBJECT_NUMBER -match '^[0-9]+$') {
+            $branchManifest = Join-Path $env:RUNNER_TEMP 'branch-lore-manifest.json'
+            Remove-Item -LiteralPath $branchManifest -Force -ErrorAction SilentlyContinue
+            git show "refs/remotes/origin/factory/issue-$($env:SUBJECT_NUMBER):lore-manifest.json" 2>$null | Set-Content -LiteralPath $branchManifest -Encoding utf8
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $branchManifest) -and (Get-Item -LiteralPath $branchManifest).Length -gt 0) { $lore['Manifest'] = $branchManifest }
+          }
           & "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore
           exit $LASTEXITCODE
       # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, not this checkout (see the hosted

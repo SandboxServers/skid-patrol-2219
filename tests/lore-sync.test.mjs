@@ -416,3 +416,23 @@ test('SkidPatrol.Factory.Lore.RequireIsSplattedAsASwitch: the agent job passes -
   assert.ok(/\$lore\['Require'\]\s*=\s*\$true/.test(wf), 'Require is set as a named switch');
   assert.ok(!/\$lore\s*\+=\s*'-Require'/.test(wf), 'an array splat would pass -Require as the Path argument');
 });
+
+test('sync: -Manifest syncs to that manifest\'s revision, not the checkout\'s (#188)', { skip: shimSkip, timeout: 300000 }, (t) => {
+  // The checkout (main) names the old revision; the work branch's manifest names the new one.
+  const ctx = setup(t, { manifest: { manifestRev: A } });
+  const alt = mkdtempSync(join(tmpdir(), 'lore-branch-manifest-'));
+  t.after(() => rmSync(alt, { recursive: true, force: true }));
+  writeManifest(alt, {});
+  const r = runScript([...base(ctx), '-Manifest', join(alt, 'lore-manifest.json')], envFor(ctx));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, new RegExp(`Verified 2 assets at revision ${B}`));
+  assert.match(callsLog(ctx), new RegExp(`^sync ${B} --repository .* reset=1$`, 'm'));
+});
+
+test('Windows-lane agents: an issue wake syncs to the work branch\'s manifest, with the number passed through env (#188)', () => {
+  const { step } = loreStep();
+  assert.match(step, /SUBJECT_NUMBER: \$\{\{ matrix\.wake\.subject\.number \}\}/);
+  assert.match(step, /refs\/remotes\/origin\/factory\/issue-\$\(\$env:SUBJECT_NUMBER\):lore-manifest\.json/);
+  assert.match(step, /\$lore\['Manifest'\] = \$branchManifest/);
+  assert.doesNotMatch(step, /\$\{\{\s*github\.event/, 'no event text is interpolated into the script');
+});
