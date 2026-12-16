@@ -15,6 +15,7 @@ const REAL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 const BRIEF = 'Design brief body';
 const PLAN = 'Module plan body';
+const BOT = 'skid-patrol-factory[bot]';   // the stub's bot; the CLI under test is told the same login, not the runner's ambient one
 
 let sandbox; let origin; let repo; let server; let base; let apiUrl;
 let api = {};          // what the stub answers, replaced per test
@@ -62,7 +63,7 @@ before(async () => {
     requests.push({ method: req.method, url: req.url, body });
     const path = req.url.split('?')[0];
     const send = (code, payload) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); };
-    const bot = { login: 'skid-patrol-factory[bot]', type: 'Bot' };
+    const bot = { login: BOT, type: 'Bot' };
     if (req.method === 'GET') {
       if (path === '/repos/o/r/issues/88') return send(200, { title: 't', state: api.state ?? 'open', user: { login: 'h' }, labels: (api.labels ?? ['spec:approved']).map((name) => ({ name })), body: '' });
       if (path === '/repos/o/r/issues/88/comments') return send(200, [...(api.comments ?? []), ...(api.posted ?? [])].map((c) => ({ ...c, user: bot, created_at: '2026-01-01T00:00:00Z' })));
@@ -107,7 +108,7 @@ function republish(out, { dry = false, env = {} } = {}) {
   return new Promise((resolveRun) => {
     const p = spawn(process.execPath, [join(repo, 'factory', 'cli.mjs'), 'republish', '--run', '123', '--out', out, ...(dry ? ['--dry-run'] : [])], {
       cwd: repo,
-      env: { ...process.env, FACTORY_CAN_WRITE_WORKFLOWS: '', GITHUB_ACTOR: 'octocat', GH_TOKEN: 'x', GITHUB_REPOSITORY: 'o/r', GITHUB_API_URL: apiUrl, GITHUB_RUN_ID: '', GITHUB_STEP_SUMMARY: '', ...env },
+      env: { ...process.env, FACTORY_BOT_LOGIN: BOT, FACTORY_CAN_WRITE_WORKFLOWS: '', GITHUB_ACTOR: 'octocat', GH_TOKEN: 'x', GITHUB_REPOSITORY: 'o/r', GITHUB_API_URL: apiUrl, GITHUB_RUN_ID: '', GITHUB_STEP_SUMMARY: '', ...env },
     });
     let stdout = ''; let stderr = '';
     p.stdout.on('data', (d) => { stdout += d; });
