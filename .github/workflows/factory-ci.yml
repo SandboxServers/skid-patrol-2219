@@ -33,7 +33,14 @@ jobs:
       - name: Originality scan
         run: node plugins/skid-factory/skills/originality-check/check.mjs
       - name: Lint workflows
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+        # The release binary, not the Docker Hub image: Docker Hub auth failures failed this check on every PR.
+        # The tarball is pinned by its published sha256 (actionlint_1.7.7_checksums.txt).
+        run: |
+          curl -fsSL -o actionlint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint.tgz" | sha256sum -c -
+          tar -xzf actionlint.tgz actionlint
+          ./actionlint -color
+          rm -f actionlint actionlint.tgz
 
   # Does the change reach the game? Docs, factory and story-only changes skip the Windows build and
   # Unreal tests. A skipped job counts as passing for the required `unreal` check.
