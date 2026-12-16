@@ -219,7 +219,9 @@ Wake the reviewers (not a skip) when any of these holds:
 - the statuses or threads could not be read, or the carried statuses could not be written (the route then re-routes so reviewers run);
 - the event is `opened`, `reopened` or `ready_for_review`. Those are never skipped, and neither are draft or halted PRs or PRs from forks, which route as before.
 
-Carried verdicts chain: a second merge-only push carries the same origin SHA, so the carried-from in the description still names the commit that was reviewed. A failing verdict is carried as failing. A carried failure does not send `review.changes` again: the blocking thread is still open and its fix round already ran when it was first posted; the fix is a push that changes the PR's own change, and that wakes the reviewers.
+Carried verdicts chain: a second merge-only push carries the same origin SHA, so the carried-from in the description still names the commit that was reviewed. A failing verdict is carried as failing.
+
+Announced carries: a carry made from a head that already had a ready ping (its `<!-- skid-factory:ready sha=… -->` marker is on the PR) reads `Carried forward from <sha7> (announced): …`. The `(announced)` token is sticky: a carry of an announced review stays announced along the chain, so every later head with a carried review gets the quiet marker and no review request or mention. A head whose review was never announced (for example, CI was red) and that a merge-only push carries from takes the full ping once, and any later carry from that head is announced. Carries written before the token existed are still read through the ping for the review's original head. A carried failure does not send `review.changes` again: the blocking thread is still open and its fix round already ran when it was first posted; the fix is a push that changes the PR's own change, and that wakes the reviewers.
 
 Known limit: the route reads the previous head from the `pull_request` `synchronize` payload's `before` field. Without it the check fails closed and reviewers wake, so the skip never happens and nothing is carried wrongly.
 

@@ -2,7 +2,7 @@
 // previous head to the new head, and wakes the reviewers whenever the PR's own change cannot be shown unchanged.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { patchFingerprint, mergeOnlyVerdict, carriedDescription, carriedFromOf, reviewText, changedLines, pingedBefore, COMPARE_FILE_LIMIT } from '../factory/lib/merge-only.mjs';
+import { patchFingerprint, mergeOnlyVerdict, carriedDescription, carriedFromOf, carriedAnnouncedOf, reviewText, changedLines, pingedBefore, pingedHead, COMPARE_FILE_LIMIT } from '../factory/lib/merge-only.mjs';
 import { gatherMergeOnly, latestStatuses, ORIGINALITY_TOUCHED } from '../factory/lib/merge-only-gh.mjs';
 import { route } from '../factory/lib/routes.mjs';
 import { readyPlan, readyMarker } from '../factory/lib/ready.mjs';
@@ -173,10 +173,28 @@ test('a chained merge-only push carries the original reviewed head, not the prev
   assert.equal(v.statuses[0].description, 'Carried forward from aaaaaaa: No blocking findings');
 });
 
+test('announced: a carry says so when the previous head was pinged, and the flag stays on along the chain', () => {
+  const v = mergeOnlyVerdict(base({ announced: true }));
+  assert.equal(v.statuses[0].description, 'Carried forward from aaaaaaa (announced): No blocking findings');
+  const carried = { state: 'success', description: carriedDescription(A, 'No blocking findings', true), createdAt: '2026-12-02T10:00:00Z' };
+  const chained = mergeOnlyVerdict(base({ beforeSha: B, codeReview: carried, announced: false }));
+  assert.equal(chained.statuses[0].description, 'Carried forward from aaaaaaa (announced): No blocking findings', 'a carry of an announced review stays announced');
+  assert.equal(carriedAnnouncedOf(chained.statuses[0].description), true);
+  assert.equal(carriedFromOf(chained.statuses[0].description), 'aaaaaaa');
+});
+
+test('announced: a carry of a review nobody pinged is not announced; the flag does not apply to the review text', () => {
+  const v = mergeOnlyVerdict(base({ announced: false }));
+  assert.equal(v.statuses[0].description, 'Carried forward from aaaaaaa: No blocking findings');
+  assert.equal(carriedAnnouncedOf(v.statuses[0].description), false);
+  assert.equal(reviewText(carriedDescription(A, 'No blocking findings', true)), 'No blocking findings');
+  assert.equal(carriedDescription(A, 'x', true).length <= 140, true);
+});
+
 // ---------- the reads (fake gh) ----------
 
 /** A fake gh: compare results by head sha, a commit's statuses, issue comments and threads. */
-function fakeGh({ compare = {}, statuses = {}, comments = [], threads = [], failCompare = false, failStatuses = false, failThreads = false, files = null } = {}) {
+function fakeGh({ compare = {}, statuses = {}, comments = [], threads = [], failCompare = false, failStatuses = false, failThreads = false, failComments = false, files = null } = {}) {
   const calls = [];
   const gh = { repo: 'o/r', calls };
   gh.req = async (method, path) => {
@@ -193,7 +211,10 @@ function fakeGh({ compare = {}, statuses = {}, comments = [], threads = [], fail
       const sha = path.split('/commits/')[1].split('/')[0];
       return statuses[sha] ?? [];
     }
-    if (/\/comments$/.test(path)) return comments;
+    if (/\/comments$/.test(path)) {
+      if (failComments) throw new Error('comments 503');
+      return comments;
+    }
     return [];
   };
   gh.gql = async () => {
@@ -292,6 +313,22 @@ test('gather: a missing previous head, new head or base is an error, and wakes',
   assert.equal(mergeOnlyVerdict(facts).skip, false);
 });
 
+test('gather: the PR comments that cannot be read wake the reviewers (fail closed)', async () => {
+  const facts = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, failComments: true }));
+  assert.match(facts.error, /comments on the pull request could not be read/);
+  assert.equal(mergeOnlyVerdict(facts).skip, false);
+});
+
+test('gather: announced is true when a ready ping went out for the previous head, false otherwise', async () => {
+  const ping = (sha) => ({ body: readyMarker(sha), created_at: '2026-12-02T00:00:00Z' });
+  const yes = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [ping(A)] }));
+  assert.equal(yes.announced, true);
+  assert.equal(mergeOnlyVerdict(yes).statuses[0].description, 'Carried forward from aaaaaaa (announced): No blocking findings');
+  const no = await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [ping(B)] }));
+  assert.equal(no.announced, false, 'a marker for another head does not count');
+  assert.equal(mergeOnlyVerdict(no).statuses[0].description, 'Carried forward from aaaaaaa: No blocking findings');
+});
+
 test('latestStatuses keeps the newest status per context', () => {
   const m = latestStatuses([
     { context: 'x', state: 'failure', created_at: '2026-12-01T00:00:00Z' },
@@ -317,6 +354,20 @@ test('pingedBefore: true only when a ready marker for an earlier head of the car
   assert.equal(pingedBefore([earlier], 'ccccccc', 'b'.repeat(40)), false);
   assert.equal(pingedBefore([earlier], null, 'b'.repeat(40)), false);
   assert.equal(pingedBefore(['no marker here'], 'aaaaaaa', 'b'.repeat(40)), false);
+});
+
+test('pingedBefore finds a marker on any earlier head of the chain, not only on the original reviewed head', () => {
+  // A (never pinged) -> B (pinged) -> C: the marker on B is an earlier head of the same carried review.
+  assert.equal(pingedBefore([readyMarker(B)], 'aaaaaaa', 'd'.repeat(40)), false, 'the original head is the only one named by from');
+  assert.equal(pingedBefore([readyMarker(B)], 'bbbbbbb', 'd'.repeat(40)), true);
+});
+
+test('pingedHead: true only for a ready marker on exactly this head', () => {
+  assert.equal(pingedHead([readyMarker(B)], B), true);
+  assert.equal(pingedHead([readyMarker(A)], B), false);
+  assert.equal(pingedHead(['no marker here'], B), false);
+  assert.equal(pingedHead([], B), false);
+  assert.equal(pingedHead([readyMarker(B)], null), false);
 });
 
 const readyPr = (sha = B) => ({ number: 7, state: 'open', draft: false, head: { ref: 'factory/issue-123', sha }, labels: [] });
@@ -355,6 +406,50 @@ test('ready: no ready signal while perf is not green on the new head, even with 
   const plan = readyPlan({ pr: readyPr(), statuses, files: ['factory/lib/x.mjs'], comments: [readyMarker(A)], reviewers: ['Cadacious'], ci: readyCi, verifyOn: false, threads: [] });
   assert.equal(plan.ready, false);
   assert.match(plan.reason, /perf/i);
+});
+
+const C = 'd'.repeat(40);
+const perfOk = { context: STATUS.perf, state: 'success', description: 'Perf within budget' };
+const readyFor = (sha, reviewStatus, comments) => readyPlan({ pr: readyPr(sha), statuses: [reviewStatus, perfOk], files: ['factory/lib/x.mjs'], comments, reviewers: ['Cadacious'], ci: readyCi, verifyOn: false, threads: [] });
+
+test('ready: a chain A (never pinged) -> B (pinged in full) -> C is quiet for C: the flag travels with the carry', async () => {
+  // A is reviewed and its CI was red, so nobody was pinged. B merges main: the review is carried, not announced yet, so B gets the full ping.
+  const vB = mergeOnlyVerdict(await gather(fakeGh({ statuses: { [A]: [passStatus(A)] }, comments: [] }), { before: A, after: B }));
+  assert.equal(vB.skip, true);
+  assert.doesNotMatch(vB.statuses[0].description, /announced/);
+  const planB = readyFor(B, vB.statuses[0], []);
+  assert.ok(planB.effects.some((e) => e.op === 'requestReviewers'), 'B was never announced: the full ping');
+  const pingB = planB.effects.find((e) => e.op === 'comment').body;
+  assert.ok(pingB.includes(readyMarker(B)));
+  // C merges main again: B's ping is now on the PR, so the carry from A is announced and C's ping is quiet.
+  const gC = await gather(fakeGh({ statuses: { [B]: [{ ...vB.statuses[0], created_at: '2026-12-02T00:00:00Z' }], aaaaaaa: [passStatus(A)] }, comments: [{ body: pingB, created_at: '2026-12-02T00:00:01Z' }] }), { before: B, after: C });
+  const vC = mergeOnlyVerdict(gC);
+  assert.equal(vC.skip, true);
+  assert.equal(vC.statuses[0].description, 'Carried forward from aaaaaaa (announced): No blocking findings');
+  const planC = readyFor(C, vC.statuses[0], [pingB]);
+  assert.equal(planC.ready, true);
+  assert.ok(planC.effects.every((e) => e.op !== 'requestReviewers'), 'C is quiet: no review request');
+  assert.doesNotMatch(planC.effects.find((e) => e.op === 'comment').body, /@/);
+  assert.ok(planC.effects.find((e) => e.op === 'comment').body.includes(readyMarker(C)));
+});
+
+test('ready: a fresh review of B that was never pinged gives C the full ping, even though A was announced', async () => {
+  // A was pinged. B's review is fresh (not carried) and B was never pinged. C carries B's review: not announced, so the full ping.
+  const bReview = { context: STATUS.codeReview, state: 'success', description: 'No blocking findings', created_at: '2026-12-02T00:00:00Z' };
+  const gC = await gather(fakeGh({ statuses: { [B]: [bReview] }, comments: [{ body: readyMarker(A), created_at: '2026-12-01T00:00:01Z' }] }), { before: B, after: C });
+  const vC = mergeOnlyVerdict(gC);
+  assert.equal(vC.skip, true);
+  assert.equal(vC.statuses[0].description, 'Carried forward from bbbbbbb: No blocking findings');
+  const planC = readyFor(C, vC.statuses[0], [readyMarker(A)]);
+  assert.ok(planC.effects.some((e) => e.op === 'requestReviewers' && e.reviewers.includes('Cadacious')));
+});
+
+test('ready: a carry marked announced is quiet on its own, with no marker for the reviewed head in the comments', () => {
+  const announced = { context: STATUS.codeReview, state: 'success', description: carriedDescription(A, 'No blocking findings', true) };
+  const plan = readyFor(B, announced, []);
+  assert.equal(plan.ready, true);
+  assert.ok(plan.effects.every((e) => e.op !== 'requestReviewers'));
+  assert.doesNotMatch(plan.effects.find((e) => e.op === 'comment').body, /@/);
 });
 
 // ---------- routing ----------

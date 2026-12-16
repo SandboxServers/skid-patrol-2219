@@ -4,7 +4,7 @@
 import { STATUS, ORIGINALITY_PATHS } from './config.mjs';
 import { readThreads, linkedIssueNumber } from './github.mjs';
 import { blockingOpen } from './threads.mjs';
-import { patchFingerprint, carriedFromOf } from './merge-only.mjs';
+import { patchFingerprint, carriedFromOf, pingedHead } from './merge-only.mjs';
 
 const PIN_PREFIX = '<!-- skid-factory:contract ';
 
@@ -35,7 +35,7 @@ const asFact = (s) => (s ? { state: s.state, description: s.description ?? '', c
  * base branch head. `pr` is the pull_request payload. `touchesOriginality` is read from the PR's files.
  */
 export async function gatherMergeOnly(gh, { number, pr, before, after, baseSha, touchesOriginality = false }) {
-  const facts = { before: null, after: null, beforeSha: before ?? null, codeReview: null, originality: null, touchesOriginality, pinnedSince: null, blocking: null, error: null };
+  const facts = { before: null, after: null, beforeSha: before ?? null, codeReview: null, originality: null, touchesOriginality, announced: null, pinnedSince: null, blocking: null, error: null };
   if (!before || !after || !baseSha) {
     facts.error = 'the previous head, the new head or the base is not in the event';
     return facts;
@@ -53,6 +53,17 @@ export async function gatherMergeOnly(gh, { number, pr, before, after, baseSha, 
     return facts;
   }
 
+  // The PR's comments. A ready ping for the previous head marks it announced, so the carry stays quiet (see readyPlan).
+  // Unreadable comments fail closed: the reviewers are woken as before.
+  let comments;
+  try {
+    comments = await gh.paged(`/repos/{repo}/issues/${number}/comments`);
+  } catch (err) {
+    facts.error = `the comments on the pull request could not be read (${err.message})`;
+    return facts;
+  }
+  facts.announced = pingedHead(comments.map((c) => c.body ?? ''), before);
+
   // A contract pin newer than the review it would carry. A review that was itself carried is dated from the head it
   // reviewed, so a pin between that review and the carry still counts.
   try {
@@ -62,7 +73,7 @@ export async function gatherMergeOnly(gh, { number, pr, before, after, baseSha, 
       let reviewedAt = facts.codeReview?.createdAt ?? null;
       const origin = carriedFromOf(facts.codeReview?.description);
       if (origin) reviewedAt = latestStatuses(await gh.paged(`/repos/{repo}/commits/${origin}/statuses`)).get(STATUS.codeReview)?.created_at ?? null;
-      const pins = (await gh.paged(`/repos/{repo}/issues/${issue}/comments`)).filter((c) => String(c.body ?? '').includes(PIN_PREFIX));
+      const pins = comments.filter((c) => String(c.body ?? '').includes(PIN_PREFIX));
       facts.pinnedSince = reviewedAt === null ? null : pins.some((c) => String(c.created_at ?? '') > String(reviewedAt));
     }
   } catch {
