@@ -1,0 +1,149 @@
+# Playtest build (M1 brief 08, #216): one Win64 Development package of E1M01 that anyone can unzip and run.
+# A human presses Run workflow in the Actions tab. The artifact is SkidPatrol2219-playtest-Win64-<sha8>, with BUILD.txt
+# at its root. Rules: .claude/rules/ci.md. No event or input text in run: blocks; values reach the scripts through env:.
+name: Playtest build
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, windows, unreal]
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    # One Lore workspace and one engine per box: two builds queue, they never overlap.
+    concurrency:
+      group: playtest-build
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Stage 0 of the runner check (#93): inline, before checkout, so no repository file runs yet. Copied from
+      # release.yml. It checks the workspace is writable, git/node/pwsh are on PATH and the disk clears the 40 GB floor.
+      - name: Stage 0 runner check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t0 = [DateTime]::UtcNow
+          $ws = $env:GITHUB_WORKSPACE
+          $fails = [System.Collections.Generic.List[string]]::new()
+          function Test-Stage0([string]$Id, [bool]$Ok, [string]$Detail) {
+              $clean = ($Detail -replace '[\r\n]+', ' ').Trim()
+              Write-Output "CHECK $Id $(if ($Ok) { 'ok' } else { 'fail' }) $clean"
+              if (-not $Ok) { $fails.Add("${Id}: $clean") }
+          }
+          try {
+              New-Item -ItemType Directory -Force -Path $ws | Out-Null
+              $probe = Join-Path $ws (".stage0-probe-" + [guid]::NewGuid().ToString('N'))
+              try { [System.IO.File]::WriteAllText($probe, 'probe') } finally { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+              Test-Stage0 'workspace' $true "writable: $ws"
+          } catch { Test-Stage0 'workspace' $false "the workspace is not writable: $($_.Exception.Message)" }
+          $missing = @('git', 'node', 'pwsh') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) { Test-Stage0 'tools' $false "missing on PATH: $($missing -join ', ')" }
+          else { Test-Stage0 'tools' $true 'git, node and pwsh are on PATH' }
+          try {
+              $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $ws).Path)
+              $free = [math]::Floor((New-Object System.IO.DriveInfo $root).AvailableFreeSpace / 1GB)
+              Test-Stage0 'disk' ($free -ge 40) "$free GB free on $root (floor 40 GB)"
+          } catch { Test-Stage0 'disk' $false "free space could not be read: $($_.Exception.Message)" }
+          $elapsed = ([DateTime]::UtcNow - $t0).TotalSeconds
+          if ($elapsed -gt 5) { Test-Stage0 'workspace' $false "Stage 0 took $([math]::Round($elapsed, 1)) s, past its 5 s budget" }
+          if ($fails.Count -gt 0) {
+              Write-Output "REASON: $($fails[0])"
+              exit 2
+          }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Stage 1 runner health (#93), the same script release.yml runs. Read-only; a failure stops this build on this runner.
+      - name: Preflight (runner health)
+        run: |
+          $p = @{ OutFile = "$env:RUNNER_TEMP\preflight.txt"; WorkRoot = $env:GITHUB_WORKSPACE; ExpectedSha = $env:HEAD_SHA }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
+          exit $LASTEXITCODE
+        env:
+          HEAD_SHA: ${{ github.sha }}
+      # -Require: with SKID_LORE_WORKSPACE unset this fails at sync-content's ::error:: line, so nothing is packaged without the map.
+      - name: Lore content (required)
+        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1 -Require
+      - name: Cook inputs in the manifest and on disk
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @('Content/Maps/L_E1M01.umap', 'Content/Missions/E1M01/DA_E1M01_CourierRoute.uasset')
+          $manifest = Get-Content -LiteralPath 'lore-manifest.json' -Raw | ConvertFrom-Json
+          $listed = @($manifest.assets | ForEach-Object { [string]$_.path })
+          $problems = @()
+          foreach ($path in $required) {
+              if ($listed -notcontains $path) { $problems += "$path is not in lore-manifest.json" }
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $problems += "$path is not on disk" }
+          }
+          if ($problems.Count -gt 0) {
+              Write-Host "::error::E1M01 cannot be packaged: $($problems -join '; ')."
+              exit 1
+          }
+          Write-Host 'Cook inputs present: L_E1M01 and DA_E1M01_CourierRoute'
+      # UBT cannot rebuild while the editor or Live Coding holds its binaries. Stop here with one clear line.
+      - name: Editor and Live Coding closed
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module (Join-Path $env:GITHUB_WORKSPACE 'scripts/unreal/UnrealCommon.psm1') -Force
+          $open = @(Get-OpenEditorProcesses)
+          if ($open.Count -gt 0) {
+              Write-Host "::error::Close the Unreal editor or turn Live Coding off on the build box, then re-run. (open: $((@($open.ProcessName | Sort-Object -Unique)) -join ', '))"
+              exit 2
+          }
+          Write-Host 'No editor or Live Coding process is running.'
+      - name: Package Win64 (E1M01 playtest)
+        run: pwsh -NoProfile -File scripts/unreal/package.ps1 -Platform Win64 -Config Development -Map /Game/Maps/L_E1M01
+      # The staged folder is the one that holds SkidPatrol.exe. BUILD.txt and SkidPatrol/playtest-stamp.json go beside it.
+      - name: Stamp BUILD.txt and the playtest stamp
+        id: stamp
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = $env:HEAD_SHA
+          if ($sha -notmatch '^[0-9a-f]{40}$') { Write-Host "::error::github.sha is not a full SHA: '$sha'."; exit 1 }
+          $exes = @(Get-ChildItem -LiteralPath 'Saved/Packages/Win64' -Filter 'SkidPatrol.exe' -Recurse -File -ErrorAction SilentlyContinue)
+          if ($exes.Count -ne 1) { Write-Host "::error::Expected one SkidPatrol.exe under Saved/Packages/Win64, found $($exes.Count)."; exit 1 }
+          $stage = $exes[0].Directory.FullName
+          & pwsh -NoProfile -File scripts/unreal/write-build-info.ps1 -OutDir $stage -GitSha $sha
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($file in @('BUILD.txt', 'SkidPatrol/playtest-stamp.json', 'SkidPatrol.exe')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { Write-Host "::error::The staged build has no $file."; exit 1 }
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "stage=$stage"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "short=$($sha.Substring(0, 8))"
+          Write-Host "Stamped $stage"
+        env:
+          HEAD_SHA: ${{ github.sha }}
+      - name: Job summary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = $env:HEAD_SHA
+          $short = $sha.Substring(0, 8)
+          $manifest = Get-Content -LiteralPath 'lore-manifest.json' -Raw | ConvertFrom-Json
+          $bytes = (Get-ChildItem -LiteralPath $env:STAGE_DIR -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          $lines = @(
+              '## Playtest build',
+              '',
+              "- Artifact: ``SkidPatrol2219-playtest-Win64-$short`` (30 days)",
+              "- Git SHA: ``$sha``",
+              "- Lore revision: ``$($manifest.lore_revision)``",
+              ('- Staged size: {0} MB (zipped on download)' -f [math]::Round($bytes / 1MB, 1)),
+              '- First launch: Windows Firewall asks to allow the exe. Allow it, or the first launch looks hung.'
+          )
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $lines
+        env:
+          HEAD_SHA: ${{ github.sha }}
+          STAGE_DIR: ${{ steps.stamp.outputs.stage }}
+      # The folder is uploaded as-is, so the downloaded zip has BUILD.txt at its root and SkidPatrol/ beside the exe.
+      - name: Upload the playtest build
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkidPatrol2219-playtest-Win64-${{ steps.stamp.outputs.short }}
+          path: ${{ steps.stamp.outputs.stage }}
+          if-no-files-found: error
+          retention-days: 30
