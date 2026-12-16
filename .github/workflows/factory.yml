@@ -403,8 +403,10 @@ jobs:
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
         env:
-          # Strict (-Require) for the agents that build or run the game: a missing workspace fails the job here, not later.
-          LORE_REQUIRE: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel","test-engineer"]'), matrix.wake.agent) }}
+          # Strict (-Require) for the Windows-lane agents that build or run the game (LORE_STRICT_AGENTS in
+          # factory/lib/routes.mjs; tests/lore-sync.test.mjs fails if this list and that one differ). A missing
+          # workspace fails the job here, before "Run agent", so no model call is made (#178).
+          LORE_REQUIRE: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel","test-engineer","cpp-implementer","build-doctor","review-fixer"]'), matrix.wake.agent) }}
         run: |
           $ErrorActionPreference = 'Stop'
           $lore = @()
