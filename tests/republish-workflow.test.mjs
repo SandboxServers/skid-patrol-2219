@@ -76,5 +76,5 @@ test('the republish job has a 15-minute cap, under the 30-minute claim window', 
 test('republish_resume reaches the CLI through env, never through the run block', () => {
   const job = republishJob();
   assert.match(job, /\n          RESUME: \$\{\{ inputs\.republish_resume \}\}\n/);
-  assert.match(job, /if \[ "\$RESUME" = "true" \]; then resume=\(--resume\); fi/);
+  assert.match(job, /if \[ "\$RESUME" = "true" \]; then resume_args=\(--resume\); fi/);
 });
