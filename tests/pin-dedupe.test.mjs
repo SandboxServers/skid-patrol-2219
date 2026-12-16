@@ -176,6 +176,7 @@ test('SkidPatrol.Factory.Pin.Dedupe.ABA: A, then B, then A again posts a new pin
     { id: 51, body: other, user: { login: BOT, type: 'Bot' }, author_association: 'NONE', created_at: '2026-01-01T00:02:00Z' }] });
   await approve(fakeGh(s), approvalPayload(dir));
   assert.equal(s.posted, 1, 'A after B is a new pin');
+  assert.deepEqual(s.deleted, [], 'the new pin for A is kept: the older A pin is history, not a concurrent duplicate');
 }));
 
 test('SkidPatrol.Factory.Pin.Dedupe.NonBotMarkerNeitherSuppressesNorDeletes: a person quoting the pin marker does not stop a real pin, and is never deleted', () => withDir(async (dir) => {

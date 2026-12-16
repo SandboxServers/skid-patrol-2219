@@ -475,7 +475,7 @@ export async function cmdRoute(a, { gh: given } = {}) {
     // A re-approval whose hashes the newest pin already records posts no second pin (#149). The notices and the wake do not depend on it.
     const skip = samePin(latestPinRecord(approvalCtx, { bot })?.pin ?? null, parsePin(pinMark));
     if (gh) {
-      await postPinOnce(gh, { issue: threadNumber, body: pinBody, marker: pinMark, skip, bot });
+      await postPinOnce(gh, { issue: threadNumber, body: pinBody, marker: pinMark, skip, after: latestPinRecord(approvalCtx, { bot })?.id ?? 0, bot });
       if (notes.length) await execute(gh, notes);
     }
     wake = wake.map((w) => ({ ...w, contract }));
@@ -554,10 +554,10 @@ const noticePosted = (ctx, bot, kind, id) => (ctx?.comments ?? []).some((c) => c
 /**
  * Posts the contract pin, at most once per pinned hash set (#149). `skip` is the pre-check: the newest bot pin already
  * records these hashes. Two approvals can both pass the pre-check before either post lands, so after posting this
- * re-reads the thread: among the bot's pins carrying this marker the lowest comment id stays, and a loser deletes
+ * re-reads the thread: among the bot's pins carrying this marker and newer than `after` (the newest pin seen before posting) the lowest comment id stays, and a loser deletes
  * only its own. A failed delete is logged and leaves the duplicate in place; it does not fail the job.
  */
-export async function postPinOnce(gh, { issue, body, marker, skip = false, bot = factoryBotLogin() }) {
+export async function postPinOnce(gh, { issue, body, marker, skip = false, after = 0, bot = factoryBotLogin() }) {
   if (skip) { summary(`Contract already pinned on #${issue} for these hashes; no second pin posted.`); return null; }
   const post = { op: 'comment', issue, body };
   await execute(gh, [post]);
@@ -567,7 +567,9 @@ export async function postPinOnce(gh, { issue, body, marker, skip = false, bot =
   try { fresh = await gh.paged(`/repos/{repo}/issues/${issue}/comments`); }
   catch (err) { note(`pin on #${issue}: re-read failed, the pin is kept: ${err.message}`); return mine; }
   const ids = fresh
-    .filter((c) => c.user?.login === bot && String(c.body ?? '').includes(marker))
+    // Only pins newer than the newest one seen before posting count: an older pin for the same hashes (A, then B, then A
+    // again) is history, not a concurrent duplicate, and must not make the new pin delete itself.
+    .filter((c) => c.user?.login === bot && Number(c.id) > Number(after) && String(c.body ?? '').includes(marker))
     .map((c) => Number(c.id))
     .sort((a, b) => a - b);
   if (!ids.length || ids[0] === Number(mine)) return mine;
