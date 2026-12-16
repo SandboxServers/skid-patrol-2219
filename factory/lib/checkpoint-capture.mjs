@@ -33,9 +33,9 @@ export function workingChanges(repo) {
   return r.out.split('\0').filter(Boolean).map((e) => ({ code: e.slice(0, 2), path: e.slice(3) }));
 }
 
-/** Committed changes from `from` to `to`: `{ path, status, oldMode, newMode }` per file, renames off. */
-export function committedChanges(repo, from, to) {
-  const tokens = git(repo, ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', from, to]).out.split('\0');
+/** Parses NUL-separated `--raw -z` output into `{ path, status, oldMode, newMode }` entries. */
+function parseRaw(text) {
+  const tokens = text.split('\0');
   const changes = [];
   for (let i = 0; i < tokens.length; i++) {
     const meta = tokens[i];
@@ -44,6 +44,19 @@ export function committedChanges(repo, from, to) {
     changes.push({ path: tokens[++i], status, oldMode, newMode });
   }
   return changes.filter((c) => c.path !== undefined);
+}
+
+/** Committed changes from `from` to `to`: `{ path, status, oldMode, newMode }` per file, renames off. */
+export function committedChanges(repo, from, to) {
+  return parseRaw(git(repo, ['diff', '--raw', '-z', '--no-renames', '--no-abbrev', from, to]).out);
+}
+
+/**
+ * What one commit changes, against each parent (a root commit against the empty tree). Checked commit by commit, because
+ * a net diff hides a path, link or token that a later commit removes again; the bundle still carries it.
+ */
+export function commitChanges(repo, sha) {
+  return parseRaw(git(repo, ['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-abbrev', '--no-commit-id', '-m', '--root', sha]).out);
 }
 
 /**
@@ -149,11 +162,18 @@ function capture({ repo, out, agent, runId, hop, round, subject, branch, status,
   const fromSha = prereq ?? head;
   const commits = commitsBetween(repo, fromSha);
 
-  // Paths: refused for agents, or a symlink or executable mode, mean nothing is kept.
+  // Paths: refused for agents, or a symlink or executable mode, mean nothing is kept. Every commit the bundle carries is
+  // checked, not only the net diff: a path added by one commit and removed by a later one still travels in the bundle.
   const committed = ahead.length ? committedChanges(repo, fromSha, head) : [];
   for (const c of committed) {
     const why = refusePath(c.path, agent) ?? committedModeProblem(c);
     if (why) throw new Refused(why);
+  }
+  for (const commit of commits) {
+    for (const c of commitChanges(repo, commit.sha)) {
+      const why = refusePath(c.path, agent) ?? committedModeProblem(c);
+      if (why) throw new Refused(`${why} (in commit ${commit.sha.slice(0, 12)})`);
+    }
   }
   for (const c of changes) {
     const why = refusePath(c.path, agent);
@@ -174,11 +194,14 @@ function capture({ repo, out, agent, runId, hop, round, subject, branch, status,
     if (why) throw new Refused(why);
   }
 
-  // The secret scan covers the text a reviewer could read: committed diffs, commit messages and the patch.
+  // The secret scan covers every commit the bundle carries, its messages and every line it added or removed (so a token
+  // that a later commit deleted is still found), the uncommitted diff as text, and the raw bytes of untracked files.
+  // `--text` stops git from hiding binary content from the scan.
   const text = [
-    ahead.length ? git(repo, ['diff', '--no-ext-diff', fromSha, head]).out : '',
-    ahead.length ? git(repo, ['log', '--format=%B', `${fromSha}..HEAD`]).out : '',
-    patch ? patch.toString('utf8') : '',
+    commits.length ? git(repo, ['log', '-p', '--text', '--no-ext-diff', '--no-renames', '-m', '--root', '--format=%B', `${fromSha}..HEAD`]).out : '',
+    dirty ? git(repo, ['diff', '--text', '--no-ext-diff', '--no-renames', 'HEAD', '--', '.', ...EXCLUDED]).out : '',
+    ...changes.filter((c) => c.code === '??').map((c) => readFileSync(join(repo, c.path)).toString('latin1')),
+    patch ? patch.toString('latin1') : '',
   ].join('\n');
   const hits = scanSecrets(text);
   if (hits.length) throw new Refused(`a secret-looking value (${hits.join(', ')}) was found; nothing is kept`);

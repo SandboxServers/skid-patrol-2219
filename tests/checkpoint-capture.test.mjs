@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { captureCheckpoint, committedModeProblem, patchModeProblem, contractOf, workingChanges } from '../factory/lib/checkpoint-capture.mjs';
+import { captureCheckpoint, committedChanges, committedModeProblem, patchModeProblem, contractOf, workingChanges } from '../factory/lib/checkpoint-capture.mjs';
 import { verifyManifest, LIMITS } from '../factory/lib/checkpoint.mjs';
 import { readyErrors } from '../factory/lib/validate.mjs';
 import { runEndRecord } from '../factory/lib/recorded.mjs';
@@ -257,6 +257,71 @@ test('a planted secret in a commit is refused and nothing is kept', () => {
     assert.match(r.reason, /secret-looking value \(github token\)/);
     assert.ok(!r.reason.includes(token), 'the match itself is never recorded');
     assert.ok(!existsSync(join(f.out, 'branch.bundle')));
+  } finally { f.cleanup(); }
+});
+
+/** Removes paths from the index and commits: a later commit that undoes an earlier one. */
+const removeCommit = (repo, msg, paths) => {
+  for (const p of paths) {
+    git(repo, 'rm', '-q', '--cached', p);
+    rmSync(join(repo, p), { force: true });
+  }
+  git(repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', msg);
+  return git(repo, 'rev-parse', 'HEAD');
+};
+
+// The net diff from main to HEAD is empty in each of these: the bundle still carries the first commit's objects.
+test('a refused path added by one commit and removed by a later one is still refused: the bundle carries every commit', () => {
+  const token = `${'ghp'}_${'y'.repeat(36)}`;
+  for (const [path, content, pattern, inCommit] of [
+    ['.github/workflows/w.yml', 'name: w\n', /workflow files/, true],
+    ['factory/notes.md', `token ${token}\n`, /secret-looking value \(github token\)/, false],
+    ['factory/blob.bin', `\0\0binary ${token}\0\0`, /secret-looking value \(github token\)/, false],
+  ]) {
+    const f = fixture();
+    try {
+      commit(f.repo, 'Add it', { [path]: content });
+      removeCommit(f.repo, 'Remove it again', [path]);
+      assert.deepEqual(committedChanges(f.repo, f.base, 'HEAD'), [], 'the net diff is empty');
+      const r = capture(f);
+      assert.equal(r.written, false, path);
+      assert.match(r.reason, pattern, path);
+      if (inCommit) assert.match(r.reason, /\(in commit [0-9a-f]{12}\)/, path);
+      assert.ok(!existsSync(join(f.out, 'branch.bundle')), path);
+      assert.ok(!existsSync(join(f.out, 'manifest.json')), path);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('a symlink or an executable mode added by one commit and removed by a later one is refused', () => {
+  for (const [mode, pattern] of [['120000', /symlink/], ['100755', /executable/]]) {
+    const f = fixture();
+    try {
+      commit(f.repo, 'Target', { 'target.txt': 'target\n' });
+      const blob = git(f.repo, 'rev-parse', 'HEAD:target.txt');
+      git(f.repo, 'update-index', '--add', '--cacheinfo', `${mode},${blob},thing`);
+      git(f.repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'Add thing');
+      removeCommit(f.repo, 'Remove thing', ['thing']);
+      assert.deepEqual(committedChanges(f.repo, f.base, 'HEAD').map((c) => c.path), ['target.txt'], 'the net diff has no thing');
+      const r = capture(f);
+      assert.equal(r.written, false, mode);
+      assert.match(r.reason, pattern, mode);
+      assert.match(r.reason, /in commit/, mode);
+      assert.ok(!existsSync(join(f.out, 'branch.bundle')), mode);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('a clean history with a later removal of an ordinary file is still kept', () => {
+  const f = fixture();
+  try {
+    commit(f.repo, 'Scratch', { 'factory/scratch.mjs': 'export {};\n' });
+    removeCommit(f.repo, 'Remove scratch', ['factory/scratch.mjs']);
+    commit(f.repo, 'Keep this', { 'factory/keep.mjs': 'export const k = 1;\n' });
+    const r = capture(f);
+    assert.equal(r.written, true, r.reason);
+    assert.equal(r.commitsTotal, 3);
+    assert.deepEqual(manifestOf(f).files, [{ path: 'factory/keep.mjs', status: 'A' }]);
   } finally { f.cleanup(); }
 });
 
