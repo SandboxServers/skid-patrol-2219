@@ -70,6 +70,7 @@ test('recordFindings writes the counts and one class per finding into run.json',
   assert.equal(run.finding_classes[0].severity, 'blocking');
   assert.equal(run.finding_classes[1].reason, null);
   assert.equal(run.finding_classes[1].reviewer, 'code-reviewer');
+  assert.equal(run.finding_classes_v, CLASS_VERSION, 'the version the keys were made under is written beside them');
 
   writeFileSync(f, JSON.stringify({ agent: 'code-reviewer' }));
   recordFindings(dir, 'code-reviewer', { comments: [] });
@@ -96,6 +97,45 @@ test('runEntry carries finding_classes through; an older entry without it reads 
   assert.equal('finding_classes' in old, false);
   assert.equal(findingClassesOf(old), null);
   assert.equal(blockingFindings(old), 0);
+});
+
+test('the key version is written to run.json, carried into the ledger and read back with each record', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'finding-class-v-'));
+  const f = join(dir, 'run.json');
+  writeFileSync(f, JSON.stringify({ agent: 'code-reviewer', ...base, run_id: 'r9' }));
+  recordFindings(dir, 'code-reviewer', { comments: [blocker] });
+  const run = JSON.parse(readFileSync(f, 'utf8'));
+  assert.equal(run.finding_classes_v, 1);
+
+  // The run's telemetry is what runEntry reads, so the version reaches the ledger entry with the classes.
+  const entry = runEntry(run);
+  assert.equal(entry.finding_classes_v, CLASS_VERSION);
+  const back = parseLedger(ledgerMarker({ v: 1, runs: [entry], threads: [] })).runs[0];
+  assert.equal(back.finding_classes_v, CLASS_VERSION);
+  const [rec] = findingClassesOf(back);
+  assert.equal(rec.v, CLASS_VERSION);
+  assert.equal(rec.key, classKey(classOf(blocker)));
+});
+
+test('a run with classes but no version reads as version null; a run with no classes has no version', () => {
+  const noVersion = runEntry({ ...base, run_id: 'v0', finding_classes: [classOf(blocker)] });
+  assert.equal('finding_classes_v' in noVersion, false);
+  assert.equal(findingClassesOf(noVersion)[0].v, null);
+
+  const none = runEntry({ ...base, run_id: 'v1', finding_classes_v: CLASS_VERSION });
+  assert.equal('finding_classes_v' in none, false, 'the version is only kept beside classes');
+  assert.equal(findingClassesOf(none), null);
+});
+
+test('shedding classes in a full ledger sheds their version too', () => {
+  const classes = Array.from({ length: 40 }, (_, i) => ({ severity: 'blocking', reason: 'correctness-bug', rule: 'bugs', hash: i.toString(16).padStart(12, '0') }));
+  const runs = Array.from({ length: 100 }, (_, i) => runEntry({ ...base, run_id: `sv-${i}`, started_at: `2026-12-${String(1 + (i % 28)).padStart(2, '0')}T10:00:${String(i % 60).padStart(2, '0')}Z`, finding_classes: classes, finding_classes_v: CLASS_VERSION }));
+  const back = parseLedger(ledgerMarker({ v: 1, runs, threads: [] })).runs;
+  for (const r of back) {
+    if (r.finding_classes) assert.equal(r.finding_classes_v, CLASS_VERSION);
+    else assert.equal('finding_classes_v' in r, false);
+  }
+  assert.ok(back.some((r) => r.finding_classes), 'the newest runs keep their classes and version');
 });
 
 test('the same blocking finding in three PR runs shares one class key, read back from the ledger', () => {

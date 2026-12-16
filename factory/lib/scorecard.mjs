@@ -46,7 +46,11 @@ export function runEntry(t) {
   if (t.findings != null) entry.findings = t.findings;
   // Per-finding class keys (#164): compact [severity, reason, rule, hash] tuples, blocking first, at most MAX_CLASSES.
   // A run from before the field existed has no `finding_classes` at all, so it reads as unknown, not as none.
-  if (Array.isArray(t.finding_classes)) entry.finding_classes = compactClasses(t.finding_classes);
+  // The CLASS_VERSION the keys were made under (#164) travels with them, so a reader can tell key versions apart.
+  if (Array.isArray(t.finding_classes)) {
+    entry.finding_classes = compactClasses(t.finding_classes);
+    if (t.finding_classes_v != null) entry.finding_classes_v = t.finding_classes_v;
+  }
   if (t.republished_from != null) entry.republished_from = t.republished_from;
   // A self-hosted run carries its runner whether it passed or failed (runnerStamp); a failed one also carries infra.
   const runner = t.infra?.runner ?? t.runner ?? null;
@@ -79,14 +83,16 @@ const compactClasses = (list) => [...list.filter((c) => c && typeof c.hash === '
 
 /**
  * The class records of one run, each with its key (#73 groups by it), or null when the run predates the field.
- * Reads the compact tuples runEntry writes, and full records too. The reviewer is the run's agent.
+ * Reads the compact tuples runEntry writes, and full records too. The reviewer is the run's agent. Each record carries
+ * `v`, the CLASS_VERSION its key was made under (null when the run has no version, i.e. it predates it).
  */
 export function findingClassesOf(run = {}) {
   if (!Array.isArray(run.finding_classes)) return null;
+  const v = run.finding_classes_v ?? null;
   return run.finding_classes.map((c) => {
     const [severity, reason, rule, hash] = Array.isArray(c) ? c : [c?.severity, c?.reason, c?.rule, c?.hash];
     const rec = { reviewer: (Array.isArray(c) ? null : c?.reviewer) ?? run.agent, severity, reason: reason ?? null, rule, hash };
-    return { ...rec, key: classKey(rec) };
+    return { ...rec, key: classKey(rec), v };
   });
 }
 
@@ -114,7 +120,7 @@ export function ledgerMarker(ledger) {
   let marker = encodeLedger(ledger);
   for (let i = 0; marker.length > MAX_BODY && i < runs.length; i++) {
     if (!runs[i].finding_classes) continue;
-    const { finding_classes: _shed, ...rest } = runs[i];
+    const { finding_classes: _shed, finding_classes_v: _shedV, ...rest } = runs[i];
     runs = runs.map((r, j) => (j === i ? rest : r));
     marker = encodeLedger({ ...ledger, runs });
   }
