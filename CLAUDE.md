@@ -27,13 +27,13 @@ Gameplay is C++ in small modules under `Source/`; Blueprints only for mission sc
 
 | Module | Owns |
 |---|---|
-| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, HUD and results screen, capture-hook game adapter (`Private/Capture/`) |
+| `SkidPatrol` | Game module shell, game mode, player controller, camera (near top-down, 10–15° tilt), intercept run, courier, gate marker, false sign and wayfinding cues, HUD and results screen, capture-hook game adapter (`Private/Capture/`) |
 | `SkidPatrolCore` | Shared types, data assets, save game, settings (incl. mature-content toggle), capture-hook types (`Capture/`) |
 | `SkidPatrolSkid` | Hoverskid movement: thrust, boost-drift, collision, damage, hull component |
 | `SkidPatrolWeapons` | Weapons, projectiles, loadouts |
 | `SkidPatrolAI` | Choir AI on State Tree: drones, gang skids, turrets |
-| `SkidPatrolMissions` | Mission runtime: objectives (intercept, courier route, lane rule), twists, scripting hooks, scoring |
-| `SkidPatrolStory` | Reads story DataTables; scene player; hangar hub |
+| `SkidPatrolMissions` | Mission runtime: objectives (intercept, courier route with false-sign tuning, lane rule), twists, scripting hooks, scoring |
+| `SkidPatrolStory` | Reads story DataTables (`USkidStoryStore` loads the four CSVs; `Data/Story` is staged non-UFS in packages); scene player; hangar hub |
 
 Story content (factions, characters, missions, dialogue) is data in `Content/Data/Story/*.csv`, never code. Change it only with `/write-scene` (a hook blocks other edits).
 
