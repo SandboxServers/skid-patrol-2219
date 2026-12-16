@@ -92,7 +92,7 @@ async function runReview(gh, options = {}) {
 
 test('cmdRun with the switch off: no review reads, run.json records a full review with no decision, no previous-review package in the prompt', async () => {
   const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
-  const { run, prompt } = await runReview(gh);
+  const { run, prompt } = await runReview(gh, { incremental: false });
   assert.equal(gh.calls.some((c) => /\/compare\/|\/commits\/|^GQL/.test(c)), false, 'no compare, status or thread read: ' + gh.calls.join(' | '));
   assert.equal(run.review_mode, 'full');
   assert.equal(run.review_triggers, null, 'the decision never ran, so no triggers');
@@ -123,6 +123,13 @@ test('cmdRun with the switch on and no record: the round is full, with no packag
   assert.deepEqual(run.review_triggers.map((t) => t.trigger), ['no-record']);
   assert.deepEqual(run.review_changed, []);
   assert.equal(prompt.includes('section="previous-review"'), false);
+});
+
+test('cmdRun with no --incremental option follows the config switch (on): an incremental package', async () => {
+  const gh = reviewGh({ comments: [recordRow(BASE)], files: CHANGED });
+  const { run, prompt } = await runReview(gh);
+  assert.equal(run.review_mode, 'incremental');
+  assert.match(prompt, /section="previous-review"/);
 });
 
 test('cmdRun with --incremental false overrides a switch that is on: no review reads', async () => {
