@@ -170,7 +170,10 @@ export async function reviewRoundPlan({
   boundary,
   auditSample,
   nonce,
+  requested = null,
 } = {}) {
+  // A reviewer's request for a full review (a review.rerun dispatch, #122) makes this round full, whatever the record says.
+  if (requested) return { incremental: undefined, review: reviewFields('full', [requested], [], null) };
   if (!enabled) return { incremental: undefined, review: null };
   const ctx = await reviewRoundContext({ gh, pr, head, pins, bot, enabled, thresholds, boundary, auditSample });
   const { decision } = ctx;

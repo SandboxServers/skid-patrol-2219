@@ -92,7 +92,7 @@ export function dispatchPrNumber(event, payload) {
     return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
   }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -272,7 +272,7 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
-    : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
   const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
@@ -767,7 +767,9 @@ export async function cmdRun(a, { gh: given } = {}) {
   if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
     const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
     try {
-      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn });
+      // A review.rerun dispatch (needs_full_review, #122) asks for the full review of this head; its reason goes in run.json.
+      const requested = w.data?.full_review === true ? { trigger: 'reviewer-request', detail: String(w.data.reason ?? 'the reviewer asked for a full review').slice(0, 300) } : null;
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn, requested });
       incremental = plan.incremental;
       roundFields = plan.review;
     } catch (e) {

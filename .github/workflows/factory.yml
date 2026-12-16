@@ -11,7 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, closed, unlabeled]
   repository_dispatch:
-    types: [build.failed, dependency.cleared, factory.reconcile, infra.retry, playtest.reported, review.changes, session.summary, unreal.reported, verify.requested]
+    types: [build.failed, dependency.cleared, factory.reconcile, infra.retry, playtest.reported, review.changes, review.rerun, session.summary, unreal.reported, verify.requested]
   workflow_run:
     workflows: [Factory CI]
     types: [completed]

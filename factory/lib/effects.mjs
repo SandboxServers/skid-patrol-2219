@@ -12,6 +12,7 @@ function loreRecord(assets) {
   return newRecord({ kind: 'lore', waitingFor: w.waitingFor, whoActs: w.whoActs, assets });
 }
 import { marker, withRound } from './hop.mjs';
+import { escalationAllowed, reviewerEscalation } from './review-round.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
 import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
@@ -493,17 +494,36 @@ function planEffectsRaw(agent, out, ctx) {
         resolutions: out.thread_resolutions ?? [],
         items: blockers.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, code: c.suggestion, blocking: true, lenses: c.lenses ?? [], text: c.body, reason: c.blocking_reason, evidence: c.evidence })),
       }, ctx);
-      const pass = plan.pass;
+      // A reviewer that cannot judge an incremental round asks for a full review of the same head (#122). That is one
+      // hop: it is taken only while the next hop fits MAX_HOPS. Until the full review reports, this verdict is not a pass.
+      const escalation = reviewerEscalation(out, ctx.review?.mode);
+      const requested = escalation !== null && escalationAllowed(ctx.hop);
+      const refused = escalation !== null && !requested;
+      const verdictPass = plan.pass;
+      const pass = verdictPass && escalation === null;
+      const escalationLine = requested
+        ? auto(`a full review of this head runs now (${escalation.detail}). Its verdict replaces this one; blocking comments already open stay open until then.`)
+        : human(`a full review of this head is needed (${escalation?.detail}), but this chain has no hop left. A person reviews it in full.`);
+      // Requested: the full review decides, so no fix step is named. Refused: a person decides; a blocking verdict still names the fix.
+      const reviewNext = requested ? [escalationLine]
+        : escalation ? [escalationLine, ...(verdictPass ? [] : afterReview(false, reviewFix(ctx)))]
+          : afterReview(pass, reviewFix(ctx));
       fx.push({
         op: 'review', pr: n, commitId: subject.headSha,
-        event: pass ? 'COMMENT' : 'REQUEST_CHANGES',
-        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${hint.line}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...afterReview(pass, reviewFix(ctx))),
+        event: verdictPass ? 'COMMENT' : 'REQUEST_CHANGES',
+        body: say(`${out.summary_markdown}${contractNote(out.contract)}${demotionLine(judged)}${hint.line}${threadNote(plan)}${nitsLine(nits.length, ctx)}`, ...reviewNext),
         comments: plan.comments.map((c) => ({ path: c.path, line: c.line, start_line: c.start_line, suggestion: c.code, side: 'RIGHT', body: c.body })),
       });
       fx.push(...plan.ops, ...plan.rejected.map((message) => ({ op: 'note', message })), ...hint.notes.map((message) => ({ op: 'note', message })));
       if (pass) fx.push({ op: 'dismissReviews', pr: n, by: factoryBotLogin(), agent, message: 'Addressed: the latest review of this head has no blocking findings.', holdOnThreads: true });
-      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : 'failure', description: pass ? 'No blocking findings' : 'Blocking review comments open', targetUrl: ctx.runUrl, holdOnThreads: true });
-      if (!pass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
+      const description = pass ? 'No blocking findings'
+        : requested ? 'Full review requested by the reviewer'
+          : refused && verdictPass ? 'Full review needed; no hop left'
+            : 'Blocking review comments open';
+      fx.push({ op: 'status', sha: subject.headSha, pr: n, context: STATUS.codeReview, state: pass ? 'success' : requested ? 'pending' : 'failure', description, targetUrl: ctx.runUrl, holdOnThreads: true });
+      // The full review, not a fix round, decides what a requested escalation means: no review.changes until it reports.
+      if (requested) fx.push({ op: 'dispatch', type: 'review.rerun', payload: { pr: n, head_ref: subject.headRef, head_sha: subject.headSha, hop: ctx.hop, round: ctx.round ?? 0, reviewer: agent, reason: escalation.detail } });
+      else if (!verdictPass) fx.push(...reviewChanges(ctx, agent, [{ path: '(summary)', body: out.summary_markdown }, ...plan.outstanding]));
       fx.push(...nitEffect(n, nits.map((c) => nitItem(c, n))));
       break;
     }
