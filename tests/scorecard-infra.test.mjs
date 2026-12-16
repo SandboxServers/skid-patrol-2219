@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runEntry, summarize, aggregate, renderReport } from '../factory/lib/scorecard.mjs';
-import { infraTelemetry, describeClass } from '../factory/lib/infra.mjs';
+import { infraTelemetry, describeClass, runnerStamp } from '../factory/lib/infra.mjs';
 
 const started = '2026-12-16T10:00:00.000Z';
 
@@ -17,9 +17,10 @@ function infraRun({ runner = 'runner-a', slot = 'slot-1', cls = 'workspace_corru
   });
 }
 
-const okRun = (runner = 'runner-a', slot = 'slot-1') => runEntry({
+// A healthy run as finalize writes it: the runner.json stamp from the preflight, not a hand-written shape.
+const okRun = (runner = 'runner-a', slot = 'slot-1', infraAttempt = 2) => runEntry({
   run_id: 2, agent: 'cpp-implementer', model: 'm', effort: 'high', started_at: '2026-12-16T11:00:00.000Z',
-  outcome: 'completed', cost_usd: 0.5, wall_ms: 60000, infra: { runner, slot, infra_attempt: 2, class: null, check: null, recovery: null },
+  outcome: 'completed', cost_usd: 0.5, wall_ms: 60000, ...runnerStamp({ runner, slot, infraAttempt }),
 });
 
 test('the ledger entry keeps the infra facts, the runner and the slot', () => {
@@ -65,6 +66,7 @@ test('aggregate builds runner health and the report shows it', () => {
   assert.equal(a.cleaned, 1);
   assert.equal(a.time_lost_s, 4);
   assert.equal(a.last_healthy, '2026-12-16T11:00:00.000Z');
+  assert.equal(a.retries_landed, 1, 'the healthy attempt-2 run counts as a retry that landed');
   assert.equal(b.failures.disk_low, 1);
   assert.equal(b.last_healthy, null);
 
@@ -79,4 +81,13 @@ test('a report with no infrastructure runs has no runner health section', () => 
   const agg = aggregate([{ number: 1, kind: 'pr', facts: {}, ledger: { runs: [plain], threads: [] } }]);
   assert.deepEqual(agg.runner_health, []);
   assert.doesNotMatch(renderReport(agg), /Runner health/);
+});
+
+test('a healthy run keeps its runner and slot in the ledger entry', () => {
+  const e = okRun('runner-c', 'slot-3', 1);
+  assert.equal(e.outcome, 'completed');
+  assert.equal(e.runner, 'runner-c');
+  assert.equal(e.slot, 'slot-3');
+  assert.equal(e.infra.infra_attempt, 1);
+  assert.equal(e.infra.class, null);
 });

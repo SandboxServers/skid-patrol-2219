@@ -8,9 +8,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   INFRA_CLASSES, MAX_INFRA_ATTEMPTS, RECOVERY, SIGNATURES, classifyPreflight, classifyText, describeClass,
-  guardCleanPath, infraTelemetry, parsePreflight, renderInfraComment, retryDecision, runnerHealth,
+  guardCleanPath, infraTelemetry, parsePreflight, renderInfraComment, retryDecision, runnerHealth, runnerStamp,
 } from '../factory/lib/infra.mjs';
-import { finalizeRun } from '../factory/lib/finalize.mjs';
+import { finalizeRun, runnerFacts } from '../factory/lib/finalize.mjs';
 import { route } from '../factory/lib/routes.mjs';
 
 const HEALTHY = [
@@ -262,4 +262,70 @@ test('the infra telemetry is what the run writes to out/run.json', async () => {
   assert.equal(run.infra.class, 'workspace_corrupt');
   assert.equal(run.infra.runner, 'r3');
   assert.equal(run.model_calls, 0);
+});
+
+test('the Stage 0 raw check file (no class yet) is classified and retried, with the runner and attempt it recorded', async () => {
+  const outDir = outDirWith({ 'infra.json': { check: 'workspace', detail: 'not writable', runner: 'r4', slot: 'c', infra_attempt: '1', stage: 0 } });
+  const gh = ghStub();
+  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: {}, gh, log: () => {}, annotate: () => {} });
+  assert.equal(r.outcome, 'infrastructure_failed');
+  const run = JSON.parse((await import('node:fs')).readFileSync(join(outDir, 'run.json'), 'utf8'));
+  assert.equal(run.infra.class, 'workspace_corrupt');
+  assert.equal(run.infra.runner, 'r4');
+  assert.equal(run.infra.infra_attempt, 1);
+  const dispatches = gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches');
+  assert.equal(dispatches.length, 1);
+  assert.equal(dispatches[0].body.client_payload.exclude_runner, 'r4');
+});
+
+test('an infra fact with no runner is recorded as no runner, never as the apply job RUNNER_NAME', async () => {
+  const outDir = outDirWith({ 'infra.json': describeClass('disk_low', { infraAttempt: 1 }) });
+  await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: { RUNNER_NAME: 'GitHub Actions 42' }, gh: null, log: () => {}, annotate: () => {} });
+  const run = JSON.parse((await import('node:fs')).readFileSync(join(outDir, 'run.json'), 'utf8'));
+  assert.equal(run.infra.runner, null);
+  assert.equal('runner' in run, false);
+});
+
+test('runner.json from a healthy preflight is what the finalizer reads as the runner', () => {
+  const outDir = outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 2, ok: true } });
+  assert.deepEqual(runnerFacts(outDir), { runner: 'r7', slot: 'b', infraAttempt: 2 });
+});
+
+test('runnerFacts ignores a runner.json that does not say the preflight passed', () => {
+  assert.equal(runnerFacts(outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 1 } })), null);
+  assert.equal(runnerFacts(outDirWith({ 'runner.json': { runner: null, ok: true } })), null);
+  assert.equal(runnerFacts(outDirWith({})), null);
+});
+
+test('a healthy run stamped by runnerStamp carries runner, slot and attempt into run.json', async () => {
+  const outDir = outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 2, ok: true } });
+  await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: {}, gh: null, log: () => {}, annotate: () => {} });
+  const run = JSON.parse((await import('node:fs')).readFileSync(join(outDir, 'run.json'), 'utf8'));
+  assert.equal(run.runner, 'r7');
+  assert.equal(run.slot, 'b');
+  assert.equal(run.infra_attempt, 2);
+  assert.equal(run.infra.class, null);
+  const s = runnerStamp({ runner: 'r7', slot: 'b', infraAttempt: 2 });
+  assert.equal(s.runner, run.runner);
+});
+
+test('runnerStamp keeps a runner-less stamp honest: no runner, attempt 1 when the attempt is not a positive integer', () => {
+  const s = runnerStamp({ runner: null, slot: '', infraAttempt: 0 });
+  assert.equal(s.runner, null);
+  assert.equal(s.slot, null);
+  assert.equal(s.infra_attempt, 1);
+});
+
+test('runnerHealth counts a healthy stamped run toward retries_landed and last_healthy', () => {
+  const healthy = { outcome: 'completed', at: '2026-12-16T11:00:00.000Z', ...runnerStamp({ runner: 'r1', slot: 'a', infraAttempt: 2 }) };
+  const rows = runnerHealth([healthy]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].runner, 'r1');
+  assert.equal(rows[0].retries_landed, 1);
+  assert.equal(rows[0].last_healthy, '2026-12-16T11:00:00.000Z');
+  assert.equal(rows[0].preflights, 1);
+});
+
+test('runnerHealth skips a run with no runner instead of inventing one', () => {
+  assert.deepEqual(runnerHealth([{ outcome: 'completed', at: '2026-12-16T11:00:00.000Z' }]), []);
 });

@@ -22,12 +22,52 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # Stage 0 of the runner check (#93): inline, before checkout, so no repository file runs yet. It checks the
+      # workspace is writable, git/node/pwsh are on PATH and the disk clears the 40 GB floor. A failure stops the
+      # release on this runner; a human re-runs it.
+      - name: Stage 0 runner check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t0 = [DateTime]::UtcNow
+          $ws = $env:GITHUB_WORKSPACE
+          $fails = [System.Collections.Generic.List[string]]::new()
+          function Test-Stage0([string]$Id, [bool]$Ok, [string]$Detail) {
+              $clean = ($Detail -replace '[\r\n]+', ' ').Trim()
+              Write-Output "CHECK $Id $(if ($Ok) { 'ok' } else { 'fail' }) $clean"
+              if (-not $Ok) { $fails.Add("$Id: $clean") }
+          }
+          try {
+              New-Item -ItemType Directory -Force -Path $ws | Out-Null
+              $probe = Join-Path $ws (".stage0-probe-" + [guid]::NewGuid().ToString('N'))
+              try { [System.IO.File]::WriteAllText($probe, 'probe') } finally { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+              Test-Stage0 'workspace' $true "writable: $ws"
+          } catch { Test-Stage0 'workspace' $false "the workspace is not writable: $($_.Exception.Message)" }
+          $missing = @('git', 'node', 'pwsh') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) { Test-Stage0 'tools' $false "missing on PATH: $($missing -join ', ')" }
+          else { Test-Stage0 'tools' $true 'git, node and pwsh are on PATH' }
+          try {
+              $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $ws).Path)
+              $free = [math]::Floor((New-Object System.IO.DriveInfo $root).AvailableFreeSpace / 1GB)
+              Test-Stage0 'disk' ($free -ge 40) "$free GB free on $root (floor 40 GB)"
+          } catch { Test-Stage0 'disk' $false "free space could not be read: $($_.Exception.Message)" }
+          $elapsed = ([DateTime]::UtcNow - $t0).TotalSeconds
+          if ($elapsed -gt 5) { Test-Stage0 'workspace' $false "Stage 0 took $([math]::Round($elapsed, 1)) s, past its 5 s budget" }
+          if ($fails.Count -gt 0) {
+              Write-Output "REASON: $($fails[0])"
+              exit 2
+          }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Runner health before packaging (#93). A failure stops the release on this runner; a human re-runs it.
+      # Stage 1 runner health before packaging (#93). Read-only; run-preflight.ps1 stops a hang at 60 s. Pinned to the
+      # tagged commit. A failure stops the release on this runner; a human re-runs it.
       - name: Preflight (runner health)
-        run: pwsh -NoProfile -File scripts/setup/preflight.ps1 -WorkRoot "$env:GITHUB_WORKSPACE"
+        run: |
+          $p = @{ OutFile = "$env:RUNNER_TEMP\preflight.txt"; WorkRoot = $env:GITHUB_WORKSPACE; ExpectedSha = $env:HEAD_SHA }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
+          exit $LASTEXITCODE
+        env:
+          HEAD_SHA: ${{ github.sha }}
       - name: Lore content
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1 -Require
       - name: Package ${{ matrix.platform }}

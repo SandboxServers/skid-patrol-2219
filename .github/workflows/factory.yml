@@ -176,6 +176,54 @@ jobs:
       run:
         shell: pwsh
     steps:
+      # Stage 0 of the runner check (#93): inline, before checkout, so no repository file runs yet. In seconds it
+      # checks the workspace is writable, git/node/pwsh are on PATH and the disk clears the floor. A failure writes a
+      # raw out/infra.json (stage 0) and fails the job here: no checkout, no agent, no model call. Finalize classifies
+      # it. The disk floor (40 GB) matches DISK_FLOOR_WORKSPACE_GB in factory/lib/config.mjs; a test keeps them equal.
+      - name: Stage 0 runner check
+        id: stage0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t0 = [DateTime]::UtcNow
+          $floorGb = 40
+          $ws = $env:GITHUB_WORKSPACE
+          $outDir = Join-Path $ws 'out'
+          Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+          $fails = [System.Collections.Generic.List[object]]::new()
+          function Test-Stage0([string]$Id, [bool]$Ok, [string]$Detail) {
+              $clean = ($Detail -replace '[\r\n]+', ' ').Trim()
+              if ($Ok) { Write-Output "CHECK $Id ok $clean" }
+              else { Write-Output "CHECK $Id fail $clean"; $fails.Add([pscustomobject]@{ check = $Id; detail = $clean }) }
+          }
+          try {
+              New-Item -ItemType Directory -Force -Path $ws | Out-Null
+              $probe = Join-Path $ws (".stage0-probe-" + [guid]::NewGuid().ToString('N'))
+              try { [System.IO.File]::WriteAllText($probe, 'probe') } finally { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+              Test-Stage0 'workspace' $true "writable: $ws"
+          } catch { Test-Stage0 'workspace' $false "the workspace is not writable: $($_.Exception.Message)" }
+          $missing = @('git', 'node', 'pwsh') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
+          if ($missing) { Test-Stage0 'tools' $false "missing on PATH: $($missing -join ', ')" }
+          else { Test-Stage0 'tools' $true 'git, node and pwsh are on PATH' }
+          try {
+              $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $ws).Path)
+              $free = [math]::Floor((New-Object System.IO.DriveInfo $root).AvailableFreeSpace / 1GB)
+              Test-Stage0 'disk' ($free -ge $floorGb) "$free GB free on $root (floor $floorGb GB)"
+          } catch { Test-Stage0 'disk' $false "free space could not be read: $($_.Exception.Message)" }
+          $elapsed = ([DateTime]::UtcNow - $t0).TotalSeconds
+          if ($elapsed -gt 5) { Test-Stage0 'workspace' $false "Stage 0 took $([math]::Round($elapsed, 1)) s, past its 5 s budget" }
+          if ($fails.Count -gt 0) {
+              New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+              $first = $fails[0]
+              $attempt = if ($env:INFRA_ATTEMPT -match '^\d+$') { [int]$env:INFRA_ATTEMPT } else { 1 }
+              [ordered]@{ check = $first.check; detail = $first.detail; runner = $env:RUNNER_NAME; slot = $env:SKID_RUNNER_SLOT; infra_attempt = $attempt; stage = 0 } |
+                  ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outDir 'infra.json') -Encoding utf8
+              Write-Output "REASON: $($first.check) failed: $($first.detail)"
+              exit 2
+          }
+          Write-Output "Stage 0 passed in $([math]::Round($elapsed, 1)) s"
+        env:
+          INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       # Each editor runner has its own MCP port, set as SKID_MCP_PORT in the runner's .env (8000 + its slot;
       # register-runner.ps1 -Slot writes it), so several factory editors and yours (8000) never collide. A
       # job-level env would override it. A runner with none gets 8001.
@@ -206,21 +254,68 @@ jobs:
           exit 2
         env:
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
-      # Runner health before any model call or compile: read-only, never starts or stops an editor (#93).
+      # Stage 1 runner health, after checkout and before any model call or compile (#93). Read-only: it never starts
+      # or stops an editor. run-preflight.ps1 hard-stops the script at 60 s and reports a hang as workspace_corrupt.
+      # Only editor jobs get the port and editor-owner checks; every job gets the rest.
       - name: Preflight (runner health)
         id: preflight
         continue-on-error: true
         run: |
-          pwsh -NoProfile -File scripts/setup/preflight.ps1 -WorkRoot "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath "$env:RUNNER_TEMP\preflight.txt"
+          $p = @{
+            OutFile       = "$env:RUNNER_TEMP\preflight.txt"
+            WorkRoot      = $env:GITHUB_WORKSPACE
+            AgentJob      = $true
+            ExpectedSha   = $env:HEAD_SHA
+            HeadRef       = $env:HEAD_REF
+            DefaultBranch = $env:DEFAULT_BRANCH
+          }
+          if ($env:EDITOR_JOB -eq 'true') { $p.EditorJob = $true }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
           exit $LASTEXITCODE
+        env:
+          EDITOR_JOB: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel"]'), matrix.wake.agent) }}
+          HEAD_SHA: ${{ matrix.wake.subject.headSha }}
+          HEAD_REF: ${{ matrix.wake.subject.headRef }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       # Best effort, on a corrupt checkout only (the script checks the preflight text itself). It never fails the job.
+      # Cleans reset tracked files and remove untracked and ignored files, excluding Lore binaries (*.uasset, *.umap).
       - name: Clean a corrupt checkout
         if: steps.preflight.outcome == 'failure'
+        id: clean
         continue-on-error: true
         run: pwsh -NoProfile -File scripts/setup/clean-workspace.ps1 -WorkRoot "$env:GITHUB_WORKSPACE" -PreflightText "$env:RUNNER_TEMP\preflight.txt"
+      # Re-check after the clean, into its own file. The outcome decides the deletion at the end of the job; the
+      # classification below still uses the original failure, which names the recovery (cleaned, then one retry).
+      - name: Re-check after the clean
+        if: steps.preflight.outcome == 'failure'
+        id: recheck
+        continue-on-error: true
+        run: |
+          $p = @{
+            OutFile       = "$env:RUNNER_TEMP\preflight-recheck.txt"
+            WorkRoot      = $env:GITHUB_WORKSPACE
+            AgentJob      = $true
+            ExpectedSha   = $env:HEAD_SHA
+            HeadRef       = $env:HEAD_REF
+            DefaultBranch = $env:DEFAULT_BRANCH
+          }
+          if ($env:EDITOR_JOB -eq 'true') { $p.EditorJob = $true }
+          & "$env:GITHUB_WORKSPACE/scripts/setup/run-preflight.ps1" @p
+          exit $LASTEXITCODE
+        env:
+          EDITOR_JOB: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel"]'), matrix.wake.agent) }}
+          HEAD_SHA: ${{ matrix.wake.subject.headSha }}
+          HEAD_REF: ${{ matrix.wake.subject.headRef }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       # A failed preflight becomes out/infra.json and fails the job here, so the agent never runs. Finalize reads it.
       - name: Classify a failed preflight
         if: steps.preflight.outcome == 'failure'
+        run: node factory/cli.mjs infra --text "$env:RUNNER_TEMP\preflight.txt" --out out --attempt $env:INFRA_ATTEMPT
+        env:
+          INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
+      # A healthy runner is recorded so finalize can stamp the run with its runner, slot and attempt (#93).
+      - name: Record a healthy runner
+        if: steps.preflight.outcome == 'success'
         run: node factory/cli.mjs infra --text "$env:RUNNER_TEMP\preflight.txt" --out out --attempt $env:INFRA_ATTEMPT
         env:
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
@@ -243,10 +338,11 @@ jobs:
       # Stops only an editor that ensure-mcp.ps1 started itself; yours is left alone. A live editor
       # holds the module DLLs and would block the next compile.
       - name: Stop the editor we started
-        if: always() && (matrix.wake.agent == 'content-builder' || matrix.wake.agent == 'verify')
+        # Gated on Mark start: a job that failed at Stage 0 or preflight never started an editor or a run.
+        if: always() && steps.start.outcome == 'success' && (matrix.wake.agent == 'content-builder' || matrix.wake.agent == 'verify')
         run: pwsh -NoProfile -File scripts/unreal/ensure-mcp.ps1 -Stop
       - name: Collect binary assets for Lore
-        if: always()
+        if: always() && steps.start.outcome == 'success'
         run: pwsh -NoProfile -File scripts/lore/collect-assets.ps1 -Since "$env:START" -Out out/assets
         env:
           START: ${{ steps.start.outputs.at }}
@@ -265,6 +361,12 @@ jobs:
           path: transcript/
           retention-days: 3
           if-no-files-found: ignore
+      # Last resort (#93): the checkout stayed corrupt after the clean and the re-check. It runs after the artifacts are
+      # uploaded, so the classification survives. Scoped to the runner's _work tree; the script refuses anything else.
+      - name: Delete a checkout that stayed corrupt
+        if: always() && steps.preflight.outcome == 'failure' && steps.recheck.outcome == 'failure'
+        continue-on-error: true
+        run: pwsh -NoProfile -File scripts/setup/clean-workspace.ps1 -WorkRoot "$env:GITHUB_WORKSPACE" -PreflightText "$env:RUNNER_TEMP\preflight-recheck.txt" -Delete
 
   # Human-only: a person dispatches it with republish_run (and agent) to publish a preserved run again. It takes
   # the run's bundle, result and pins from its artifact, re-checks them, and pushes. It never adds spec:approved,

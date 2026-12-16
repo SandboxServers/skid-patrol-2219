@@ -191,6 +191,21 @@ export function infraTelemetry(cls, { runner = null, slot = null } = {}) {
 }
 
 /**
+ * The runner fields every self-hosted run carries, healthy or not (#93): which runner and slot ran it and on which
+ * attempt. `infra.class` is null for a healthy run, so runnerHealth counts it as a preflight that passed, and
+ * `infra_attempt` 2 on a healthy run counts as a retry that landed.
+ */
+export function runnerStamp({ runner, slot = null, infraAttempt = 1 } = {}) {
+  const name = runner ? String(runner) : null;
+  const slotId = slot == null || slot === '' ? null : String(slot);
+  const attempt = Number.isInteger(infraAttempt) && infraAttempt > 0 ? infraAttempt : 1;
+  return {
+    runner: name, slot: slotId, infra_attempt: attempt,
+    infra: { class: null, check: null, runner: name, slot: slotId, recovery: null, infra_attempt: attempt },
+  };
+}
+
+/**
  * The per-runner health rows for the scorecard report. `runs` are ledger entries; an entry counts as a preflight
  * when it carries a runner. Sorted by runner name.
  */

@@ -309,31 +309,45 @@ This repository is public, so hosted runner minutes are free; what the factory s
 
 ## Preflight and infrastructure failures
 
-Before any model call or compile, an agent job on a Windows runner runs `scripts/setup/preflight.ps1`. It is read-only: it never starts or stops an editor and writes only a temporary probe file in the work root. Its checks, in order, print one `CHECK <id> ok|fail|warn <detail>` line each, then one JSON summary:
+A runner can be sick before an agent or compile ever starts: a checkout stuck mid-clean, a full disk, a stale editor, a missing engine. The factory checks for that in two stages, so a bad runner never spends a model call.
 
-| Check | Fails when | Class (`factory/lib/infra.mjs`) |
-|---|---|---|
-| `workspace` | the work root is not writable | `workspace_corrupt` |
-| `git` | the checkout has no readable HEAD | `workspace_corrupt` |
-| `clock` | the UTC year is before 2025 | `workspace_corrupt` |
-| `disk` | free space on the root is below 40 GB (workspace) | `disk_low` |
-| `unreal_install` | a `.uproject` exists and no engine is found (only then) | `tooling_missing` |
-| `tools` | `node` or `git` is not on PATH | `tooling_missing` |
-| `stale_editor` | `UnrealEditor`, `UnrealBuildTool` or `ShaderCompileWorker` is running | `stale_process` |
-| `mcp_port` | the runner's MCP port is already listening | `port_conflict` |
-| `lore` | `SKID_LORE_WORKSPACE` is set and missing | `lore_behind` |
+**Stage 0: before checkout.** The first step of an agent job on a Windows runner, and of the CI `unreal` and release `package` jobs, is an inline PowerShell check written in the workflow. It runs before `actions/checkout`, so it reads no repository files. It checks that the workspace is writable, that `git`, `node` and `pwsh` are on PATH, and that free disk is at least 40 GB (`DISK_FLOOR_WORKSPACE_GB`). It must finish within 5 s (`PROBE_TIMEOUT_S`). A failure writes `out/infra.json` in the raw shape `{check, detail, runner, slot, infra_attempt, stage: 0}`, and the job goes on to the same classifier as Stage 1.
 
-Warnings do not block. A failed check exits 2; the classifier (`node factory/cli.mjs infra --text <file> --out out`) writes `out/infra.json`, and finalize records the outcome `infrastructure_failed`. A preflight that crashes without a summary is `unknown`. Steps also classify a known signature in their own error text (`classifyText`); a match is recorded by check id only, never the raw text.
+**Stage 1: `scripts/setup/preflight.ps1`, after checkout.** It is read-only: it never starts or stops an editor, never runs `git clean`, and writes only a temporary probe file in the work root. It prints one `CHECK <id> ok|fail|warn <detail>` line per check, then one compressed JSON summary, then a final `REASON:` line when it fails. It exits 0 when healthy and 2 when a check failed. The whole run is budgeted at 30 s (`PREFLIGHT_BUDGET_S`); a warning is printed once it overruns.
 
-**Recovery.** Each class has a recovery: `clean` (a guarded repair first), `retry` (one automatic retry), or `human`. Only `workspace_corrupt` has `clean`; `scripts/setup/clean-workspace.ps1` runs then, on a checkout whose `workspace` or `git` check failed. It removes `.git/index.lock`, runs `git reset --hard` and `git clean -ffd`, and never uses `-x`, so ignored Lore-managed binaries survive. It refuses a work root with no `.git`, a drive root, or a path overlapping `SKID_LORE_WORKSPACE`. `disk_low`, `tooling_missing` and `unknown` never retry: a person must fix them.
+| Check | What it tests | Fails when | Class (`factory/lib/infra.mjs`) |
+|---|---|---|---|
+| `tools` | `git` on PATH; `pwsh` 7 or later; `node` 22 or later; on agent jobs, `claude` on PATH with `--effort` | a tool is missing or too old | `tooling_missing` |
+| `workspace` | the work root is writable | the probe write fails | `workspace_corrupt` |
+| `git` | `HEAD` resolves, no stale `index.lock`, `fsck --connectivity-only` passes, and `HEAD` is the pinned SHA (agent jobs) or the default branch's tip (otherwise) | any of those fails | `workspace_corrupt` |
+| `clock` | the UTC time is ISO-8601 and the year is 2025 or later | the clock is wrong | `workspace_corrupt` |
+| `disk` | free space on the work root is at least `DiskFloorGb` (40 GB) | below the floor | `disk_low` |
+| `unreal_install` | only when a `.uproject` exists: an engine 5.9 install is found (`UE_ROOT`, else the Launcher list) | no matching engine | `tooling_missing` |
+| `stale_editor` | an `UnrealEditor`, `UnrealEditor-Cmd`, `UnrealBuildTool`, `ShaderCompileWorker` or `dotnet` process **under this checkout** (path or command line, plus its child processes) | one that is not the editor this runner recorded in `Saved/Factory/mcp-editor.json` | `stale_process` |
+| `mcp_port` | only on editor jobs (`content-builder`, `verify`, `perf-sentinel`), the MCP port the runner uses | the port answers from a process this run does not own (not the recorded editor, not an editor with this project open) | `port_conflict` |
+| `lore` | `lore-manifest.json` exists; with `SKID_LORE_WORKSPACE` set, `.lore` exists and every manifest path is present | the workspace is set but incomplete, or binary assets are expected and no workspace is set (editor jobs only) | `lore_behind` |
 
-**One retry, another runner.** A recoverable failure produces exactly one `infra.retry` repository dispatch, carrying `infra_attempt: 2` and `exclude_runner`. `routes.mjs` wakes the same agent with the same hop and fix round, and the agent job on the excluded runner refuses the job (it writes an `unknown` infrastructure outcome, so it never retries again). A second infrastructure failure, or any failure on attempt 2, is final: `MAX_INFRA_ATTEMPTS` is 2. The retry never counts as a hop, so it cannot push a chain past `MAX_HOPS`.
+A developer's own editor open on the same machine is never a stale process, because `stale_editor` matches only processes under this checkout. Lore is a presence check only: the repository has no Lore CLI, so the check cannot tell whether a locked or newer revision is present. A check that needs the Lore CLI would need its own change.
+
+**Hang backstop.** Stage 1 runs through `scripts/setup/run-preflight.ps1`, which starts `preflight.ps1` as a child process and waits at most 60 s (`PREFLIGHT_KILL_S`). If it hangs, the wrapper stops the process tree and reports a `workspace` failure, so the class is `workspace_corrupt`. Only this wrapper kills processes; the preflight never does.
+
+**Warnings do not block.** A failed check exits 2. `node factory/cli.mjs infra --text <file> --out out` classifies the output and writes `out/infra.json`; finalize records the outcome `infrastructure_failed`. A preflight that crashes without a summary is `unknown`. A step that fails for a known reason is also classified from its error text (`classifyText`); the record keeps the check id only, never the raw text.
+
+**Healthy runs stamp the runner.** When Stage 1 passes, the step writes `out/runner.json` with `{runner, slot, infra_attempt, ok: true}`. Finalize reads that file, and every run on a self-hosted runner carries `runner`, `slot` and `infra_attempt` in `run.json` and in the ledger, healthy or not. The runner is never taken from `RUNNER_NAME` of the apply job, which is a GitHub-hosted runner. The scorecard's runner health table counts healthy runs and the retries that landed on them.
+
+**Recovery.** Each class has a recovery: `clean` (a guarded repair first), `retry` (one automatic retry), or `human`. Only `workspace_corrupt` has `clean`. When Stage 1 reports a failed `workspace` or `git` check, the job runs `scripts/setup/clean-workspace.ps1`, which:
+
+1. removes `.git/index.lock`, runs `git reset --hard`, and runs `git clean -ffdx -e '*.uasset' -e '*.umap'`, so binary assets (Lore-managed) and their ignored siblings are never removed;
+2. re-runs the Stage 1 preflight; if it now passes, the job continues and the failure is classified as `cleaned` (one retry);
+3. if the re-check is still corrupt, the last step deletes the checkout with `clean-workspace.ps1 -Delete`, but only under a path with a `_work` segment (the runner's work root). It refuses a work root with no `.git`, a drive root, a path containing `.lore`, or a path overlapping `SKID_LORE_WORKSPACE`. The Lore workspace is never touched.
+
+The delete runs after the artifacts upload, so `out/` survives for the classifier and the human. `disk_low`, `tooling_missing` and `unknown` never retry: a person must fix them.
+
+**One retry, another runner.** A recoverable failure produces exactly one `infra.retry` repository dispatch, carrying `infra_attempt: 2` and `exclude_runner`. `routes.mjs` wakes the same agent with the same hop and fix round, and the agent job on the excluded runner refuses the job (it writes an `unknown` infrastructure outcome, so it never retries again). A second infrastructure failure, or any failure on attempt 2, is final and posts one human comment that shows the class, a plain reason, the next step, and no raw logs. `MAX_INFRA_ATTEMPTS` is 2. The retry never counts as a hop and never increases the fix-round count, so it cannot push a chain past `MAX_HOPS` or `MAX_FIX_ROUNDS`.
 
 **Open for a human.** The pool has no per-runner label yet, so the exclusion works by refusal, and a pool with only one runner for that role will end the retry as `infrastructure_failed` rather than find another machine. Adding a per-runner label to `register-runner.ps1` would let the retry route to another runner directly. The finalizer cannot see the pool, so it does not check for another runner before dispatching.
 
-**CI.** The `unreal` CI job runs the same preflight and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. Its job summary says so. A release (`release.yml`) fails on a failed preflight, and a human re-runs it.
-
-**Not checked before checkout.** The preflight script lives in the repository, so it runs after checkout. A checkout that fails before the script exists is not classified; that is the `checkout` step's own failure. A pre-checkout check would need an inline script in the workflow, which this change does not add.
+**CI.** The `unreal` CI job runs Stage 0 and the same preflight (without the clean and re-check, which only agent jobs need) and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. Its job summary says so. A release (`release.yml`) runs Stage 0 and the preflight before packaging and fails on a failed preflight; a human re-runs it.
 
 ## Runner pools
 

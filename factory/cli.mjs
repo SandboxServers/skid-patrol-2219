@@ -1317,8 +1317,14 @@ async function cmdInfra(a) {
   const outDir = String(a.out ?? 'out');
   const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: a.slot ? String(a.slot) : null, infraAttempt: Number(a.attempt ?? 1) || 1 };
   const cls = classifyPreflight(text, ctx);
-  if (!cls) { console.log('infra: preflight healthy'); return; }
   mkdirSync(outDir, { recursive: true });
+  if (!cls) {
+    // Healthy: record which runner passed, so finalize stamps this run with it (runner, slot, attempt).
+    const slot = ctx.slot ?? (process.env.SKID_RUNNER_SLOT ? String(process.env.SKID_RUNNER_SLOT) : null);
+    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, slot, infra_attempt: ctx.infraAttempt, ok: true }, null, 2));
+    console.log('infra: preflight healthy');
+    return;
+  }
   writeFileSync(join(outDir, 'infra.json'), JSON.stringify(cls, null, 2));
   console.log(`infra: ${cls.class} (${cls.check ?? 'no check'}), recovery ${cls.recovery}`);
   process.exitCode = 2;

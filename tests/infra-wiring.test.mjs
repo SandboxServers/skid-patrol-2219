@@ -1,5 +1,6 @@
-// Workflow wiring and script guarantees for the runner preflight (#93): it runs before any model call, compile or
-// package step, and the script never starts or kills anything.
+// Workflow wiring and script guarantees for the runner check (#93): Stage 0 runs before checkout, the preflight runs
+// before any model call, compile or package step, a corrupt checkout is cleaned, re-checked and only then deleted, and
+// the scripts never start or kill anything they should not.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,47 +8,128 @@ import { readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DISK_FLOOR_WORKSPACE_GB, PROBE_TIMEOUT_S, PREFLIGHT_BUDGET_S, PREFLIGHT_KILL_S } from '../factory/lib/config.mjs';
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 const idx = (text, needle) => { const i = text.indexOf(needle); assert.ok(i >= 0, `missing: ${needle}`); return i; };
+const code = (text) => text.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n');
 
-test('agent-windows runs the preflight before the lore sync and the model call', () => {
-  const wf = read('.github/workflows/factory.yml');
-  const win = wf.slice(wf.indexOf('agent-windows:'));
-  const p = idx(win, 'scripts/setup/preflight.ps1');
+// The job slices the tests read. Each starts at its job key and ends before the next job.
+const agentWindows = () => { const wf = read('.github/workflows/factory.yml'); return wf.slice(wf.indexOf('  agent-windows:'), wf.indexOf('  republish:')); };
+const ciUnreal = () => { const wf = read('.github/workflows/factory-ci.yml'); return wf.slice(wf.indexOf('  unreal:'), wf.indexOf('  report-failure:')); };
+const releasePackage = () => read('.github/workflows/release.yml');
+
+test('Stage 0 runs before checkout in every self-hosted job (agent-windows, CI unreal, release package)', () => {
+  for (const [name, job] of [['agent-windows', agentWindows()], ['CI unreal', ciUnreal()], ['release package', releasePackage()]]) {
+    const stage0 = idx(job, 'Stage 0 runner check');
+    const checkout = idx(job, 'actions/checkout@v4');
+    assert.ok(stage0 < checkout, `${name}: Stage 0 must come before actions/checkout`);
+    const s0 = job.slice(stage0, checkout);
+    assert.match(s0, /\$floorGb = 40|-ge 40/, `${name}: Stage 0 checks the 40 GB disk floor`);
+    assert.match(s0, /-gt 5/, `${name}: Stage 0 keeps its 5 s budget`);
+    assert.match(s0, /exit 2/, `${name}: Stage 0 fails with exit 2`);
+    assert.doesNotMatch(s0, /scripts\//, `${name}: Stage 0 runs no repository file`);
+  }
+});
+
+test('agent-windows runs the preflight through run-preflight.ps1 before the lore sync, the model call and Mark start', () => {
+  const win = agentWindows();
+  const p = idx(win, 'run-preflight.ps1');
   assert.ok(p < idx(win, 'Run agent (read-only token)'));
   assert.ok(p < idx(win, 'scripts/lore/sync-content.ps1'));
   assert.ok(p < idx(win, 'Mark start'));
+  assert.ok(idx(win, 'actions/checkout@v4') < p, 'the preflight runs after checkout');
 });
 
-test('the CI unreal job runs the preflight before any compile', () => {
-  const wf = read('.github/workflows/factory-ci.yml');
-  const pre = idx(wf, 'scripts/setup/preflight.ps1');
-  assert.ok(pre < idx(wf, 'scripts/unreal/build.ps1'));
-  assert.match(wf, /infra: \$\{\{ steps\.infra\.outputs\.infra \}\}/);
+test('agent-windows passes the editor flag only to editor jobs (content-builder, verify, perf-sentinel)', () => {
+  const win = agentWindows();
+  assert.match(win, /EDITOR_JOB: \$\{\{ contains\(fromJSON\('\["content-builder","verify","perf-sentinel"\]'\), matrix\.wake\.agent\) \}\}/);
+  assert.match(win, /if \(\$env:EDITOR_JOB -eq 'true'\) \{ \$p\.EditorJob = \$true \}/);
+});
+
+test('a corrupt checkout is cleaned, re-checked, and deleted last only if it is still corrupt', () => {
+  const win = agentWindows();
+  const clean = idx(win, 'Clean a corrupt checkout');
+  const recheck = idx(win, 'Re-check after the clean');
+  const classify = idx(win, 'Classify a failed preflight');
+  const del = idx(win, 'Delete a checkout that stayed corrupt');
+  assert.ok(clean < recheck, 'clean before re-check');
+  assert.ok(recheck < classify, 're-check before classification');
+  assert.ok(win.indexOf('Re-check after the clean') < del && classify < del, 'the delete runs after the classification and the artifacts');
+  const deleteStep = win.slice(del, win.indexOf('\n  # Human-only', del));
+  assert.match(deleteStep, /steps\.preflight\.outcome == 'failure' && steps\.recheck\.outcome == 'failure'/);
+  assert.match(deleteStep, /-Delete/);
+  assert.ok(win.lastIndexOf('actions/upload-artifact@v4', del) >= 0, 'artifacts upload before the delete');
+});
+
+test('the CI unreal job runs the preflight before any compile and exposes the Stage 0 or preflight failure as one output', () => {
+  const ci = ciUnreal();
+  assert.ok(idx(ci, 'run-preflight.ps1') < idx(ci, 'scripts/unreal/build.ps1'));
+  assert.match(ci, /infra: \$\{\{ steps\.stage0\.outputs\.infra \|\| steps\.infra\.outputs\.infra \}\}/);
 });
 
 test('the release job runs the preflight before packaging', () => {
-  const wf = read('.github/workflows/release.yml');
-  assert.ok(idx(wf, 'scripts/setup/preflight.ps1') < idx(wf, 'scripts/unreal/package.ps1'));
+  const wf = releasePackage();
+  assert.ok(idx(wf, 'run-preflight.ps1') < idx(wf, 'scripts/unreal/package.ps1'));
 });
 
 test('CI does not send build.failed when the runner failed its preflight', () => {
   const wf = read('.github/workflows/factory-ci.yml');
-  assert.match(wf, /needs\.unreal\.outputs\.infra|outputs\.infra/);
-  assert.ok(/infra/.test(wf.slice(idx(wf, 'report-failure'))), 'report-failure must consult the infra output');
+  assert.match(wf, /needs\.unreal\.outputs\.infra != 'true'/);
 });
 
-test('preflight.ps1 is read-only: it never starts, stops or deletes anything but its own probe file', () => {
-  const ps = read('scripts/setup/preflight.ps1').split('\n').filter((l) => !l.trim().startsWith('#')).join('\n');
-  for (const bad of [/Start-Process/i, /Stop-Process/i, /\bkill\b/i, /git\s+(clean|reset|checkout|gc)\b/i, /ensure-mcp\.ps1\s+(?!-Probe)/i, /UnrealEditor(-Cmd)?\.exe['"]?\s*(-|\|)/]) {
+test('the editor we started is stopped only after Mark start, so a job that failed earlier never stops one', () => {
+  const win = agentWindows();
+  const stop = win.slice(idx(win, 'Stop the editor we started'), idx(win, 'Collect binary assets for Lore'));
+  assert.match(stop, /steps\.start\.outcome == 'success'/);
+});
+
+test('preflight.ps1 is read-only: it never starts, stops, kills or deletes anything', () => {
+  const ps = code(read('scripts/setup/preflight.ps1'));
+  for (const bad of [
+    /Start-Process/i,
+    /Stop-Process/i,
+    /\bkill\b/i,
+    /\.Kill\(/,
+    /git\s+(clean|reset|checkout|gc)\b/i,
+    /ensure-mcp\.ps1\s+(?!-Probe)/i,
+    /&\s*["']?[^\n]*UnrealEditor(-Cmd)?\.exe/i,
+  ]) {
     assert.doesNotMatch(ps, bad);
   }
   assert.match(ps, /exit 2/);
   assert.match(ps, /REASON:/);
 });
 
-test('the infra CLI exits 2 and writes infra.json for a failed preflight, and 0 with no file when healthy', () => {
+test('only the run-preflight wrapper stops a process, and only at its hang limit', () => {
+  const wrapper = code(read('scripts/setup/run-preflight.ps1'));
+  assert.match(wrapper, /\.Kill\(\$true\)/);
+  assert.match(wrapper, /WaitForExit\(\$HangSeconds \* 1000\)/);
+  assert.match(wrapper, /\[int\]\$HangSeconds = 60/);
+});
+
+test('clean-workspace.ps1 uses git clean -ffdx with the Lore binary excludes and refuses Lore and non-_work deletes', () => {
+  const cw = code(read('scripts/setup/clean-workspace.ps1'));
+  assert.match(cw, /git -C \$root clean -ffdx -e '\*\.uasset' -e '\*\.umap'/);
+  assert.doesNotMatch(cw, /clean -ffd\b(?!x)/);
+  assert.match(cw, /\.lore/);
+  assert.match(cw, /SKID_LORE_WORKSPACE/);
+  assert.match(cw, /'_work'/);
+  assert.match(cw, /\[switch\]\$Delete/);
+});
+
+test('clean-workspace.ps1 does nothing when the preflight text shows no corrupt workspace or git check', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clean-ws-'));
+  const text = join(dir, 'pre.txt');
+  writeFileSync(text, 'CHECK disk fail 1 GB free\nREASON: disk failed: 1 GB free\n');
+  const script = new URL('../scripts/setup/clean-workspace.ps1', import.meta.url).pathname;
+  const pwsh = spawnSync('pwsh', ['-NoProfile', '-File', script, '-WorkRoot', dir, '-PreflightText', text], { encoding: 'utf8' });
+  if (pwsh.error) return; // pwsh is not on this machine; the static checks above still hold.
+  assert.equal(pwsh.status, 0);
+  assert.match(pwsh.stdout, /nothing to clean/);
+});
+
+test('the infra CLI exits 2 and writes infra.json for a failed preflight, and writes runner.json when healthy', () => {
   const dir = mkdtempSync(join(tmpdir(), 'infra-cli-'));
   const bad = join(dir, 'bad.txt');
   writeFileSync(bad, 'CHECK workspace ok\nCHECK git fail fatal: not a git repository\n{"ok":false}\nREASON: git\n');
@@ -59,7 +141,25 @@ test('the infra CLI exits 2 and writes infra.json for a failed preflight, and 0 
   const info = JSON.parse(readFileSync(join(dir, 'o1', 'infra.json'), 'utf8'));
   assert.equal(info.class, 'workspace_corrupt');
   assert.equal(info.check, 'git');
-  const r2 = spawnSync('node', [cli, 'infra', '--text', good, '--out', join(dir, 'o2')], { encoding: 'utf8' });
+  const r2 = spawnSync('node', [cli, 'infra', '--text', good, '--out', join(dir, 'o2'), '--runner', 'editor-5', '--attempt', '2'], { encoding: 'utf8' });
   assert.equal(r2.status, 0);
   assert.throws(() => readFileSync(join(dir, 'o2', 'infra.json')));
+  const stamp = JSON.parse(readFileSync(join(dir, 'o2', 'runner.json'), 'utf8'));
+  assert.equal(stamp.ok, true);
+  assert.equal(stamp.runner, 'editor-5');
+  assert.equal(stamp.infra_attempt, 2);
+});
+
+test('the timing constants in config.mjs match the workflows and the preflight scripts', () => {
+  const win = agentWindows();
+  const ci = ciUnreal();
+  assert.equal(DISK_FLOOR_WORKSPACE_GB, 40);
+  assert.equal(PROBE_TIMEOUT_S, 5);
+  assert.equal(PREFLIGHT_BUDGET_S, 30);
+  assert.equal(PREFLIGHT_KILL_S, 60);
+  assert.match(win, /\$floorGb = 40/);
+  assert.match(ci, /\$floorGb = 40/);
+  assert.match(read('scripts/setup/preflight.ps1'), /\$BudgetSeconds = 30/);
+  assert.match(read('scripts/setup/run-preflight.ps1'), /\[int\]\$HangSeconds = 60/);
+  assert.match(read('scripts/setup/preflight.ps1'), /\[int\]\$DiskFloorGb = 40/);
 });

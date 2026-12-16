@@ -39,10 +39,14 @@ export function runEntry(t) {
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
   if (t.republished_from != null) entry.republished_from = t.republished_from;
+  // A self-hosted run carries its runner whether it passed or failed (runnerStamp); a failed one also carries infra.
+  const runner = t.infra?.runner ?? t.runner ?? null;
   if (t.infra != null) {
     entry.infra = { class: t.infra.class ?? null, check: t.infra.check ?? null, recovery: t.infra.recovery ?? null, infra_attempt: t.infra.infra_attempt ?? null };
-    entry.runner = t.infra.runner ?? null;
-    entry.slot = t.infra.slot ?? null;
+  }
+  if (runner != null) {
+    entry.runner = runner;
+    entry.slot = t.infra?.slot ?? t.slot ?? null;
   }
   return entry;
 }
