@@ -9,7 +9,7 @@ namespace
 {
 	/** Placeholder yaw for the service-lane cut, relative to the marker. The authored marker transform sets the real heading. */
 	constexpr float ServiceLaneChevronYawDeg = 35.f;
-	const double TwoPi = 6.283185307179586;
+	const double GateMarkerTwoPi = 6.283185307179586;
 }
 
 ASkidGateMarker::ASkidGateMarker()
@@ -62,17 +62,17 @@ float ASkidGateMarker::PulseIntensity(double Seconds, double PeriodSeconds)
 		return 1.f;
 	}
 	const double Phase = FMath::Fmod(Seconds, PeriodSeconds) / PeriodSeconds;
-	return static_cast<float>(0.5 + 0.5 * FMath::Sin(TwoPi * Phase));
+	return static_cast<float>(0.5 + 0.5 * FMath::Sin(GateMarkerTwoPi * Phase));
 }
 
 float ASkidGateMarker::ChevronYawFor(ESkidCourseBranch Branch)
 {
 	switch (Branch)
 	{
-	case ESkidCourseBranch::MainChannel:
-		return 0.f;
-	case ESkidCourseBranch::ServiceLane:
-		return ServiceLaneChevronYawDeg;
+		case ESkidCourseBranch::MainChannel:
+			return 0.f;
+		case ESkidCourseBranch::ServiceLane:
+			return ServiceLaneChevronYawDeg;
 	}
 	return 0.f;
 }
