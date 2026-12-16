@@ -23,7 +23,7 @@
 
 namespace SkidCaptureTests
 {
-	const TCHAR* TestMapPath = TEXT("/Game/Maps/Course/L_Harborline_Course");
+	const TCHAR* TestMapPath = TEXT("/Game/Maps/L_Harborline_Course");
 
 	/** A JSON array of Count copies of Item. */
 	FString JsonList(int32 Count, const FString& Item)
