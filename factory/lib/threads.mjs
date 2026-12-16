@@ -207,13 +207,14 @@ export function reopenedFrom(threads, agent, c) {
  * What one apply run did to the PR's threads, from the snapshot before and after: factory threads opened,
  * and factory threads resolved. Human threads are not the factory's to count.
  */
-export function threadEvents(before, after, { round = 0 } = {}) {
+export function threadEvents(before, after, { round = 0, mode = null } = {}) {
   const was = new Map(before.map((t) => [t.id, t]));
   const events = [];
   for (const t of after) {
     if (!t.factory) continue;
     const prev = was.get(t.id);
-    if (!prev) events.push({ type: 'opened', id: t.id, agent: ownerOf(t), round, reopened: t.reopened, blocking: t.blocking });
+    // The path and fingerprint say which finding this is across rounds; the mode says which kind of review opened it (#122).
+    if (!prev) events.push({ type: 'opened', id: t.id, agent: ownerOf(t), round, reopened: t.reopened, blocking: t.blocking, path: t.path ?? null, fingerprint: t.fingerprint ?? null, mode });
     else if (!prev.resolved && t.resolved) events.push({ type: 'resolved', id: t.id, round, agent: ownerOf(t) });
   }
   return events;

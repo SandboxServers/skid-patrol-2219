@@ -46,6 +46,7 @@ import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { gatherMergeOnly, ORIGINALITY_TOUCHED } from './lib/merge-only-gh.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect } from './lib/scorecard-gh.mjs';
+import { REVIEW_MODES } from './lib/scorecard.mjs';
 import { queuedFor, droppedFields, appliedFields, modulesOf, finishedUnattended } from './lib/recording.mjs';
 import { loadPath, readLoad, reportOutputs, writeReportFiles, ignoredIn, appendSummary } from './lib/report-files.mjs';
 import { finalizeRun } from './lib/finalize.mjs';
@@ -94,7 +95,7 @@ export function dispatchPrNumber(event, payload) {
     return s?.type === 'pr' && Number.isInteger(s.number) ? s.number : undefined;
   }
   const pr = payload.client_payload?.pr;
-  return event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
+  return event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(pr) ? pr : undefined;
 }
 
 /**
@@ -274,7 +275,7 @@ async function cmdRoute(a) {
   // Dispatches that wake an agent on a PR are checked against the live PR (fork, open, halted, head).
   const livePr = event === 'repository_dispatch' && payload.action === 'factory.reconcile' ? dispatchPrNumber(event, payload)
     : event === 'repository_dispatch' && payload.action === 'infra.retry' ? infraRetryPr(payload.client_payload)
-    : event === 'repository_dispatch' && ['review.changes', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
+    : event === 'repository_dispatch' && ['review.changes', 'review.rerun', 'build.failed', 'verify.requested', 'dependency.cleared', 'unreal.reported'].includes(payload.action) && Number.isInteger(payload.client_payload?.pr) ? payload.client_payload.pr : undefined;
   const pr = gh && livePr !== undefined ? await prInfo(gh, livePr) : undefined;
   // A repair that wakes an implementer on an issue is checked against the live issue before it wakes anyone.
   const liveIssue = event === 'repository_dispatch' && payload.action === 'factory.reconcile' && payload.client_payload?.subject?.type === 'issue'
@@ -769,7 +770,9 @@ export async function cmdRun(a, { gh: given } = {}) {
   if (agent === 'code-reviewer' && gh && w.subject?.type === 'pr') {
     const incrementalOn = a.incremental === undefined ? INCREMENTAL_REVIEW_ENABLED : (a.incremental === true || a.incremental === 'true');
     try {
-      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn });
+      // A review.rerun dispatch (needs_full_review, #122) asks for the full review of this head; its reason goes in run.json.
+      const requested = w.data?.full_review === true ? { trigger: 'reviewer-request', detail: String(w.data.reason ?? 'the reviewer asked for a full review').slice(0, 300) } : null;
+      const plan = await reviewRoundPlan({ gh, pr: w.subject.number, head: w.subject.headSha ?? null, pins: pinsRecord(contract), enabled: incrementalOn, requested });
       incremental = plan.incremental;
       roundFields = plan.review;
     } catch (e) {
@@ -993,6 +996,22 @@ function mergeRunJson(outDir, fields) {
 }
 
 /**
+ * The scope of this round's review as the run wrote it (#122 part 2b): an incremental round may close only the threads
+ * on the files it was given. A full round, or a run with no run.json, has no scope and closes as before.
+ */
+export function reviewScope(outDir) {
+  const run = readIfExists(join(outDir, 'run.json')) ?? {};
+  if (run.review_mode !== 'incremental') return undefined;
+  return { mode: 'incremental', changed: Array.isArray(run.review_changed) ? run.review_changed : [] };
+}
+
+/** The review mode this run recorded in run.json ('full' or 'incremental'), or null when it recorded none. */
+export function runReviewMode(outDir) {
+  const mode = (readIfExists(join(outDir, 'run.json')) ?? {}).review_mode;
+  return REVIEW_MODES.includes(mode) ? mode : null;
+}
+
+/**
  * The round record a full code-reviewer review leaves on its PR (#122). An incremental round does not rewrite it: the
  * record stays the last full review's. Returns no effects for other agents, other subjects and an incremental round.
  */
@@ -1143,7 +1162,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   const openDocsPr = agent === 'docs-keeper' ? await openDocsPrNumber(gh) : undefined;
   // A build doctor's awaiting record edits the PR's dependency comment in place: its current state is read here.
   const dependency = agent === 'build-doctor' && gh && w.subject?.number ? (await prDependencyContext(gh, w.subject.number)).dependency : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency });
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, review: reviewScope(outDir) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);
@@ -1154,7 +1173,7 @@ export async function cmdApply(a, { gh: given } = {}) {
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}${recorded ? '; round record written' : ''}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
-  const events = after ? threadEvents(threads, after, { round: ctxBase.round }) : [];
+  const events = after ? threadEvents(threads, after, { round: ctxBase.round, mode: runReviewMode(outDir) }) : [];
   await scorecard(gh, w.subject, outDir, events);
   // Once everything else is green on this commit, verify captures it (and the ready ping waits for verify).
   if (VERIFY_ENABLED && w.subject?.type === 'pr' && VERIFY_TRIGGERS.has(agent)) await requestVerify(gh, w);
