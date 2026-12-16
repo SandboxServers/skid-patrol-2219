@@ -327,6 +327,7 @@ export function route(event, payload, ctx = {}) {
   }
 
   // The weekly sweep, or a person starting one by hand: the nit-sweeper works the bulk-fix checklist.
+  if (event === 'workflow_dispatch' && payload?.inputs?.republish_run) return { wake: [], ignore: 'republish is handled by the republish job' };
   if (event === 'schedule' || event === 'workflow_dispatch') return routeNits(ctx);
 
   return { wake: [], ignore: `event ${event} is not routed` };
