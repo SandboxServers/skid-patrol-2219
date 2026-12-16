@@ -1,12 +1,15 @@
 // Skid Patrol 2219
 
 #include "Misc/AutomationTest.h"
+#include "EngineUtils.h"
+#include "Engine/DataTable.h"
 #include "InputCoreTypes.h"
 #include "SkidCombatComponent.h"
 #include "SkidCourier.h"
 #include "SkidCourierRoute.h"
 #include "SkidFixedStepClock.h"
 #include "SkidGameTestWorld.h"
+#include "SkidGateMarker.h"
 #include "SkidHoverMovementComponent.h"
 #include "SkidHullComponent.h"
 #include "SkidInterceptObjective.h"
@@ -16,11 +19,15 @@
 #include "SkidPatrolGameMode.h"
 #include "SkidPatrolPlayerController.h"
 #include "SkidPawn.h"
+#include "SkidPracticeDrone.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
 namespace SkidInterceptRunTestSupport
 {
+	/** The PlayerStart the practice-course helper spawns, in centimetres. The synthetic course starts 80 m ahead of it. */
+	const FVector2D PlayerStartCm(-8000.f, 0.f);
+
 	/** Keeps a test route alive for one test: the route roots itself, and this drops the root on exit. */
 	struct FRouteHandle
 	{
@@ -39,7 +46,7 @@ namespace SkidInterceptRunTestSupport
 	ASkidPatrolGameMode* StartPracticeCourse(FSkidGameWorld& W)
 	{
 		W.SpawnFloor();
-		W.SpawnPlayerStart(FVector(-8000.f, 0.f, 0.f));
+		W.SpawnPlayerStart(FVector(PlayerStartCm.X, PlayerStartCm.Y, 0.f));
 		if (!W.Start())
 		{
 			return nullptr;
@@ -78,6 +85,176 @@ namespace SkidInterceptRunTestSupport
 		{
 			Courier->ReceiveShot(8.f, FVector2D(1.f, 0.f));
 		}
+	}
+
+	/**
+	 * Raises the events of a mask the way the world does: the hull's destruction, the courier's gate crossing and its
+	 * stop, each from its own native event. Bit values follow ESkidInterceptEvent: destroyed 1, gate 2, stop 4.
+	 */
+	void RaiseEvents(USkidInterceptRun* Run, ASkidPawn* Skid, uint8 Mask)
+	{
+		if (Mask & 1)
+		{
+			Skid->GetHull()->OnHullDestroyedNative.Broadcast();
+		}
+		if (Mask & 2)
+		{
+			Run->GetCourier()->OnGateCrossedNative.Broadcast();
+		}
+		if (Mask & 4)
+		{
+			Run->GetCourier()->OnCourierStoppedNative.Broadcast();
+		}
+	}
+
+	/** The priority the brief pins: destroyed beats gate, gate beats stop. */
+	ESkidInterceptState ExpectedState(uint8 Mask)
+	{
+		if (Mask & 1)
+		{
+			return ESkidInterceptState::FailedDestroyed;
+		}
+		if (Mask & 2)
+		{
+			return ESkidInterceptState::FailedEscaped;
+		}
+		return ESkidInterceptState::Won;
+	}
+
+	/** Actors a run owns or leaves behind. A retry must leave these exactly as the first run had them. */
+	struct FActorCounts
+	{
+		int32 Couriers = 0;
+		int32 Skids = 0;
+		int32 Markers = 0;
+		int32 PracticeDrones = 0;
+
+		bool operator==(const FActorCounts& Other) const
+		{
+			return Couriers == Other.Couriers && Skids == Other.Skids && Markers == Other.Markers && PracticeDrones == Other.PracticeDrones;
+		}
+	};
+
+	FActorCounts CountActors(UWorld* World)
+	{
+		FActorCounts Counts;
+		for (TActorIterator<ASkidCourier> It(World); It; ++It)
+		{
+			++Counts.Couriers;
+		}
+		for (TActorIterator<ASkidPawn> It(World); It; ++It)
+		{
+			++Counts.Skids;
+		}
+		for (TActorIterator<ASkidGateMarker> It(World); It; ++It)
+		{
+			++Counts.Markers;
+		}
+		for (TActorIterator<ASkidPracticeDrone> It(World); It; ++It)
+		{
+			++Counts.PracticeDrones;
+		}
+		return Counts;
+	}
+
+	/** The run's objective and score state, as the results screen reads them. */
+	struct FRunState
+	{
+		ESkidInterceptState State = ESkidInterceptState::Running;
+		double Seconds = 0.0;
+		int64 Steps = 0;
+		int32 ObjectivesComplete = 0;
+		bool bPrimaryComplete = false;
+		float HullLost = 0.f;
+		float ResultSeconds = 0.f;
+	};
+
+	FRunState ReadRunState(const USkidInterceptRun* Run)
+	{
+		FRunState State;
+		State.State = Run->GetState();
+		State.Seconds = Run->GetSimSeconds();
+		State.Steps = Run->GetLocalStep();
+		State.ObjectivesComplete = Run->GetResult().ObjectivesComplete;
+		State.bPrimaryComplete = Run->GetResult().bPrimaryComplete;
+		State.HullLost = Run->GetResult().HullLost;
+		State.ResultSeconds = Run->GetResult().Seconds;
+		return State;
+	}
+
+	/**
+	 * Places a point and a heading on a polyline, at an arc length from its start. Past the last point the lane has
+	 * rejoined the courier line, so the position runs straight on along +X from there.
+	 */
+	void PoseOnLane(const TArray<FVector2D>& Path, double ArcCm, FVector2D& OutXY, float& OutYawDeg)
+	{
+		OutYawDeg = 0.f;
+		if (Path.IsEmpty())
+		{
+			OutXY = FVector2D::ZeroVector;
+			return;
+		}
+		double Remaining = FMath::Max(0.0, ArcCm);
+		for (int32 Index = 0; Index + 1 < Path.Num(); ++Index)
+		{
+			const FVector2D From = Path[Index];
+			const FVector2D To = Path[Index + 1];
+			const double Length = FVector2D::Distance(From, To);
+			if (Length > 0.0 && Remaining <= Length)
+			{
+				const FVector2D Dir = (To - From) / Length;
+				OutXY = From + Dir * Remaining;
+				OutYawDeg = FMath::RadiansToDegrees(FMath::Atan2(Dir.Y, Dir.X));
+				return;
+			}
+			Remaining -= Length;
+		}
+		OutXY = FVector2D(Path.Last().X + Remaining, Path.Last().Y);
+	}
+
+	/**
+	 * A scripted clean run on the service lane, in Classic (heading) aim. Each frame the skid is put on the service-lane
+	 * path 40 m behind the courier, on the lane's own geometry so it classifies as the service lane, and turned to face the
+	 * courier. Fire is held through the key while the courier is on the final straight: the controller sets the combat
+	 * trigger from input every tick, so a direct SetFireHeld would be overwritten. One frame is 1/60 s (two fixed steps).
+	 * Returns true once the run has ended within MaxFrames.
+	 */
+	bool DriveServiceLaneRun(FSkidGameWorld& W, USkidInterceptRun* Run, ASkidPawn* Skid, const USkidCourierRoute& Route, int32 MaxFrames)
+	{
+		constexpr double FollowLagCm = 4000.0;
+		constexpr float FrameSeconds = 1.f / 60.f;
+		bool bFireKeyDown = false;
+		for (int32 Frame = 0; Frame < MaxFrames && Run->GetState() == ESkidInterceptState::Running; ++Frame)
+		{
+			ASkidCourier* Courier = Run->GetCourier();
+			if (!Courier)
+			{
+				return false;
+			}
+			// The lane path starts StartLeadCm behind the courier's own path start, so the skid's lane arc is the courier's
+			// distance plus that lead, less the follow lag.
+			FVector2D Pos;
+			float LaneYawDeg = 0.f;
+			PoseOnLane(Route.ServiceLanePlayerPathCm, Courier->GetDistanceCm() + Route.StartLeadCm - FollowLagCm, Pos, LaneYawDeg);
+			const FVector2D CourierXY = Courier->GetShotTargetPositionCm();
+			const FVector2D ToCourier = CourierXY - Pos;
+			const float FacingDeg = FMath::RadiansToDegrees(FMath::Atan2(ToCourier.Y, ToCourier.X));
+			const double HoverZ = Skid->GetActorLocation().Z;
+			// A pose reset clears the trigger and latch; the key state then re-arms fire on this frame's input.
+			Skid->ResetToTransform(FTransform(FRotator(0.f, FacingDeg, 0.f), FVector(Pos.X, Pos.Y, HoverZ)));
+			const bool bWantFire = Courier->IsOnFinalStraight() && !Courier->IsHalted();
+			if (bWantFire != bFireKeyDown)
+			{
+				W.SetKey(EKeys::SpaceBar, bWantFire);
+				bFireKeyDown = bWantFire;
+			}
+			W.Tick(1, FrameSeconds);
+		}
+		if (bFireKeyDown)
+		{
+			W.SetKey(EKeys::SpaceBar, false);
+		}
+		return Run->GetState() != ESkidInterceptState::Running;
 	}
 }
 
@@ -278,10 +455,229 @@ bool FSkidInterceptRunRetryLockout::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunTwentyRestarts, "SkidPatrol.Game.InterceptRun.TwentyRestarts", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
-bool FSkidInterceptRunTwentyRestarts::RunTest(const FString& Parameters)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunSingleTerminalTransition, "SkidPatrol.Game.InterceptRun.SingleTerminalTransition", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunSingleTerminalTransition::RunTest(const FString& Parameters)
 {
 	using namespace SkidInterceptRunTestSupport;
+	// Every non-empty subset of the three events, at each frame rate. Each case is a fresh world, so the cases are independent.
+	const int32 FrameRates[] = {30, 60, 120, 144};
+	for (uint8 Mask = 1; Mask <= 7; ++Mask)
+	{
+		for (const int32 Rate : FrameRates)
+		{
+			FSkidGameWorld W;
+			ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+			FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+			USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+			ASkidPawn* Skid = PossessedSkid(W);
+			const FString Case = FString::Printf(TEXT("mask %d at %d FPS"), Mask, Rate);
+			if (!TestNotNull(*(Case + TEXT(": run starts")), Run) || !TestNotNull(*(Case + TEXT(": skid possessed")), Skid))
+			{
+				return false;
+			}
+
+			// The events land between frames and settle on the next fixed step, as they do in play.
+			RaiseEvents(Run, Skid, Mask);
+			W.Tick(FMath::Max(1, Rate / 4), 1.f / Rate);
+
+			TestTrue(*(Case + TEXT(": reaches a terminal state")), Run->GetObjective()->IsTerminal());
+			TestTrue(*(Case + TEXT(": priority is destroyed, then gate, then stop")), Run->GetState() == ExpectedState(Mask));
+			TestEqual(*(Case + TEXT(": one completion broadcast")), Run->GetObjective()->GetCompletionBroadcastCount(), 1);
+			TestEqual(*(Case + TEXT(": one result computed")), Run->GetObjective()->GetResultComputeCount(), 1);
+			const ESkidInterceptState Terminal = Run->GetState();
+
+			// An event after the terminal state changes nothing, at this frame rate as well.
+			RaiseEvents(Run, Skid, 7);
+			W.Tick(FMath::Max(1, Rate / 4), 1.f / Rate);
+			TestTrue(*(Case + TEXT(": a later event leaves the state alone")), Run->GetState() == Terminal);
+			TestEqual(*(Case + TEXT(": still one completion after a later event")), Run->GetObjective()->GetCompletionBroadcastCount(), 1);
+			TestEqual(*(Case + TEXT(": still one result after a later event")), Run->GetObjective()->GetResultComputeCount(), 1);
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunTerminalSideEffects, "SkidPatrol.Game.InterceptRun.TerminalSideEffects", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunTerminalSideEffects::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	ASkidPawn* Skid = PossessedSkid(W);
+	if (!TestNotNull(TEXT("run starts"), Run) || !TestNotNull(TEXT("skid possessed"), Skid))
+	{
+		return false;
+	}
+
+	StopCourier(Run);
+	W.Tick(2);
+	TestTrue(TEXT("the run is won"), Run->GetState() == ESkidInterceptState::Won);
+	TestTrue(TEXT("the courier halts"), Run->GetCourier()->IsHalted());
+	TestTrue(TEXT("the hull goes invulnerable"), Skid->GetHull()->bInvulnerable);
+	TestTrue(TEXT("gameplay input locks"), W.Controller->IsGameplayInputLocked());
+
+	// Damage after the end does nothing to the hull.
+	const float ArmourLostBefore = Skid->GetHull()->GetArmourLostFraction();
+	Skid->GetHull()->ApplyDamage(90.f);
+	TestTrue(TEXT("damage after the end leaves the armour alone"), FMath::IsNearlyEqual(Skid->GetHull()->GetArmourLostFraction(), ArmourLostBefore));
+
+	// Reset is still allowed: after the lockout, R restarts the run.
+	W.Tick(40);
+	W.SetKey(EKeys::R, true);
+	W.Tick(2);
+	W.SetKey(EKeys::R, false);
+	W.Tick(2);
+	TestEqual(TEXT("R still restarts after a win"), Run->GetRestartCount(), 1);
+	TestFalse(TEXT("input unlocks on the restart"), W.Controller->IsGameplayInputLocked());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunFreshState, "SkidPatrol.Game.InterceptRun.FreshState", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunFreshState::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	ASkidPawn* Skid = PossessedSkid(W);
+	if (!TestNotNull(TEXT("run starts"), Run) || !TestNotNull(TEXT("skid possessed"), Skid))
+	{
+		return false;
+	}
+	USkidCombatComponent* Combat = Skid->FindComponentByClass<USkidCombatComponent>();
+	if (!TestNotNull(TEXT("combat rig present"), Combat))
+	{
+		return false;
+	}
+
+	// Put the run into a dirty state: the skid off its start and hurt, the gun warm, the courier moved, and a loss on the screen.
+	Skid->ResetToTransform(FTransform(FRotator::ZeroRotator, FVector(-2000.f, 3000.f, Skid->GetActorLocation().Z)));
+	Skid->GetHull()->ApplyDamage(130.f);
+	W.SetKey(EKeys::SpaceBar, true);
+	W.Tick(10);
+	W.SetKey(EKeys::SpaceBar, false);
+	TestTrue(TEXT("the gun is warm before the retry"), Combat->GetHeat().Heat > 0.f || Combat->GetHeat().bOverheated);
+	Run->StepForTest(static_cast<float>(FSkidFixedStepClock::StepSeconds));
+	const FSkidInterceptObjective* OldObjective = Run->GetObjective();
+	DestroySkid(W);
+	W.Tick(2);
+	TestTrue(TEXT("the wreck ends the run"), Run->GetState() == ESkidInterceptState::FailedDestroyed);
+
+	W.Tick(40);
+	Run->RequestRestart(true);
+	TestEqual(TEXT("the retry ran"), Run->GetRestartCount(), 1);
+
+	// The skid is back at the PlayerStart, with the spec's shield and armour and a clear gun.
+	const FVector Location = Skid->GetActorLocation();
+	TestTrue(TEXT("the skid is at the PlayerStart"), FVector2D::Distance(FVector2D(Location.X, Location.Y), PlayerStartCm) < 1.f);
+	TestTrue(TEXT("full shield"), FMath::IsNearlyEqual(Skid->GetHull()->GetState().Shield, Skid->GetHull()->Spec.MaxShield));
+	TestTrue(TEXT("full armour"), FMath::IsNearlyEqual(Skid->GetHull()->GetState().Armour, Skid->GetHull()->Spec.MaxArmour));
+	TestTrue(TEXT("no armour lost"), FMath::IsNearlyEqual(Skid->GetHull()->GetArmourLostFraction(), 0.f));
+	TestTrue(TEXT("heat is clear"), FMath::IsNearlyZero(Combat->GetHeat().Heat) && !Combat->GetHeat().bOverheated);
+	TestFalse(TEXT("the hull is no longer invulnerable"), Skid->GetHull()->bInvulnerable);
+
+	// The courier is back at its start, with full health and not halted or stopped.
+	ASkidCourier* Courier = Run->GetCourier();
+	TestTrue(TEXT("the courier is at its start"), Courier->GetDistanceCm() == 0.f && Courier->GetShotTargetPositionCm().Equals(FVector2D(0.f, 0.f)));
+	TestTrue(TEXT("the courier is at full health"), FMath::IsNearlyEqual(Courier->GetModel().Damage.Shield, Courier->GetModel().Spec.MaxShield) && FMath::IsNearlyEqual(Courier->GetModel().Damage.Armour, Courier->GetModel().Spec.MaxArmour));
+	TestFalse(TEXT("the courier is not halted"), Courier->IsHalted());
+	TestFalse(TEXT("the courier is not stopped"), Courier->IsStopped());
+
+	// A new objective instance, running, with zero time, steps and score.
+	TestTrue(TEXT("a new objective instance"), Run->GetObjective() != OldObjective);
+	TestTrue(TEXT("the new objective is running"), Run->GetState() == ESkidInterceptState::Running);
+	TestTrue(TEXT("zero time"), Run->GetSimSeconds() == 0.0);
+	TestTrue(TEXT("zero steps"), Run->GetLocalStep() == 0);
+	TestEqual(TEXT("zero objectives complete"), Run->GetResult().ObjectivesComplete, 0);
+	TestFalse(TEXT("no primary completion"), Run->GetResult().bPrimaryComplete);
+	TestTrue(TEXT("zero seconds on the result"), Run->GetResult().Seconds == 0.f);
+
+	TestFalse(TEXT("input is unlocked"), W.Controller->IsGameplayInputLocked());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunCourierStartsClear, "SkidPatrol.Game.InterceptRun.CourierStartsClear", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunCourierStartsClear::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	ASkidPawn* Skid = PossessedSkid(W);
+	if (!TestNotNull(TEXT("run starts"), Run) || !TestNotNull(TEXT("skid possessed"), Skid))
+	{
+		return false;
+	}
+
+	const FVector SkidLocation = Skid->GetActorLocation();
+	const float Gap = FVector2D::Distance(FVector2D(SkidLocation.X, SkidLocation.Y), Run->GetCourier()->GetShotTargetPositionCm());
+	TestTrue(TEXT("the courier starts 80 m ahead of the skid"), FMath::IsNearlyEqual(Gap, 8000.f, 5.f));
+	TestTrue(TEXT("the courier starts outside the 60 m range"), Gap > 6000.f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunServiceLaneWins, "SkidPatrol.Game.InterceptRun.ServiceLaneWins", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunServiceLaneWins::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	ASkidPawn* Skid = PossessedSkid(W);
+	if (!TestNotNull(TEXT("run starts"), Run) || !TestNotNull(TEXT("skid possessed"), Skid))
+	{
+		return false;
+	}
+	USkidCombatComponent* Combat = Skid->FindComponentByClass<USkidCombatComponent>();
+	if (!TestNotNull(TEXT("combat rig present"), Combat))
+	{
+		return false;
+	}
+
+	// The stop lands about 50 s in, on the final straight. The loop caps at 70 s, past the 65 s gate, so an escape would
+	// also end it; the loop stops as soon as the run ends either way.
+	W.Controller->SetControlScheme(ESkidControlScheme::Classic);
+	const bool bEnded = DriveServiceLaneRun(W, Run, Skid, *Handle.Route, 70 * 60);
+	TestTrue(TEXT("the scripted service-lane run ends"), bEnded);
+	TestTrue(TEXT("the service-lane shots were not blocked by the lane rule"), Combat->GetShotBlockedCount() == 0);
+	TestTrue(TEXT("twenty hits were needed and landed"), Combat->GetShotCount() >= 20);
+	TestTrue(TEXT("the scripted service-lane run is won"), Run->GetState() == ESkidInterceptState::Won);
+	TestTrue(TEXT("the courier is stopped, not through the gate"), Run->GetCourier() && Run->GetCourier()->IsStopped());
+	if (Run->GetObjective())
+	{
+		const double Terminal = Run->GetObjective()->GetTerminalSeconds();
+		TestTrue(TEXT("the stop comes after the final straight opens at 47.5 s"), Terminal > 47.5);
+		TestTrue(TEXT("the stop comes before the gate at about 65 s"), Terminal < 65.0);
+	}
+	TestTrue(TEXT("the lane-gated shots from the service lane stopped the courier"), Run->GetCourier()->GetModel().IsDestroyed());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunNoStoryLoaded, "SkidPatrol.Game.InterceptRun.NoStoryLoaded", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunNoStoryLoaded::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	// The run plays start to finish without loading any story table. Story tables loaded by other tests in this process
+	// do not count: the check is that this run adds none.
+	auto CountStoryTables = []()
+	{
+		int32 Count = 0;
+		for (TObjectIterator<UDataTable> It; It; ++It)
+		{
+			if (It->GetPathName().Contains(TEXT("/Story/")))
+			{
+				++Count;
+			}
+		}
+		return Count;
+	};
+	const int32 StoryTablesBefore = CountStoryTables();
+
 	FSkidGameWorld W;
 	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
 	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
@@ -290,27 +686,107 @@ bool FSkidInterceptRunTwentyRestarts::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+	StopCourier(Run);
+	W.Tick(2);
+	TestTrue(TEXT("the run completes with no story data"), Run->GetState() == ESkidInterceptState::Won);
+	TestEqual(TEXT("the run loads no story tables"), CountStoryTables(), StoryTablesBefore);
+	return true;
+}
 
-	// Each cycle wrecks the skid, steps once, waits out the lockout and retries. Every restart must come back clean.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSkidInterceptRunTwentyRestarts, "SkidPatrol.Game.InterceptRun.TwentyRestarts", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FSkidInterceptRunTwentyRestarts::RunTest(const FString& Parameters)
+{
+	using namespace SkidInterceptRunTestSupport;
+	FSkidGameWorld W;
+	ASkidPatrolGameMode* Mode = StartPracticeCourse(W);
+	FRouteHandle Handle(SkidInterceptSimTestSupport::MakeSyntheticRoute());
+	// Two markers, the course's maximum: a leftover marker after a retry would show in the counts.
+	Handle.Route->MarkerTransforms = {FTransform(FVector(30000.f, 0.f, 0.f)), FTransform(FVector(130000.f, 0.f, 0.f))};
+	USkidInterceptRun* Run = StartRun(Mode, Handle.Route);
+	if (!TestNotNull(TEXT("run starts"), Run))
+	{
+		return false;
+	}
+	UWorld* World = W.World;
+
+	// The first run's counts and state are the reference every retry must match.
+	const FActorCounts FirstCounts = CountActors(World);
+	const FRunState FirstState = ReadRunState(Run);
+	TestEqual(TEXT("the first run has one courier"), FirstCounts.Couriers, 1);
+	TestEqual(TEXT("the first run has one skid"), FirstCounts.Skids, 1);
+	TestEqual(TEXT("the first run has two markers"), FirstCounts.Markers, 2);
+	TestEqual(TEXT("the first run has no practice drone"), FirstCounts.PracticeDrones, 0);
+
+	// Each cycle plays one of three outcomes in turn: a courier stop (win), a gate crossing (escape), and a wreck. Each
+	// run is stepped the same number of steps before its event, so its result is the same every time it occurs.
 	const float StepSeconds = static_cast<float>(FSkidFixedStepClock::StepSeconds);
+	constexpr int32 StepsBeforeEvent = 600;
+	ESkidInterceptState KindState[3] = {ESkidInterceptState::Won, ESkidInterceptState::FailedEscaped, ESkidInterceptState::FailedDestroyed};
+	FRunState KindFirst[3];
+	bool bKindSeen[3] = {false, false, false};
+
 	for (int32 Cycle = 0; Cycle < 20; ++Cycle)
 	{
-		DestroySkid(W);
+		const int32 Kind = Cycle % 3;
+		for (int32 Step = 0; Step < StepsBeforeEvent; ++Step)
+		{
+			Run->StepForTest(StepSeconds);
+		}
+		switch (Kind)
+		{
+			case 0:
+				StopCourier(Run);
+				break;
+			case 1:
+				Run->GetCourier()->OnGateCrossedNative.Broadcast();
+				break;
+			default:
+				DestroySkid(W);
+				break;
+		}
 		Run->StepForTest(StepSeconds);
-		if (!TestTrue(TEXT("the wreck ends the run"), Run->GetState() == ESkidInterceptState::FailedDestroyed))
+
+		const FRunState Ended = ReadRunState(Run);
+		if (!TestTrue(FString::Printf(TEXT("cycle %d ends in the expected state"), Cycle), Ended.State == KindState[Kind]))
 		{
 			return false;
 		}
+		// The same outcome gives the same result, cycle after cycle.
+		if (!bKindSeen[Kind])
+		{
+			KindFirst[Kind] = Ended;
+			bKindSeen[Kind] = true;
+		}
+		else
+		{
+			TestEqual(FString::Printf(TEXT("cycle %d matches the first %d result: objectives"), Cycle, Kind), Ended.ObjectivesComplete, KindFirst[Kind].ObjectivesComplete);
+			TestTrue(FString::Printf(TEXT("cycle %d matches the first %d result: primary"), Cycle, Kind), Ended.bPrimaryComplete == KindFirst[Kind].bPrimaryComplete);
+			TestTrue(FString::Printf(TEXT("cycle %d matches the first %d result: seconds"), Cycle, Kind), FMath::IsNearlyEqual(Ended.ResultSeconds, KindFirst[Kind].ResultSeconds, 0.001f));
+			TestTrue(FString::Printf(TEXT("cycle %d matches the first %d result: hull lost"), Cycle, Kind), FMath::IsNearlyEqual(Ended.HullLost, KindFirst[Kind].HullLost, 0.001f));
+		}
+
+		// The retry: once the results have been up, one request rebuilds the run.
 		Run->AdvanceRealSeconds(1.f);
 		Run->RequestRestart(true);
-		if (!TestEqual(TEXT("restart count follows the cycle"), Run->GetRestartCount(), Cycle + 1))
+		if (!TestEqual(FString::Printf(TEXT("cycle %d: restart count follows the cycle"), Cycle), Run->GetRestartCount(), Cycle + 1))
 		{
 			return false;
 		}
-		TestTrue(TEXT("fresh state after a restart"), Run->GetState() == ESkidInterceptState::Running);
-		TestEqual(TEXT("fresh sim clock after a restart"), Run->GetSimSeconds(), 0.0);
-		TestEqual(TEXT("fresh step count after a restart"), Run->GetLocalStep(), static_cast<int64>(0));
+
+		const FRunState Fresh = ReadRunState(Run);
+		TestTrue(FString::Printf(TEXT("cycle %d: the restarted run is running"), Cycle), Fresh.State == ESkidInterceptState::Running);
+		TestTrue(FString::Printf(TEXT("cycle %d: fresh sim clock"), Cycle), Fresh.Seconds == FirstState.Seconds);
+		TestTrue(FString::Printf(TEXT("cycle %d: fresh step count"), Cycle), Fresh.Steps == FirstState.Steps);
+		TestEqual(FString::Printf(TEXT("cycle %d: objectives match a first run"), Cycle), Fresh.ObjectivesComplete, FirstState.ObjectivesComplete);
+		TestTrue(FString::Printf(TEXT("cycle %d: result is empty as on a first run"), Cycle), Fresh.bPrimaryComplete == FirstState.bPrimaryComplete);
+		TestTrue(FString::Printf(TEXT("cycle %d: no leftover hull loss"), Cycle), FMath::IsNearlyEqual(Fresh.HullLost, FirstState.HullLost));
+
+		// Actors: the same courier, skid and markers as the first run, and no practice drone at any point.
+		const FActorCounts Counts = CountActors(World);
+		TestTrue(FString::Printf(TEXT("cycle %d: actor counts match a first run (couriers %d, skids %d, markers %d, drones %d)"), Cycle, Counts.Couriers, Counts.Skids, Counts.Markers, Counts.PracticeDrones), Counts == FirstCounts);
 	}
+
+	TestEqual(TEXT("twenty restarts were counted"), Run->GetRestartCount(), 20);
 	return true;
 }
 
