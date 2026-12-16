@@ -86,6 +86,11 @@ $lock = $null
 if ($isCheckout) {
     Write-Host 'Checkout is the Lore workspace; skipping sync and copy, verifying only.'
 } else {
+    # A runner started outside a login shell may not have the user bin folder on PATH; the CLI is installed there (docs/factory.md).
+    if (-not (Get-Command lore -ErrorAction SilentlyContinue)) {
+        $userBin = Join-Path $env:USERPROFILE 'bin'
+        if ((Test-Path -LiteralPath (Join-Path $userBin 'lore.exe')) -or (Test-Path -LiteralPath (Join-Path $userBin 'lore'))) { $env:PATH = $userBin + [IO.Path]::PathSeparator + $env:PATH }
+    }
     if (-not (Get-Command lore -ErrorAction SilentlyContinue)) { Fail "the lore CLI is not on PATH on this runner; cannot sync $Workspace to revision $target." }
     $lock = Enter-WorkspaceLock
 }
