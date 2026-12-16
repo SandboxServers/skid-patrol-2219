@@ -4,4 +4,12 @@
   "labels":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":50}},
   "duplicate_of":{"type":["integer","null"]},
   "needs_spec":{"type":"boolean"},
-  "summary":{"type":"string","maxLength":2000}}}
+  "summary":{"type":"string","maxLength":2000},
+  "escape":{"type":["object","null"],
+   "description":"Bugs only, when escape candidates were listed. Lenient on purpose: apply normalises each field, so a bad value degrades the check rather than failing this result.",
+   "properties":{
+    "pr":{"description":"The one listed candidate PR number most likely to have let the defect in, or null."},
+    "confidence":{"description":"high or low."},
+    "proposal":{"description":"One test or one playtest step that would have caught it."},
+    "miss":{"description":"coder, reviewer, both or unknown."},
+    "miss_reason":{"description":"One line."}}}}}

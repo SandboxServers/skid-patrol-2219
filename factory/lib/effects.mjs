@@ -3,6 +3,7 @@
 
 import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin, DOCS_BRANCH } from './config.mjs';
 import { failureMarker } from './fingerprint.mjs';
+import { checkEscape, renderEscapeComment } from './escape.mjs';
 import { newRecord, setDependencyEffects, whoActsFor } from './dependency.mjs';
 
 /** The Lore wait a content-builder PR starts in: named assets, and who acts (FACTORY_REVIEWERS as the fallback). */
@@ -411,6 +412,19 @@ function stopEffectsRaw(agent, stop, ctx) {
  *   `livePr` is the pull request's body as GitHub has it now and the issue it links to; apply reads it only for a fix
  *   run whose result states `closes` (#118). Absent (a dry run) means no closing line is changed.
  */
+/**
+ * The escape check for a triage result, or null when there is none: only a non-duplicate `bug` gets one (#72).
+ * `esc` is the candidates file cmdRun wrote ({candidates, searched}); absent or empty, the check says no PR owns it.
+ * Apply uses the same result for its comment and for run.json, so the two cannot disagree.
+ */
+export function escapeCheckFor(out, esc) {
+  if (out?.kind !== 'bug' || out.duplicate_of) return null;
+  const list = Array.isArray(esc?.candidates) ? esc.candidates : [];
+  const check = checkEscape(out.escape, list);
+  const candidate = check.pr === null ? null : list.find((c) => c.pr === check.pr) ?? null;
+  return { check, candidate, searched: Array.isArray(esc?.searched) ? esc.searched : [] };
+}
+
 export function planEffects(agent, out, ctx) {
   const fx = stamp(planEffectsRaw(agent, out, ctx), ctx.round);
   const n = ctx.subject?.number;
@@ -441,6 +455,9 @@ function planEffectsRaw(agent, out, ctx) {
       if (out.needs_spec) labels.push(LABELS.needsSpec);
       fx.push(...replaceKind(n, out.kind));
       fx.push({ op: 'addLabels', issue: n, labels });
+      // The escape check (#72): a bug report gets one proposal or a no-candidate note. Unsigned: it is not a hop.
+      const esc = escapeCheckFor(out, ctx.escape);
+      if (esc) fx.push({ op: 'comment', issue: n, body: renderEscapeComment({ issue: n, ...esc }) });
       break;
     }
     case 'spec-writer': {

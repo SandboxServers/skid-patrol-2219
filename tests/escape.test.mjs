@@ -7,8 +7,13 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   prNumberOf, extractPaths, attribute, candidates, missTag, parseEscapeReply, latestEscapeReply,
-  proposalProblem, checkEscape, renderEscapeComment, upsertEscape, testsNamed,
+  proposalProblem, checkEscape, renderEscapeComment, upsertEscape, testsNamed, escapeBlock, MISS_TAGS,
 } from '../factory/lib/escape.mjs';
+import { readFileSync } from 'node:fs';
+import { planEffects, escapeCheckFor } from '../factory/lib/effects.mjs';
+import { buildPrompt } from '../factory/lib/prompts.mjs';
+import { validate } from '../factory/lib/validate.mjs';
+import { runEntry, aggregate, render, renderReport } from '../factory/lib/scorecard.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const NOW = Date.parse('2026-12-10T00:00:00Z');
@@ -212,4 +217,133 @@ test('cli: escape candidates prints [] candidates for unresolved paths and rejec
   const out = JSON.parse(run('escape', 'candidates', '--paths', 'no/such/path.cpp'));
   assert.deepEqual(out, { candidates: [], searched: [] });
   assert.throws(() => execFileSync('node', [join(ROOT, 'factory/cli.mjs'), 'escape'], { cwd: ROOT, stdio: 'pipe' }));
+});
+
+// Part 2 (#72): the wiring. Triage plans the escape comment, apply writes run.json, the scorecard rolls it up.
+
+const escapeTriageSchema = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../factory/schemas/triage.json'), 'utf8'));
+const escapeCtx = { hop: 1, round: 0, subject: { type: 'issue', number: 7 }, defaultBranch: 'main' };
+const escapeCands = {
+  paths: ['Source/SkidPatrolSkid'],
+  candidates: [{ pr: 41, title: 'Tighten boost-drift grip', merged_at: '2026-11-02T10:00:00Z', paths_hit: ['Source/SkidPatrolSkid'] }],
+  searched: ['Source/SkidPatrolSkid'],
+};
+const goodEscape = { pr: 41, confidence: 'high', proposal: 'Add a Choir-free test: boost-drift at full thrust keeps grip on wet roads.', miss: 'coder', miss_reason: 'The change dropped the wet-road grip term.' };
+const triageOut = (over = {}) => ({ kind: 'bug', labels: [], duplicate_of: null, needs_spec: false, summary: 'Grip is lost.', ...over });
+const escapeComments = (fx) => fx.filter((e) => e.op === 'comment' && String(e.body).includes('## Escape check (proposal)'));
+
+test('escape: escapeBlock is pending when a PR is named and none when none is', () => {
+  const named = escapeBlock(checkEscape(goodEscape, escapeCands.candidates), escapeCands.candidates.length);
+  assert.deepEqual(named, { pr: 41, candidates: 1, miss: 'coder', outcome: 'pending', degraded: false });
+  const none = escapeBlock(checkEscape(null, []), 0);
+  assert.deepEqual(none, { pr: null, candidates: 0, miss: 'unknown', outcome: 'none', degraded: false });
+  assert.equal(escapeBlock(checkEscape(null, [])).candidates, 0, 'the count defaults to none');
+});
+
+test('escape: a bug with a candidate gets one escape comment next to the triage comment', () => {
+  const fx = planEffects('triage', triageOut({ escape: goodEscape }), { ...escapeCtx, escape: escapeCands });
+  const found = escapeComments(fx);
+  assert.equal(found.length, 1);
+  assert.match(found[0].body, /Likely escape: #41 Tighten boost-drift grip/);
+  assert.match(found[0].body, /skid-factory:escape/);
+  assert.ok(fx.some((e) => e.op === 'comment' && String(e.body).includes('**Triage:** bug')));
+  assert.equal(fx.filter((e) => e.op === 'comment' && /hop|skid-factory:hop/.test(e.body) && String(e.body).includes('Escape check')).length, 0, 'the escape comment is unsigned');
+});
+
+test('escape: a bug with no candidate gets the no-candidate comment, outcome none', () => {
+  const fx = planEffects('triage', triageOut(), { ...escapeCtx, escape: { paths: [], candidates: [], searched: [] } });
+  const found = escapeComments(fx);
+  assert.equal(found.length, 1);
+  assert.match(found[0].body, /No merged PR clearly owns this/);
+  assert.match(found[0].body, /skid-factory:escape \{"issue":7,"pr":null,"miss":"unknown","outcome":"none"\}/);
+});
+
+test('escape: non-bug kinds and duplicates get no escape comment', () => {
+  for (const kind of ['systems', 'content', 'story', 'chore']) {
+    const fx = planEffects('triage', triageOut({ kind, escape: goodEscape }), { ...escapeCtx, escape: escapeCands });
+    assert.equal(escapeComments(fx).length, 0, `${kind} gets no escape comment`);
+  }
+  const dup = planEffects('triage', triageOut({ duplicate_of: 3, escape: goodEscape }), { ...escapeCtx, escape: escapeCands });
+  assert.equal(escapeComments(dup).length, 0, 'a duplicate gets no escape comment');
+  assert.equal(escapeCheckFor(triageOut({ duplicate_of: 3 }), escapeCands), null);
+});
+
+test('escape: apply degrades a PR the helper never returned to the no-candidate comment', () => {
+  const esc = escapeCheckFor(triageOut({ escape: { ...goodEscape, pr: 999 } }), escapeCands);
+  assert.equal(esc.check.pr, null);
+  assert.equal(esc.check.degraded, true);
+  assert.equal(escapeBlock(esc.check).outcome, 'none');
+  const fx = planEffects('triage', triageOut({ escape: { ...goodEscape, pr: 999 } }), { ...escapeCtx, escape: escapeCands });
+  assert.match(escapeComments(fx)[0].body, /No merged PR clearly owns this/);
+});
+
+test('escape: a two-test proposal degrades to the no-candidate comment', () => {
+  const two = { ...goodEscape, proposal: 'SkidPatrol.SkidPatrolSkid.Grip.FullThrust holds on wet roads. Also SkidPatrol.SkidPatrolSkid.Grip.DryRoads must pass.' };
+  const esc = escapeCheckFor(triageOut({ escape: two }), escapeCands);
+  assert.equal(esc.check.pr, null);
+  assert.equal(esc.check.degraded, true);
+});
+
+test('escape: a malformed escape value degrades rather than failing triage validation', () => {
+  const bad = { pr: '#41', confidence: 7, proposal: 12, miss: 'nobody', miss_reason: 3 };
+  assert.deepEqual(validate(escapeTriageSchema, { ...triageOut(), escape: bad }), []);
+  const esc = escapeCheckFor(triageOut({ escape: bad }), escapeCands);
+  assert.equal(esc.check.pr, null);
+});
+
+test('escape: the triage schema accepts an escape object, a null one and none, and still rejects other stray keys', () => {
+  const base = { kind: 'bug', labels: [], duplicate_of: null, needs_spec: false, summary: 'x' };
+  assert.deepEqual(validate(escapeTriageSchema, base), []);
+  assert.deepEqual(validate(escapeTriageSchema, { ...base, escape: goodEscape }), []);
+  assert.deepEqual(validate(escapeTriageSchema, { ...base, escape: null }), []);
+  assert.ok(validate(escapeTriageSchema, { ...base, unexpected: 1 }).length > 0);
+});
+
+test('escape: triage gets the candidates block only when escape candidates are given', () => {
+  const withEsc = buildPrompt('triage', { subject: { type: 'issue', number: 7 }, hop: 1, event: 'issues.opened', data: {}, escape: escapeCands });
+  assert.match(withEsc, /Escape check\. Paths this report names: `Source\/SkidPatrolSkid`/);
+  assert.match(withEsc, /#41 Tighten boost-drift grip \(merged 2026-11-02T10:00:00Z\)/);
+  for (const tag of MISS_TAGS) assert.ok(withEsc.includes(tag), `prompt names miss tag ${tag}`);
+  const without = buildPrompt('triage', { subject: { type: 'issue', number: 7 }, hop: 1, event: 'issues.opened', data: {} });
+  assert.doesNotMatch(without, /Escape check\./);
+});
+
+test('escape: the playtest prompt asks for the regressed behaviour and the paths', () => {
+  const p = buildPrompt('playtest-analyst', { subject: { type: 'issue', number: 1 }, hop: 0, event: 'repository_dispatch', data: { build: 'b1', notes: 'n' } });
+  assert.match(p, /name the behaviour that regressed/);
+  assert.match(p, /paths that own it/);
+  assert.match(p, /under Source\/, Content\/ or factory\/\)/);
+});
+
+test('escape: the run keeps its escape block and the scorecard shows it on the card, the report and the JSON', () => {
+  const run = runEntry({ agent: 'triage', outcome: 'ok', started_at: '2026-12-01T00:00:00Z', escape: { pr: 41, candidates: 2, miss: 'coder', outcome: 'pending', degraded: false } });
+  assert.deepEqual(run.escape, { pr: 41, candidates: 2, miss: 'coder', outcome: 'pending', degraded: false });
+  assert.equal(runEntry({ agent: 'triage', outcome: 'ok', escape: { pr: 41, miss: 'coder', outcome: 'pending' } }).escape.candidates, null, 'an older block with no count reads as unknown');
+  assert.equal(runEntry({ agent: 'triage', outcome: 'ok' }).escape, undefined, 'runs without a block have none');
+  const ledger = { v: 1, runs: [run], threads: [] };
+  assert.match(render({ ledger, facts: {}, subject: { type: 'issue', number: 7 } }), /Escape: #41, coder, pending\./);
+  const items = [{ kind: 'issue', number: 7, ledger, facts: {} }];
+  const agg = aggregate(items);
+  assert.deepEqual(agg.escapes, [{ number: 7, kind: 'issue', at: '2026-12-01T00:00:00Z', pr: 41, candidates: 2, miss: 'coder', outcome: 'pending', degraded: false }]);
+  assert.match(renderReport(agg), /Escape checks: 1\. #7 #41, coder, pending/);
+  assert.equal(JSON.parse(JSON.stringify(agg)).escapes.length, 1);
+});
+
+test('cli: apply --dry-run on a triage result plans the escape comment from escape-candidates.json, and none for a non-bug', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'escape-apply-'));
+  writeFileSync(join(dir, 'escape-candidates.json'), JSON.stringify(escapeCands));
+  const wake = JSON.stringify({ agent: 'triage', hop: 1, subject: { type: 'issue', number: 7 } });
+  const apply = (result) => {
+    writeFileSync(join(dir, 'result.json'), JSON.stringify(result));
+    const out = execFileSync('node', [join(ROOT, 'factory/cli.mjs'), 'apply', '--agent', 'triage', '--wake', wake, '--result', join(dir, 'result.json'), '--dry-run'], { cwd: ROOT, encoding: 'utf8' });
+    return JSON.parse(out.slice(out.indexOf('[')));
+  };
+  const bug = escapeComments(apply(triageOut({ escape: goodEscape })));
+  assert.equal(bug.length, 1);
+  assert.match(bug[0].body, /#41/);
+  assert.match(bug[0].body, /"pr":41/);
+  assert.equal(escapeComments(apply(triageOut({ kind: 'chore', escape: goodEscape }))).length, 0);
+  const bad = escapeComments(apply(triageOut({ escape: { ...goodEscape, pr: 999 } })));
+  assert.equal(bad.length, 1);
+  assert.match(bad[0].body, /No merged PR clearly owns this/);
 });

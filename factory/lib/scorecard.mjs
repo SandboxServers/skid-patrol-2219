@@ -46,6 +46,15 @@ export function runEntry(t) {
   if (t.publish != null) entry.publish = t.publish;
   if (t.queued_s != null) entry.queued_s = t.queued_s;
   if (t.findings != null) entry.findings = t.findings;
+  // The escape check of a triage run (#72): { pr, candidates, miss, outcome, degraded }. Absent for every other run.
+  // candidates is the helper's count (null when an older run did not record it).
+  if (t.escape != null && typeof t.escape === 'object') entry.escape = {
+    pr: t.escape.pr ?? null,
+    candidates: Number.isInteger(t.escape.candidates) ? t.escape.candidates : null,
+    miss: t.escape.miss ?? 'unknown',
+    outcome: t.escape.outcome ?? 'none',
+    degraded: t.escape.degraded === true,
+  };
   // Per-finding class keys (#164): compact [severity, reason, rule, hash] tuples, blocking first, at most MAX_CLASSES.
   // A run from before the field existed has no `finding_classes` at all, so it reads as unknown, not as none.
   // The CLASS_VERSION the keys were made under (#164) travels with them, so a reader can tell key versions apart.
@@ -285,6 +294,8 @@ export function render({ ledger, facts, subject }) {
     for (const a of s.byAgent) lines.push(`| ${a.agent} | ${a.runs} | ${a.calls} | ${usd(a.cost)} | ${a.wall_s} s | ${a.turns} | ${a.cache_hit == null ? '–' : `${a.cache_hit}%`} | ${a.failed} |`);
     lines.push('');
   }
+  const lastEscape = ledger.runs.filter((r) => r.escape).at(-1)?.escape;
+  if (lastEscape) lines.push(`Escape: ${escapeText(lastEscape)}.`, '');
   const facts2 = [
     ['State', p.state], ['Open time (h)', p.open_h], ['Wait for approval (h)', p.approval_wait_h],
     ['Commits (human)', p.commits != null ? `${p.commits} (${p.human_commits})` : null], ['Factory reviews', p.factory_reviews], ['Fix runs', p.fix_runs || null], ['Diff', p.diff],
@@ -297,7 +308,10 @@ export function render({ ledger, facts, subject }) {
   return lines.join('\n');
 }
 
-const outcomeText = (counts) => Object.entries(counts).map(([o, n]) => `${o} ${n}`).join(', ');
+/** `#<pr>, <miss>, <outcome>` for the escape line; `no PR` when no merged PR owns the defect. */
+const escapeText = (e) => `${e.pr != null ? `#${e.pr}` : 'no PR'}, ${e.miss}, ${e.outcome}`;
+
+const outcomeText = (counts) =>Object.entries(counts).map(([o, n]) => `${o} ${n}`).join(', ');
 
 /**
  * Runs whose work was saved but did not reach GitHub, across the items. `republished` is true when a later run
@@ -331,6 +345,7 @@ export function aggregate(items) {
     merged: merged.length, cost_per_merged_pr: merged.length ? r2(sum(merged.map(cost)) / merged.length) : null,
     human_commits_per_merged_pr: merged.length ? r2(sum(merged.map((i) => (i.facts.commits ?? []).filter((c) => !c.bot).length)) / merged.length) : null,
     threads: threadStats(items.flatMap((i) => i.ledger.threads ?? [])),
+    escapes: items.flatMap((i) => i.ledger.runs.filter((r) => r.escape).map((r) => ({ number: i.number, kind: i.kind, at: r.at, ...r.escape }))),
     most_expensive: [...items].sort((a, b) => cost(b) - cost(a)).slice(0, 5).map((i) => ({ number: i.number, kind: i.kind, cost: r2(cost(i)) })),
   };
 }
@@ -342,6 +357,7 @@ export function renderReport(agg) {
   if (agg.merged) L.push(`Merged PRs: ${agg.merged}. Cost per merged PR: ${usd(agg.cost_per_merged_pr)}. Human commits per merged PR: ${agg.human_commits_per_merged_pr}.`, '');
   const ts = agg.threads;
   if (ts?.opened) L.push(`Review threads (factory): ${ts.opened} opened, ${ts.resolved} resolved, ${ts.reopened} reopened, ${ts.left_open} still open${roundsNote(ts)}.`, '');
+  if (agg.escapes?.length) L.push(`Escape checks: ${agg.escapes.length}. ${agg.escapes.map((e) => `#${e.number} ${escapeText(e)}`).join('; ')}.`, '');
   L.push('| Agent (model/effort) | Runs | Calls | Cost | Agent time | Cache hit | Failed |', '|---|--:|--:|--:|--:|--:|--:|');
   for (const a of agg.byAgent) L.push(`| ${a.agent} | ${a.runs} | ${a.calls} | ${usd(a.cost)} | ${a.wall_s} s | ${a.cache_hit == null ? '–' : `${a.cache_hit}%`} | ${a.failed} |`);
   if (agg.most_expensive.length) L.push('', 'Most expensive: ' + agg.most_expensive.map((m) => `#${m.number} ${usd(m.cost)}`).join(', '));
