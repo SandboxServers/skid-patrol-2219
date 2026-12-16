@@ -62,10 +62,17 @@ test('spec:approved: only a human; kind picks the implementer', () => {
   assert.equal(approve(human, ['kind:content']).wake[0].agent, 'content-builder');
   assert.equal(approve(human, ['kind:chore']).wake[0].agent, 'cpp-implementer');
   assert.equal(approve(human, ['kind:bug']).wake[0].agent, 'cpp-implementer');
+  // re-approval after a block is the retry: it routes and clears the blocker, with no refusal
+  const retry = approve(human, ['kind:story', 'blocker']);
+  assert.equal(retry.wake[0].agent, 'story-writer');
+  assert.equal(retry.wake[0].clearedBlocker, true);
+  assert.deepEqual(retry.clearBlocker, { issue: 9 });
+  assert.equal(retry.notice, undefined);
+  assert.equal(approve(human, ['kind:story']).clearBlocker, undefined);
   // nothing is guessed: no kind, two kinds, a blocker, a missing brief or (systems) plan each refuse with a notice
   for (const [labels, spec, why] of [
     [[], full, /no kind label/], [['kind:systems', 'kind:story'], full, /exactly one/],
-    [['kind:story', 'blocker'], full, /blocker/], [['kind:story'], {}, /brief/], [['kind:systems'], { brief: { id: 1 } }, /plan/],
+    [['kind:story'], {}, /brief/], [['kind:systems'], { brief: { id: 1 } }, /plan/],
   ]) {
     const r = approve(human, labels, spec);
     assert.equal(r.wake.length, 0, String(labels));
@@ -613,7 +620,7 @@ test('ready for review: factory-level changes get a label and a closer-review wa
   assert.match(hit.effects.find((e) => e.op === 'comment').body, /changes the factory itself/);
   assert.deepEqual(hit.effects.find((e) => e.op === 'addLabels').labels, ['factory:changes']);
   const miss = readyPlan({ ...base, files: ['Source/x.cpp'] });
-  assert.ok(!miss.effects.some((e) => e.op === 'addLabels'));
+  assert.ok(!miss.effects.some((e) => e.op === 'addLabels' && e.labels.includes('factory:changes')));
   assert.doesNotMatch(miss.effects.find((e) => e.op === 'comment').body, /factory itself/);
 });
 
@@ -629,7 +636,11 @@ test('ready for review: announced once per head commit when every factory status
   assert.deepEqual(plan.effects[0], { op: 'requestReviewers', pr: 8, reviewers: ['Cadacious'] });
   assert.match(plan.effects[1].body, /^@Cadacious \*\*Ready for your review\.\*\*/);
   assert.ok(plan.effects[1].body.includes(readyMarker(pr.head.sha)));
-  assert.match(readyPlan({ ...base, comments: [plan.effects[1].body] }).reason, /already announced/);
+  // announced for this head: no second ping; the label is re-added alone when it is missing, and kept (no-op) when present
+  const again = readyPlan({ ...base, comments: [plan.effects[1].body] });
+  assert.equal(again.ready, true);
+  assert.deepEqual(again.effects, [{ op: 'addLabels', issue: 8, labels: ['factory:ready'] }]);
+  assert.match(readyPlan({ ...base, pr: { ...pr, labels: [{ name: 'factory:ready' }] }, comments: [plan.effects[1].body] }).reason, /already announced/);
   assert.match(readyPlan({ ...base, statuses: [ok('factory/code-review')] }).reason, /factory\/perf \(not set\)/);
   assert.match(readyPlan({ ...base, statuses: [ok('factory/perf'), { context: 'factory/code-review', state: 'failure' }] }).reason, /code-review \(failure\)/);
   assert.match(readyPlan({ ...base, files: ['Content/Data/Story/Scenes.csv'] }).reason, /factory\/originality \(not set\)/);
@@ -987,7 +998,7 @@ test('ready for review: factory-level path matching, existing label and file lis
   // already labelled (object or string form): no duplicate label, warning still posted
   for (const labels of [[{ name: 'factory:changes' }], ['factory:changes']]) {
     const r = readyPlan({ ...base, pr: { ...base.pr, labels }, files: ['factory/cli.mjs'] });
-    assert.ok(!r.effects.some((e) => e.op === 'addLabels'));
+    assert.ok(!r.effects.some((e) => e.op === 'addLabels' && e.labels.includes('factory:changes')));
     assert.match(r.effects.find((e) => e.op === 'comment').body, /changes the factory itself/);
   }
 
