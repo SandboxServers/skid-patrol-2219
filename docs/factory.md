@@ -130,6 +130,52 @@ A finding is a conversation on its line, not a line in the review body. The logi
 - **Dry run.** `node factory/cli.mjs apply --agent code-reviewer --wake '<json>' --result result.json --threads threads.json --dry-run` lists what the reviewer would post, reply to and resolve, with no GitHub calls. `threads.json` is an array of threads as `threads.mjs` normalises them.
 - **Known gap.** A resolve is planned before it is sent. If one fails, the thread stays open: the status and dismissal holds still catch it, so the PR is not shown green, but `review.changes` was planned on the earlier view and is not sent again. A human (or the next push) unblocks it.
 
+## Incremental review
+
+Issue #122. Later review rounds on a PR should see what changed since the last review, not the whole PR. The rules are in `factory/lib/review-round.mjs`; the thresholds, boundary paths and switches are in `factory/lib/config.mjs`.
+
+**Status: part 1 only.** Part 1 is pure groundwork. It defines the record, the digests, the triggers, the escalation cap, the audit sample and the package. Nothing calls it yet, and `INCREMENTAL_REVIEW_ENABLED` is `false`, so every review round is a full review and runtime behaviour is unchanged.
+
+Not wired yet (part 2):
+
+- `cmdRun` does not decide the mode or build the incremental package.
+- The apply step does not write the record.
+- Threads are not closed on an incremental round.
+- The `needs_full_review` hop is not sent; `reviewerEscalation` and `escalationAllowed` exist and are tested only.
+- The scorecard has no incremental rows yet.
+
+**The record.** Each review round leaves a hidden marker, `<!-- skid-factory:review-round v=1 data=<base64url JSON> -->`, in the factory bot's review comment. Only comments by the factory bot count. Another author's marker (a forged one, or one quoted by a human) is ignored. A bot marker that does not parse, or names another PR, is untrusted if it is newer than the newest valid record, and that forces a full review. A record over 50,000 characters is not written, which also forces a full review. The record holds:
+
+- `head`, `mode`, `verdict` and `summary` (2,000 characters).
+- `contract`: the rules, up to 40, each with its `source` and a `carried` flag.
+- `comments`: up to 30, each with path, line, severity, lenses, thread and body (1,500 characters).
+- `areas`: the modules and content folders the PR has touched, cumulative over every round. A full review does not reset it.
+- `pins`: the brief and plan hashes and the amendments as `[id, hash]`, sorted.
+- `digests`: for each PR file, `[digest, changed lines]`.
+- `baseline`: the head, file and line counts, digests and pins at the last full review. Only a full review moves it.
+
+**Digests.** A file's digest is a SHA-256 of its own added and removed lines, in order, truncated to 16 hex characters. Context lines, `@@` headers and line numbers are left out. So a hunk that only moves, because a merge of `main` shifted it, keeps its digest. A merge of `main` that brings other people's code adds no file to the PR's diff, so it does not change the changed set.
+
+**Triggers.** A round is full, whatever the diff, when any of these holds. Part 2 writes the reason to `run.json` and the start comment; part 1 returns it from `decideReviewMode`.
+
+| Trigger | When |
+|---|---|
+| `no-record` | No valid record on the PR (first round, or the record was never written). |
+| `untrusted-record` | The record does not parse, names another PR, its head is not an ancestor of the new head, the head's ancestry cannot be read, or threads cannot be read. |
+| `contract-changed` | The brief or plan pin changed, or an amendment was added, changed or withdrawn. |
+| `boundary` | A path changed since the baseline matches `REVIEW_BOUNDARY_PATHS`: `.github/**`, `factory/lib/routes.mjs`, `factory/lib/effects.mjs`, `factory/lib/actions.mjs`, `factory/lib/policy.mjs`, `factory/cli.mjs`, `factory/schemas/**`, `plugins/skid-factory/agents/**`, `plugins/skid-factory/hooks/**`, `.claude/**`, `scripts/setup/**`, `.mcp.json`, `package.json`. |
+| `new-module` | A changed path is in a module or content folder the record's `areas` does not have. |
+| `size` | Since the last full review the change is over 300 lines, over 10 files, or over half the baseline's lines. |
+| `reviewer-request` | An incremental round's reviewer returned `needs_full_review` (at most 300 characters). Part 2 sends this as a hop. |
+
+**Thresholds and switches.** `INCREMENTAL_THRESHOLDS` is `{ lines: 300, files: 10, baselinePercent: 0.5 }`. These are starting values, not tuned; the report will show whether they hold. `INCREMENTAL_REVIEW_ENABLED` is the rollout switch. `INCREMENTAL_AUDIT_RATE` (0 for now) is the share of incremental rounds that also get a shadow full review, so missed findings can be counted. The sample is deterministic per PR and head.
+
+**Escalation.** An escalation costs one hop like any other agent step. `escalationAllowed(incomingHop)` is true only while the next hop fits `MAX_HOPS` (5), so a chain cannot run past five hops because of escalations.
+
+**The package.** An incremental round's prompt has these sections, each fenced with a random nonce tag, so issue or PR text cannot close one: the previous review (at most 30 comments, each capped at 1,500 characters, with "N more not shown"), the carried contract rules (at most 40), the requirements, the changed files' diffs, the failing test names (at most 40), and the open threads with their ids. The changed-file diffs are not capped, so a very large change is caught by the `size` trigger before it gets here.
+
+**Rollout.** Turning the switch on is a separate change, after part 2 is wired and the scorecard shows incremental rounds agree with full ones (the audit sample is how that is measured). Until then the switch stays off.
+
 ## External dependencies
 
 A PR can be blocked on something only a person or Lore can supply: a binary map that must be submitted to Lore and reach the CI workspace. The factory records that once, says what it waits for and who acts, and stops re-running the integrated Unreal checks until it clears (#62).

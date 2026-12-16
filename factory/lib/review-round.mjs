@@ -1,0 +1,474 @@
+// Incremental review, part 1 (#122): the pure rules. No I/O, no network, no GitHub calls.
+// Nothing calls this module yet and INCREMENTAL_REVIEW_ENABLED is false, so every review round is a full review.
+// Part 2 wires the run (cmdRun), the apply-side record write, thread closing and the needs_full_review hop.
+// Design and trigger list: docs/factory.md#incremental-review.
+
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  INCREMENTAL_AUDIT_RATE,
+  INCREMENTAL_LIMITS,
+  INCREMENTAL_REVIEW_ENABLED,
+  INCREMENTAL_THRESHOLDS,
+  REVIEW_BOUNDARY_PATHS,
+} from './config.mjs';
+import { validate } from './validate.mjs';
+import { nextHop } from './hop.mjs';
+import { fence, isFactoryLogin } from './threads.mjs';
+
+export const RECORD_VERSION = 1;
+/** Largest encoded record marker. Above this the builder returns no marker and the caller falls back to a full review. */
+export const RECORD_MAX_CHARS = 50000;
+/** The durable record: a hidden marker on the PR's own bot comment, base64url JSON. Only the factory's bot writes it. */
+export const RECORD_MARKER_RE = /<!--\s*skid-factory:review-round\s+v=1\s+data=([A-Za-z0-9_-]+)\s*-->/g;
+const ANY_RECORD_MARKER_RE = /<!--\s*skid-factory:review-round\b[^>]*-->/;
+
+/** Every reason a round is a full review (or an untrusted record). `reviewer-request` comes from the reviewer's result. */
+export const TRIGGERS = [
+  'no-record',
+  'untrusted-record',
+  'contract-changed',
+  'boundary',
+  'new-module',
+  'size',
+  'reviewer-request',
+];
+
+const sha = (text) => createHash('sha256').update(text).digest('hex');
+const short = (text) => sha(text).slice(0, 16);
+const cap = (text, n) => {
+  const s = String(text ?? '');
+  return s.length > n ? `${s.slice(0, Math.max(0, n - 1))}…` : s;
+};
+
+export const RECORD_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['v', 'pr', 'head', 'mode', 'verdict', 'summary', 'contract', 'comments', 'areas', 'pins', 'diff', 'digests', 'baseline', 'at'],
+  properties: {
+    v: { type: 'integer', enum: [RECORD_VERSION] },
+    pr: { type: 'integer', minimum: 1 },
+    head: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+    mode: { type: 'string', enum: ['full', 'incremental'] },
+    verdict: { type: 'string', enum: ['pass', 'changes'] },
+    summary: { type: 'string', maxLength: 2000 },
+    contract: {
+      type: 'array',
+      maxItems: 40,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['rule', 'source', 'carried'],
+        properties: {
+          rule: { type: 'string', maxLength: 400 },
+          source: { type: 'string', maxLength: 200 },
+          carried: { type: 'boolean' },
+        },
+      },
+    },
+    comments: {
+      type: 'array',
+      maxItems: 30,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['path', 'line', 'severity', 'lenses', 'thread', 'body'],
+        properties: {
+          path: { type: 'string' },
+          line: { type: 'integer', minimum: 0 },
+          severity: { type: 'string', enum: ['blocking', 'nit'] },
+          lenses: { type: 'array', items: { type: 'string' } },
+          thread: { type: ['string', 'null'] },
+          body: { type: 'string', maxLength: 1500 },
+        },
+      },
+    },
+    areas: { type: 'array', items: { type: 'string' }, uniqueItems: true },
+    pins: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['brief', 'plan', 'amendments'],
+      properties: {
+        brief: { type: ['string', 'null'] },
+        plan: { type: ['string', 'null'] },
+        amendments: { type: 'array', items: { type: 'array', minItems: 2, maxItems: 2, items: { type: 'string' } } },
+      },
+    },
+    diff: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['files', 'lines'],
+      properties: { files: { type: 'integer', minimum: 0 }, lines: { type: 'integer', minimum: 0 } },
+    },
+    // path -> [digest16, changed lines]; checked by digestsValid (the schema subset has no map type).
+    digests: { type: 'object' },
+    baseline: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sha', 'files', 'lines', 'digests', 'pins'],
+      properties: {
+        sha: { type: 'string', pattern: '^[0-9a-f]{40}$' },
+        files: { type: 'integer', minimum: 0 },
+        lines: { type: 'integer', minimum: 0 },
+        digests: { type: 'object' },
+        pins: { type: 'object' },
+      },
+    },
+    at: { type: 'string', maxLength: 40 },
+  },
+};
+
+// ---------- pins ----------
+
+/** Pins in the record's shape: brief and plan hashes (or null) and amendments as [id, hash] pairs sorted by id. */
+export function normalizePins(pins = {}) {
+  const amendments = [...(pins?.amendments ?? [])]
+    .map(([id, hash]) => [String(id), String(hash)])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return { brief: pins?.brief ?? null, plan: pins?.plan ?? null, amendments };
+}
+
+/** What changed between two normalized pin sets. Empty when the contract is the same. */
+export function contractChanges(before, after) {
+  const out = [];
+  if (before.brief !== after.brief) out.push('brief pin changed');
+  if (before.plan !== after.plan) out.push('plan pin changed');
+  const was = new Map(before.amendments);
+  const now = new Map(after.amendments);
+  for (const [id, hash] of now) {
+    if (!was.has(id)) out.push(`amendment ${id} added`);
+    else if (was.get(id) !== hash) out.push(`amendment ${id} changed`);
+  }
+  for (const id of was.keys()) if (!now.has(id)) out.push(`amendment ${id} withdrawn`);
+  return out;
+}
+
+// ---------- areas and boundary ----------
+
+/** The area a path belongs to: `Source/<Module>`, `Content/<dir>`, else its first two segments. */
+export function areaOf(path) {
+  const p = String(path).split('/');
+  if ((p[0] === 'Source' || p[0] === 'Content') && p.length >= 3) return `${p[0]}/${p[1]}`;
+  return p.length <= 2 ? p.join('/') : p.slice(0, 2).join('/');
+}
+
+export const areasOf = (paths) => [...new Set(paths.map(areaOf))].sort();
+
+// A glob to a RegExp: a double star spans slashes (and a double star with a trailing slash may match nothing); a single star stays inside one segment.
+export function globToRegExp(glob) {
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*' && glob[i + 1] === '*') {
+      i++;
+      if (glob[i + 1] === '/') {
+        i++;
+        re += '(?:.*/)?';
+      } else {
+        re += '.*';
+      }
+    } else if (c === '*') {
+      re += '[^/]*';
+    } else {
+      re += c.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+export function matchesBoundary(path, globs = REVIEW_BOUNDARY_PATHS) {
+  return globs.some((g) => globToRegExp(g).test(path));
+}
+
+// ---------- per-file digests ----------
+
+// GitHub's file `patch` has no ---/+++ headers, but keep the guard for a patch passed with them.
+const FILE_HEADER_RE = /^(\+\+\+|---) (a\/|b\/|\/dev\/null)/;
+
+/**
+ * The PR's own change lines: every `+` and `-` line, in order. Context lines, `@@` headers and the
+ * "\ No newline" marker are left out, so a hunk that only moves (a merge of main shifting it) keeps its digest.
+ */
+export function changeLines(patch) {
+  const out = [];
+  for (const line of String(patch ?? '').split('\n')) {
+    if (line.startsWith('@@') || line.startsWith('\\')) continue;
+    if (FILE_HEADER_RE.test(line)) continue;
+    if (line.startsWith('+') || line.startsWith('-')) out.push(line);
+  }
+  return out;
+}
+
+/** path -> [digest16, changed lines] for each PR file. A file without a patch (binary) is keyed by its blob sha. */
+export function digestsOf(files = []) {
+  const out = {};
+  for (const f of files) {
+    if (f.patch == null) {
+      out[f.path] = [short(`nopatch\n${f.sha ?? ''}\n${f.path}`), 0];
+    } else {
+      const lines = changeLines(f.patch);
+      out[f.path] = [short(lines.join('\n')), lines.length];
+    }
+  }
+  return out;
+}
+
+const digestsValid = (map) =>
+  map && typeof map === 'object' && !Array.isArray(map) &&
+  Object.values(map).every((v) => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && Number.isInteger(v[1]) && v[1] >= 0);
+
+/** Paths whose digest differs between two digest maps, including a path on only one side. */
+export function changedPaths(recorded = {}, current = {}) {
+  const paths = new Set([...Object.keys(recorded), ...Object.keys(current)]);
+  return [...paths]
+    .filter((p) => recorded[p]?.[0] !== current[p]?.[0])
+    .sort();
+}
+
+/** The change since the last full review: the paths that differ from the baseline and their line count. */
+export function accumulated(baseline, current) {
+  const paths = changedPaths(baseline.digests, current);
+  let lines = 0;
+  for (const p of paths) lines += (current[p] ?? baseline.digests[p])[1];
+  return { paths, files: paths.length, lines };
+}
+
+// ---------- the record ----------
+
+/** Parse the last valid record marker in a comment body, or null. */
+export function parseRecord(text) {
+  // A fresh copy: the exported pattern is global, so its lastIndex would otherwise carry between calls.
+  const matches = [...String(text ?? '').matchAll(new RegExp(RECORD_MARKER_RE.source, 'g'))];
+  if (!matches.length) return null;
+  try {
+    const value = JSON.parse(Buffer.from(matches.at(-1)[1], 'base64url').toString('utf8'));
+    if (validate(RECORD_SCHEMA, value).length) return null;
+    if (!digestsValid(value.digests) || !digestsValid(value.baseline.digests)) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+/** The marker for a record, or null when it is too large (the caller then runs a full review). Throws on an invalid record. */
+export function encodeRecord(record) {
+  const errors = validate(RECORD_SCHEMA, record);
+  if (errors.length) throw new Error(`review-round record invalid: ${errors[0]}`);
+  const data = Buffer.from(JSON.stringify(record), 'utf8').toString('base64url');
+  const marker = `<!-- skid-factory:review-round v=1 data=${data} -->`;
+  return marker.length > RECORD_MAX_CHARS ? null : marker;
+}
+
+/**
+ * The record a round leaves behind. A full review resets the baseline (digests, lines, pins); an incremental
+ * round keeps it. The areas set is cumulative in both cases.
+ */
+export function buildRecord({ pr, head, mode, verdict, summary = '', contract = [], comments = [], files = [], pins, previous = null, at = '' }) {
+  if (mode !== 'full' && mode !== 'incremental') throw new Error(`bad review mode: ${mode}`);
+  if (mode === 'incremental' && !previous) throw new Error('an incremental record needs the previous record');
+  const digests = digestsOf(files);
+  const lines = Object.values(digests).reduce((n, [, l]) => n + l, 0);
+  const areas = [...new Set([...(previous?.areas ?? []), ...areasOf(files.map((f) => f.path))])].sort();
+  const normalized = normalizePins(pins);
+  const record = {
+    v: RECORD_VERSION,
+    pr,
+    head,
+    mode,
+    verdict,
+    summary: cap(summary, 2000),
+    contract: contract.slice(0, 40).map((r) => ({ rule: cap(r.rule, 400), source: cap(r.source, 200), carried: Boolean(r.carried) })),
+    comments: comments.slice(0, 30).map((c) => ({
+      path: String(c.path),
+      line: Number.isInteger(c.line) && c.line >= 0 ? c.line : 0,
+      severity: c.severity === 'blocking' ? 'blocking' : 'nit',
+      lenses: [...(c.lenses ?? [])].map(String),
+      thread: c.thread ?? null,
+      body: cap(c.body, 1500),
+    })),
+    areas,
+    pins: normalized,
+    diff: { files: files.length, lines },
+    digests,
+    baseline: mode === 'full'
+      ? { sha: head, files: files.length, lines, digests, pins: normalized }
+      : previous.baseline,
+    at,
+  };
+  return { record, marker: encodeRecord(record) };
+}
+
+/**
+ * The newest trustworthy record on a PR. Only the factory's bot writes records: other authors' markers, forged or
+ * quoted, are ignored. A bot marker that does not parse (or names another PR) is untrusted if it is newer than
+ * the newest valid one, so a corrupt record forces a full review instead of being skipped.
+ */
+export function readRecord({ comments = [], bot, pr } = {}) {
+  let lastValid = -1;
+  let lastBad = -1;
+  let record = null;
+  comments.forEach((c, i) => {
+    if (!isFactoryLogin(c.author, bot)) return;
+    const body = String(c.body ?? '');
+    if (!ANY_RECORD_MARKER_RE.test(body)) return;
+    const parsed = parseRecord(body);
+    if (parsed && (pr === undefined || parsed.pr === pr)) {
+      lastValid = i;
+      record = parsed;
+    } else {
+      lastBad = i;
+    }
+  });
+  if (lastBad > lastValid) return { status: 'untrusted', reason: 'bad-record' };
+  if (record) return { status: 'ok', record };
+  return { status: 'none' };
+}
+
+// ---------- the decision ----------
+
+/**
+ * Full or incremental for this round. Any trigger, or any untrusted input, makes it full. With the switch off it is
+ * full with no triggers, so today's behaviour is unchanged.
+ *
+ * `record` is readRecord()'s result. `ancestor` is true only when the record's head is an ancestor of `head`.
+ * `auditSample` is auditSampleOf() for this round; an audit is a shadow full review of an incremental round.
+ */
+export function decideReviewMode({
+  enabled = INCREMENTAL_REVIEW_ENABLED,
+  record,
+  head,
+  ancestor,
+  threadsReadable = true,
+  pins,
+  files = [],
+  thresholds = INCREMENTAL_THRESHOLDS,
+  boundary = REVIEW_BOUNDARY_PATHS,
+  auditSample = false,
+} = {}) {
+  if (!enabled) return { mode: 'full', triggers: [], changed: [], accum: null, audit: false };
+  const triggers = [];
+  if (!record || record.status === 'none') {
+    triggers.push({ trigger: 'no-record', detail: 'no review-round record on the PR' });
+  } else if (record.status === 'untrusted') {
+    triggers.push({ trigger: 'untrusted-record', detail: record.reason });
+  } else {
+    if (ancestor === false) triggers.push({ trigger: 'untrusted-record', detail: 'not-ancestor' });
+    else if (ancestor !== true) triggers.push({ trigger: 'untrusted-record', detail: 'ancestry-unknown' });
+    if (!threadsReadable) triggers.push({ trigger: 'untrusted-record', detail: 'threads-unreadable' });
+  }
+
+  const prev = record?.status === 'ok' ? record.record : null;
+  const current = digestsOf(files);
+  let changed = [];
+  let accum = null;
+  if (prev) {
+    const diffs = contractChanges(prev.pins, normalizePins(pins));
+    if (diffs.length) triggers.push({ trigger: 'contract-changed', detail: diffs.join('; ') });
+
+    changed = changedPaths(prev.digests, current);
+    const since = accumulated(prev.baseline, current);
+    accum = { files: since.files, lines: since.lines };
+
+    const hits = since.paths.filter((p) => matchesBoundary(p, boundary));
+    if (hits.length) triggers.push({ trigger: 'boundary', detail: `${hits.length} path(s): ${hits.slice(0, 5).join(', ')}` });
+
+    const newAreas = areasOf(since.paths).filter((a) => !prev.areas.includes(a));
+    if (newAreas.length) triggers.push({ trigger: 'new-module', detail: newAreas.join(', ') });
+
+    const { lines: maxLines, files: maxFiles, baselinePercent } = thresholds;
+    if (since.lines > maxLines || since.files > maxFiles || since.lines > prev.baseline.lines * baselinePercent) {
+      triggers.push({
+        trigger: 'size',
+        detail: `${since.lines} lines, ${since.files} files since the last full review (baseline ${prev.baseline.lines} lines)`,
+      });
+    }
+  }
+
+  const mode = prev && triggers.length === 0 ? 'incremental' : 'full';
+  return { mode, triggers, changed, accum, audit: mode === 'incremental' && auditSample === true };
+}
+
+/**
+ * The reviewer's request to escalate, as a trigger. Only an incremental round can be escalated; a full round has
+ * nothing to escalate to.
+ */
+export function reviewerEscalation(result, mode) {
+  if (mode !== 'incremental') return null;
+  const text = typeof result?.needs_full_review === 'string' ? result.needs_full_review.trim() : '';
+  return text ? { trigger: 'reviewer-request', detail: text.slice(0, 300) } : null;
+}
+
+/** An escalation takes one hop like any other agent step, so it is allowed only while the next hop fits MAX_HOPS. */
+export function escalationAllowed(incomingHop) {
+  return nextHop(incomingHop) !== null;
+}
+
+/** Deterministic per PR and head: the same head is always in or out of the audit sample. */
+export function auditSampleOf({ pr, head, rate = INCREMENTAL_AUDIT_RATE }) {
+  if (!(rate > 0)) return false;
+  if (rate >= 1) return true;
+  const bucket = parseInt(sha(`${pr}:${head}`).slice(0, 8), 16) / 2 ** 32;
+  return bucket < rate;
+}
+
+// ---------- the incremental prompt ----------
+
+// Content cannot close the fence: the tag carries a random nonce, and any "<ctx-" in the text is defanged.
+const defang = (text) => String(text ?? '').replace(/<(\/?)(ctx-)/gi, '&lt;$1$2');
+
+/**
+ * The incremental prompt body: the previous review, the carried contract rules, the requirements, the changed
+ * files' diffs, failing test names and the open threads. Every section is fenced with a nonce tag. Caps apply to
+ * the previous comments, carried rules, failing test names and each comment body; the changed-file diffs are not
+ * capped (see docs/factory.md#incremental-review).
+ */
+export function incrementalPackage({
+  previous = null,
+  requirements = '',
+  contract = [],
+  changed = [],
+  tests = [],
+  threads = [],
+  nonce = randomBytes(6).toString('hex'),
+  limits = INCREMENTAL_LIMITS,
+} = {}) {
+  const tag = `ctx-${nonce}`;
+  const section = (name, body) => `<${tag} section="${name}">\n${defang(body)}\n</${tag}>`;
+  const more = (shown, total) => (total > shown ? `\n…${total - shown} more not shown` : '');
+  const counts = {};
+
+  const prevComments = previous?.comments ?? [];
+  const shownComments = prevComments.slice(0, limits.previousComments);
+  counts.previousComments = shownComments.length;
+  counts.previousCommentsOmitted = prevComments.length - shownComments.length;
+  const prevBody = [
+    previous ? `Verdict: ${previous.verdict}\n${cap(previous.summary, 2000)}` : 'No previous review.',
+    ...shownComments.map((c) => `- [${c.severity}] ${c.path}:${c.line} (thread ${c.thread ?? 'none'}) ${cap(c.body, limits.commentChars)}`),
+  ].join('\n') + more(shownComments.length, prevComments.length);
+
+  const rules = contract.slice(0, limits.contractRules);
+  counts.contractRules = rules.length;
+  counts.contractRulesOmitted = contract.length - rules.length;
+  const rulesBody = rules.map((r) => `- ${cap(r.rule, 400)} (source: ${cap(r.source, 200)}${r.carried ? '; carried' : ''})`).join('\n')
+    + more(rules.length, contract.length);
+
+  const names = tests.slice(0, limits.failingTests);
+  counts.failingTests = names.length;
+  counts.failingTestsOmitted = tests.length - names.length;
+  const testsBody = names.map((n) => `- ${cap(n, 300)}`).join('\n') + more(names.length, tests.length);
+
+  counts.changedFiles = changed.length;
+  const diffBody = changed.map((f) => `### ${f.path}\n${fence(f.patch ?? '(no patch: binary or too large)', 'diff')}`).join('\n\n');
+
+  counts.openThreads = threads.length;
+  const threadBody = threads.map((t) => `- ${t.id} ${t.path}:${t.line}: ${cap(t.body, limits.commentChars)}`).join('\n');
+
+  const parts = [
+    section('previous-review', prevBody),
+    section('carried-contract', rulesBody || 'none'),
+    section('requirements', requirements || 'none'),
+    section('changed-files', diffBody || 'none'),
+    section('failing-tests', testsBody || 'none'),
+    section('open-threads', threadBody || 'none'),
+  ];
+  return { text: parts.join('\n\n'), counts };
+}
