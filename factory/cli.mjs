@@ -32,7 +32,7 @@ import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } fr
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
 import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
-import { findingCounts, judgeFindings } from './lib/policy.mjs';
+import { findingCounts, findingClass, judgeFindings, CLASS_VERSION } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
 import { captureFiles, publishEvidence, cleanupOnClose } from './lib/evidence-gh.mjs';
 import { requestVerifyIfGreen, specForPr, evidenceCommentOf } from './lib/verify-gh.mjs';
@@ -1301,13 +1301,19 @@ const REVIEWERS_WITH_NITS = new Set(['code-reviewer', 'originality-reviewer']);
 /**
  * The scorecard's review counts: blocking, nits, demoted and each blocking reason, as the policy judged
  * them. Written beside the run's telemetry, so the scorecard can total them with the rest of the run.
+ * `finding_classes` (#164) is one class-keyed record per finding, in review order, for the line review (#73). It covers the
+ * same list as the counts, so it has one entry per counted finding (a docs hint is counted, as it always was).
+ * `finding_classes_v` (#164) is the CLASS_VERSION the keys were made under, so a later change to the normalisation can be
+ * told apart from these records.
  */
-function recordFindings(outDir, agent, result) {
+export function recordFindings(outDir, agent, result) {
   const f = join(outDir, 'run.json');
   if (!existsSync(f)) return;
   const list = agent === 'code-reviewer' ? result.comments : result.findings;
-  const findings = findingCounts(judgeFindings(list ?? [], agent));
-  writeFileSync(f, JSON.stringify({ ...readJson(f), findings }, null, 2));
+  const judged = judgeFindings(list ?? [], agent);
+  const findings = findingCounts(judged);
+  const finding_classes = judged.map((j) => findingClass(j, agent));
+  writeFileSync(f, JSON.stringify({ ...readJson(f), findings, finding_classes, finding_classes_v: CLASS_VERSION }, null, 2));
 }
 
 export async function cmdApply(a, { gh: given } = {}) {
