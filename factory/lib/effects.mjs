@@ -16,7 +16,7 @@ import { defangMarkers, renderPackageTable, validatePlan, workPackagesMarker } f
 import { escalationAllowed, reviewerEscalation } from './review-round.mjs';
 import { evidenceBody, evidenceDescription, evidenceMarker } from './verify.mjs';
 import { REOPENED_MARKER, blockingOpen, findDuplicate, findingMarker, openFactory, reopenedFrom, resolvable, threadText } from './threads.mjs';
-import { judgeFinding, judgeFindings, demotionNote, ruleOf } from './policy.mjs';
+import { judgeFinding, judgeFindings, demotionNote, ruleOf, originalityText } from './policy.mjs';
 import { fixedMarker } from './nits.mjs';
 import { closingLine, neutraliseClosing, setClosingLine } from './closing.mjs';
 import { playtestFindingMarker, reportKey } from './playtest-findings.mjs';
@@ -576,7 +576,7 @@ function planEffectsRaw(agent, out, ctx) {
       const judged = judgeFindings(out.findings, agent);
       const blockers = judged.filter((f) => f.severity === 'blocking');
       const nits = judged.filter((f) => f.severity !== 'blocking');
-      const text = (f) => `**Too close to:** ${f.too_close_to}\n\n${f.why}\n\n**Try instead:** ${f.suggestion}`;
+      const text = originalityText;   // the same text the class key hashes (policy.mjs)
       const plan = planReview(agent, {
         verdict: blockers.length ? 'block' : 'pass',
         resolutions: out.thread_resolutions ?? [],
