@@ -356,8 +356,8 @@ test('Windows-lane agents: the workflow strict list is exactly LORE_STRICT_AGENT
 
 test('Windows-lane agents: -Require is passed only when LORE_REQUIRE is true, and the script runs from the checkout', () => {
   const { step } = loreStep();
-  assert.equal(step.split('$lore += ').length - 1, 1, 'one place adds -Require');
-  assert.ok(step.includes('if ($env:LORE_REQUIRE -eq \'true\') { $lore += \'-Require\' }'), 'the flag is added only when LORE_REQUIRE is true');
+  assert.equal(step.split('$lore[\'Require\'] = ').length - 1, 1, 'one place adds -Require');
+  assert.ok(step.includes('if ($env:LORE_REQUIRE -eq \'true\') { $lore[\'Require\'] = $true }'), 'the flag is added only when LORE_REQUIRE is true');
   assert.ok(step.includes('& "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore'), 'the script runs from the checkout');
   assert.doesNotMatch(step, /continue-on-error/, 'a failed Lore step is not allowed to pass');
 });
@@ -407,4 +407,12 @@ test('workstation check and docs describe the new failure modes', () => {
   assert.match(docs, /After a submit\.\*\*/);
   assert.match(docs, /top-level `lore_revision`/);
   assert.match(docs, /runs `lore sync` itself/);
+});
+
+test('SkidPatrol.Factory.Lore.RequireIsSplattedAsASwitch: the agent job passes -Require by hashtable, never as an array element', async () => {
+  const { readFileSync } = await import('node:fs');
+  const wf = readFileSync(join(root, '.github/workflows/factory.yml'), 'utf8');
+  assert.ok(/\$lore\s*=\s*@\{\}/.test(wf), 'splat arguments are a hashtable');
+  assert.ok(/\$lore\['Require'\]\s*=\s*\$true/.test(wf), 'Require is set as a named switch');
+  assert.ok(!/\$lore\s*\+=\s*'-Require'/.test(wf), 'an array splat would pass -Require as the Path argument');
 });

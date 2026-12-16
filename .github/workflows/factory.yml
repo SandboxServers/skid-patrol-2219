@@ -409,8 +409,9 @@ jobs:
           LORE_REQUIRE: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel","test-engineer","cpp-implementer","build-doctor","review-fixer"]'), matrix.wake.agent) }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $lore = @()
-          if ($env:LORE_REQUIRE -eq 'true') { $lore += '-Require' }
+          # A hashtable splats as a named switch; an array would pass '-Require' as a positional string (the Path).
+          $lore = @{}
+          if ($env:LORE_REQUIRE -eq 'true') { $lore['Require'] = $true }
           & "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore
           exit $LASTEXITCODE
       # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, not this checkout (see the hosted
