@@ -30,11 +30,12 @@ import { checkCaptureManifest, compareRuns, calibrate } from './lib/capture.mjs'
 import { client, threadTexts, prFiles, execute, issueContext, linkedIssueNumber, readThreads, resolveAmendPermissions } from './lib/github.mjs';
 import { REVIEW_AGENTS, threadEvents } from './lib/threads.mjs';
 import { findSpec, findAmendments, amendmentsListedIn, latestPinRecord, pinComment, resolveContract } from './lib/contract.mjs';
-import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, STATUS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK } from './lib/config.mjs';
+import { LABELS, MAX_HOPS, MAX_FIX_ROUNDS, PERF_PATHS, VERIFY_ENABLED, autofixOn, factoryBotLogin, DOCS_WATERMARK } from './lib/config.mjs';
 import { docsPathViolations, watermarkProblem } from './lib/docs.mjs';
 import { LABEL_SPECS } from './lib/labels.mjs';
 import { announceIfReady } from './lib/ready.mjs';
 import { recordRun, finalizeCard, finalizeOnClose, collect, aggregate } from './lib/scorecard-gh.mjs';
+import { finalizeRun } from './lib/finalize.mjs';
 import { renderReport } from './lib/scorecard.mjs';
 import { wakeRecord, pinsRecord, baseRecord, failureRecord } from './lib/recorded.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
@@ -665,18 +666,35 @@ async function cmdScorecard(a) {
   console.log(body ?? `#${n} has no scorecard yet`);
 }
 
-/** Apply job, when the agent left no result: say so on the start comment instead of leaving it `started`. */
-async function cmdFinish(a) {
-  const w = parseWake(a);
-  const gh = client();
-  await scorecard(gh, w.subject, String(a.out ?? 'out'));   // a failed run still cost something
-  const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
-  // verify set its pending status when it was woken; a run that produced nothing must not leave it pending.
-  if (w.agent === 'verify' && Number.isInteger(w.subject?.number) && w.subject?.headSha) {
-    await execute(gh, [{ op: 'status', sha: w.subject.headSha, context: STATUS.verify, state: 'error', description: 'No evidence: the verify run produced no result', targetUrl: runUrl }]);
-  }
-  if (!w.start) return;
-  await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(w.agent, '**failed**: it produced no result', runUrl) }]);
+/**
+ * The last step of the apply job, always run. It reads what the run left in out/ and the outcome of each step,
+ * decides the run's one outcome and publishes it (start comment, run.json, ledger, summary, `::error::`). It never
+ * fails the job: every write is best effort inside finalizeRun. Sets `outcome` and `preserve` as step outputs.
+ */
+async function cmdFinalize(a) {
+  const outDir = String(a.out ?? 'out');
+  let wake = {};
+  try { wake = parseWake(a) ?? {}; } catch (e) { console.error(`finalize: no usable wake: ${e.message}`); }
+  let gh = null;
+  try { gh = client(); } catch { gh = null; }   // no token: the outcome is still decided and written to the summary
+  const { outcome, preserve } = await finalizeRun({ wake, outDir, env: process.env, gh, log: summary, annotate: (m) => console.log(m), now: new Date() });
+  try { setOutput('outcome', outcome); setOutput('preserve', preserve ? 'true' : 'false'); }
+  catch (e) { console.error(`finalize: step outputs not written: ${e.message}`); }
+}
+
+/** Add fields to out/run.json when it exists, so the finalizer can name what landed or was dropped. Never throws. */
+function mergeRunJson(outDir, fields) {
+  try {
+    const f = join(outDir, 'run.json');
+    if (existsSync(f)) writeFileSync(f, JSON.stringify({ ...readJson(f), ...fields }, null, 2));
+  } catch (e) { console.error(`run.json not updated: ${e.message}`); }
+}
+
+/** execute, but a failure part-way records in run.json which writes had already reached GitHub. */
+async function executeRecording(gh, effects, outDir) {
+  const landed = [];
+  try { return await execute(gh, effects, { onEffect: (e) => landed.push(e.op) }); }
+  catch (e) { mergeRunJson(outDir, { landed }); throw e; }
 }
 
 /** The reviewers whose findings can be non-blocking nits for the bulk-fix issue. */
@@ -733,6 +751,7 @@ async function cmdApply(a) {
   const stale = await staleReason(gh, w.subject, pushed?.sha);
   if (stale) {
     summary(`Not applying ${agent}'s result: ${stale}. The new head gets its own run.`);
+    mergeRunJson(outDir, { dropped: stale });
     if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody(agent, `result dropped: ${stale}`, runUrl) }]);
     await scorecard(gh, w.subject, outDir);   // the model calls were paid for even though the result was dropped
     return;
@@ -743,7 +762,7 @@ async function cmdApply(a) {
   const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
-  await execute(gh, effects);
+  await executeRecording(gh, effects, outDir);
   summary(`Applied ${effects.length} effect(s) for ${agent}: ${effects.map((e) => e.op).join(', ')}`);
   // Reviewers' thread work, counted: what this run opened and resolved, from the threads before and after.
   const after = threads && REVIEW_AGENTS.includes(agent) ? await threadsAfter(gh, w.subject) : null;
@@ -783,6 +802,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
     const stale = await staleReason(gh, w.subject);
     if (stale) {
       summary(`Not applying verify's result: ${stale}. The new head gets its own run.`);
+      mergeRunJson(outDir, { dropped: stale });
       if (w.start) await execute(gh, [{ op: 'updateComment', id: w.start, body: finishedBody('verify', `result dropped: ${stale}`, runUrl) }]);
       await scorecard(gh, w.subject, outDir);
       return;
@@ -804,7 +824,7 @@ export async function applyVerify({ w, result, outDir, ctxBase, runUrl, dry, gh:
   const existing = dry ? null : await evidenceCommentOf(gh, n);
   const effects = placeEvidenceComment(planned, { startId: w.start, existingId: existing?.id, number: n, agent: 'verify', runUrl });
   if (dry) { console.log(JSON.stringify(effects, null, 2)); return; }
-  await execute(gh, effects);
+  await executeRecording(gh, effects, outDir);
   summary(`Applied ${effects.length} effect(s) for verify: ${effects.map((e) => e.op).join(', ')}; ${evidence.uploaded.length} image(s) published, ${evidence.dropped.length} dropped`);
   await scorecard(gh, w.subject, outDir);
   const ready = await announceIfReady(gh, n, { execute });
@@ -1016,7 +1036,7 @@ function cmdCaptureCalibrate(a) {
   if (c.simMismatch || c.incomparable) process.exit(1);
 }
 
-const COMMANDS = { route: cmdRoute, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finish: cmdFinish, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
+const COMMANDS = { route: cmdRoute, run: cmdRun, apply: recordingFailures('apply', cmdApply), bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

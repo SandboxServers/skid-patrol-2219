@@ -233,7 +233,7 @@ async function postReview(gh, e) {
 }
 
 /** Execute planned effects in order. Returns a log of what happened. */
-export async function execute(gh, effects, { dryRun = false } = {}) {
+export async function execute(gh, effects, { dryRun = false, onEffect = null } = {}) {
   const log = [];
   // Thread state, read live: a hold or a resolve must see what GitHub says now, not what the plan saw.
   // null when GitHub cannot be read: each caller then refuses the thread work (or holds the status) rather than guess.
@@ -356,6 +356,8 @@ export async function execute(gh, effects, { dryRun = false } = {}) {
         throw new Error(`unknown effect ${e.op}`);
     }
     log.push(e);
+    // Called once the write has landed, so a caller that fails later knows exactly which writes reached GitHub.
+    if (onEffect) onEffect(e);
   }
   return log;
 }

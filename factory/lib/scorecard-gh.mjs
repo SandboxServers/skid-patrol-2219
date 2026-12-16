@@ -75,12 +75,12 @@ async function bodyFor(gh, subject, bot, primary, ledger) {
  * write is checked by reading it back and retried if a racing writer overwrote it, and duplicate cards
  * (two jobs both found none) are folded into the oldest.
  */
-export async function recordRun(gh, subject, telemetry, { attempts = 3, events = [] } = {}) {
+export async function recordRun(gh, subject, telemetry, { attempts = 3, events = [], replace = false } = {}) {
   const bot = factoryBotLogin();
   const entry = runEntry(telemetry);
   for (let i = 0; i < attempts; i++) {
     const cards = await findCards(gh, subject.number, bot);
-    const ledger = addThreadEvents(addRun(mergeLedgers(...cards.map((c) => parseLedger(c.body))), entry), events);
+    const ledger = addThreadEvents(addRun(mergeLedgers(...cards.map((c) => parseLedger(c.body))), entry, { replace }), events);
     const body = await bodyFor(gh, subject, bot, cards[0], ledger);
     if (cards[0]) await gh.req('PATCH', `/repos/{repo}/issues/comments/${cards[0].id}`, { body });
     else await gh.req('POST', `/repos/{repo}/issues/${subject.number}/comments`, { body });
