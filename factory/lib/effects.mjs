@@ -342,6 +342,20 @@ export function stopEffects(agent, stop, ctx) {
 }
 
 /**
+ * Duplicate docs pull requests among the open ones (`open`, from openDocsPrs): the lowest number is kept and each newer
+ * one the factory opened is closed with a comment naming it. A pull request a person opened is never closed here; it
+ * is noted instead. Returns no effects when at most one is open.
+ */
+export function docsDuplicateEffects(open, botLogin) {
+  const prs = (open ?? []).filter((p) => p?.head?.ref === DOCS_BRANCH && Number.isInteger(p.number)).sort((a, b) => a.number - b.number);
+  if (prs.length < 2) return [];
+  const [kept, ...rest] = prs;
+  return rest.map((pr) => (pr.user?.login === botLogin
+    ? { op: 'closePr', pr: pr.number, head: DOCS_BRANCH, keep: kept.number, body: `Closed as a duplicate: #${kept.number} is the docs pull request from \`${DOCS_BRANCH}\` and stays open. The watermark did not move, so the next docs batch covers the same changes.` }
+    : { op: 'note', message: `docs-keeper: pull request #${pr.number} from ${DOCS_BRANCH} is a duplicate of #${kept.number} but was not opened by the factory; left open` }));
+}
+
+/**
  * The body of the docs batch's pull request. The reviewer sees what the watermark moved over, whether the run
  * was a first run (and what that does and does not cover), each doc it fixed and the merged change that made it
  * stale, and the questions the run could not settle.
@@ -681,6 +695,8 @@ function planEffectsRaw(agent, out, ctx) {
     case 'docs-keeper': {
       // The docs batch opens one pull request on factory/docs and has no issue to report on. The caller must say
       // whether a docs pull request is already open (`ctx.openDocsPr`: null, or its number). Unknown means refuse.
+      // The caller reads it after the push (the push guard reads it before, see cli.mjs docsPushRefusal): a read taken
+      // before the push is not evidence that nothing opened since.
       if (out.status === 'blocked') {
         fx.push({ op: 'note', message: `docs-keeper blocked: ${out.body_markdown.slice(0, 300)}` });
         break;
