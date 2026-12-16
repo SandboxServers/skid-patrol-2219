@@ -18,6 +18,7 @@ import { isFactoryBranch } from './effects.mjs';
 import { verifyStatusOk, flaggedLines, evidenceMarker } from './verify.mjs';
 import { readThreads } from './github.mjs';
 import { blockingOpen } from './threads.mjs';
+import { carriedFromOf, pingedBefore } from './merge-only.mjs';
 
 export const readyMarker = (sha) => `<!-- skid-factory:ready sha=${sha} -->`;
 
@@ -64,6 +65,15 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   if (open.length) return no(`blocking review thread open (${open.length}): ${open.map((t) => `${t.path}:${t.line ?? '?'}`).slice(0, 3).join(', ')}`);
   if (!ci) return no(`no ${CI_WORKFLOW_NAME} run for ${sha.slice(0, 12)}`);
   if (ci.conclusion !== 'success') return no(`${CI_WORKFLOW_NAME} on ${sha.slice(0, 12)} is ${ci.conclusion ?? ci.status ?? 'not finished'}`);
+  // A merge-only push carried the review of a head that was already announced: the reviewers were asked then, so this
+  // is a quiet marker with no review request and no mention. A head never announced takes the full ping below.
+  const carriedFrom = carriedFromOf(by.get(STATUS.codeReview)?.description);
+  if (carriedFrom && pingedBefore(comments, carriedFrom, sha)) {
+    return { ready: true, effects: [{ op: 'comment', issue: pr.number, body: [
+      `Merge-only push to \`${sha.slice(0, 12)}\`: the pull request's own change is unchanged, so the review of \`${carriedFrom.slice(0, 7)}\` still stands and the reviewers' earlier request still applies. Factory CI passed on this commit. No new notification is sent.`,
+      readyMarker(sha),
+    ].join('\n\n') }] };
+  }
   const unmeasured = /^Not measured/.test(by.get(STATUS.perf)?.description ?? '');
 
   const factoryFiles = files.filter((f) => FACTORY_PATHS.some((re) => re.test(f)));

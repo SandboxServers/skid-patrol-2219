@@ -5,6 +5,7 @@ import { LABELS, KINDS, ORIGINALITY_PATHS, HARNESS_PATHS, PERF_PATHS, CI_WORKFLO
 import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
+import { mergeOnlyVerdict } from './merge-only.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
 import { waitingText } from './dependency.mjs';
@@ -382,13 +383,21 @@ export function route(event, payload, ctx = {}) {
     // The factory's own tests and build-fix PRs (factory/pr-<n>-*) do not get tests written for them.
     const factoryFollowUp = /^factory\/pr-\d+-/.test(pr.head.ref);
     const files = ctx.files ?? [];
+    // A push that only merges the base into the PR leaves the PR's own change where it was (merge-only.mjs). Then the
+    // review of the reviewed head still stands and is carried to the new head; otherwise the reviewers run as before.
+    let reviewNote;
+    if (payload.action === 'synchronize' && ctx.mergeOnly) {
+      const v = mergeOnlyVerdict(ctx.mergeOnly);
+      if (v.skip) return { wake: [], ignore: v.reason, carry: { pr: pr.number, sha: pr.head.sha, statuses: v.statuses } };
+      reviewNote = `Reviewers woken on a merge-only push: ${v.reason}`;
+    }
     if ((payload.action === 'opened' || payload.action === 'ready_for_review') && !factoryFollowUp) out.push(wake('test-engineer', subject, hostedLane(files)));
     if (['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(payload.action)) {
       // The docs hint is the reviewer's fifth check; the prompt says so only where it applies (docsHintApplies).
       out.push(wake('code-reviewer', subject, { data: { docsHint: docsHintApplies({ files, headRef: pr.head.ref }) } }));
       if (files.some((f) => ORIGINALITY_PATHS.some((re) => re.test(f)))) out.push(wake('originality-reviewer', subject));
     }
-    return out.length ? { wake: out } : { wake: [], ignore: `pull_request.${payload.action} wakes no one` };
+    return out.length ? { wake: out, ...(reviewNote ? { reviewNote } : {}) } : { wake: [], ignore: `pull_request.${payload.action} wakes no one` };
   }
 
   if (event === 'repository_dispatch') {
