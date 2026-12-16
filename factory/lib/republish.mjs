@@ -50,3 +50,69 @@ export function republishedTelemetry({ agent, hop, event, subject, head, runId, 
     wall_ms: 0, model_calls: 0, num_turns: 0, cost_usd: 0, usage: {}, outcome: 'completed', republished_from: Number(runId),
   };
 }
+
+/**
+ * A claim older than this is stale: the republish job's timeout is 15 minutes, so a live job cannot still hold a claim
+ * this old. A stale claim is refused unless a person passes --resume.
+ */
+export const REPUBLISH_STALE_MS = 30 * 60 * 1000;
+
+/** Written into the start comment before a republish pushes or posts anything: a crash after this leaves it behind. */
+export function republishingMarker(runId, { by, at, job }) {
+  return `<!-- skid-factory:republishing run=${Number(runId)} by=${by} at=${at} job=${job} -->`;
+}
+
+const claimsIn = /<!-- skid-factory:republishing run=(\d+)([^>]*?)\s*-->/g;
+
+/** The claim for this run in a body (the last one, if several), as { by, at, job } with null for a missing field; null when there is none. */
+export function parseRepublishing(body, runId) {
+  let found = null;
+  for (const m of String(body ?? '').matchAll(claimsIn)) {
+    if (Number(m[1]) !== Number(runId)) continue;
+    const field = (k) => m[2].match(new RegExp(`(?:^|\\s)${k}=(\\S+)`))?.[1] ?? null;
+    found = { by: field('by'), at: field('at'), job: field('job') };
+  }
+  return found;
+}
+
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+/**
+ * The state of a run's republish claim, read from its start comment body:
+ *   done         the body records a republish of this run (wins over any claim)
+ *   none         no claim
+ *   in_progress  a claim younger than staleAfterMs
+ *   stale        a claim older than staleAfterMs, or one whose `at` is missing or malformed (never trusted as fresh)
+ */
+export function republishState(body, runId, now, staleAfterMs = REPUBLISH_STALE_MS) {
+  if (alreadyRepublished(body, runId)) return 'done';
+  const claim = parseRepublishing(body, runId);
+  if (!claim) return 'none';
+  if (!ISO_UTC.test(claim.at ?? '')) return 'stale';
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  const age = nowMs - Date.parse(claim.at);
+  return age >= 0 && age < staleAfterMs ? 'in_progress' : 'stale';
+}
+
+/** The body with this run's claim (any earlier one) replaced by `claim` at the end. Other text is kept as it was. */
+export function claimedBody(body, runId, claim) {
+  const kept = String(body ?? '').replace(new RegExp(`<!-- skid-factory:republishing run=${Number(runId)}(?=[\\s>])[^>]*?\\s*-->\\n?`, 'g'), '').replace(/\s+$/, '');
+  return `${kept}${kept ? '\n\n' : ''}${republishingMarker(runId, claim)}`;
+}
+
+/** Hidden tag on each comment a republish posts, so a --resume can tell a comment that already landed from one that did not. */
+export const republishEffectTag = (runId, index) => `<!-- skid-factory:republish-effect run=${Number(runId)} i=${index} -->`;
+
+/** Ops a --resume cannot prove landed and cannot safely post twice. A republish that plans one refuses to resume. */
+export const NON_IDEMPOTENT_OPS = new Set(['review', 'replyThread', 'recordNits']);
+
+/** null when every planned effect can be resumed; otherwise the refusal (blocked) naming the effect that cannot. */
+export function resumeRefusal(effects) {
+  const e = effects.find((x) => NON_IDEMPOTENT_OPS.has(x.op) || (x.op === 'createIssue' && !x.dedupe));
+  if (!e) return null;
+  return {
+    outcome: 'blocked',
+    reason: `--resume cannot tell whether the ${e.op} effect already landed, and it is not safe to post twice. `
+      + 'Check GitHub by hand and finish the rest by hand; this run stays refused.',
+  };
+}

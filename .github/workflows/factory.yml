@@ -30,6 +30,10 @@ on:
         description: 'The agent of that run (for example cpp-implementer); needed with republish_run'
         type: string
         default: ''
+      republish_resume:
+        description: 'With republish_run: apply only what an earlier republish of that run did not land (its claim must be stale)'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -490,6 +494,9 @@ jobs:
   republish:
     if: github.event_name == 'workflow_dispatch' && inputs.republish_run != ''
     runs-on: ubuntu-latest
+    # A republish is a few GitHub writes; the claim on the start comment goes stale after 30 minutes (factory/lib/republish.mjs),
+    # so a run that hangs past this cap is one a later republish can take over.
+    timeout-minutes: 15
     permissions:
       actions: read         # download the preserved artifact of the run being republished
       contents: write        # fallback token only
@@ -535,12 +542,15 @@ jobs:
         env:
           RUN: ${{ inputs.republish_run }}
           AGENT: ${{ inputs.agent }}
+          RESUME: ${{ inputs.republish_resume }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           # Read by the CLI as a plain switch. Off unless a maintainer sets it after granting the App `workflows`.
           FACTORY_CAN_WRITE_WORKFLOWS: ${{ vars.FACTORY_CAN_WRITE_WORKFLOWS }}
         run: |
           git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out
+          resume_args=()
+          if [ "$RESUME" = "true" ]; then resume_args=(--resume); fi
+          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out "${resume_args[@]}"
 
   # The ready ping, after every apply. It is its own job so one group can serialize it per PR: the
   # group has no agent in its key, so two reviewers that finish together run one at a time, and the
