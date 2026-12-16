@@ -402,7 +402,15 @@ jobs:
           CLEAN_OUTCOME: ${{ steps.clean.outcome }}
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
-        run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
+        env:
+          # Strict (-Require) for the agents that build or run the game: a missing workspace fails the job here, not later.
+          LORE_REQUIRE: ${{ contains(fromJSON('["content-builder","verify","perf-sentinel","test-engineer"]'), matrix.wake.agent) }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lore = @()
+          if ($env:LORE_REQUIRE -eq 'true') { $lore += '-Require' }
+          & "$env:GITHUB_WORKSPACE/scripts/lore/sync-content.ps1" @lore
+          exit $LASTEXITCODE
       # Resume (#91, part 2b-ii): the resolver runs from the default branch's factory/, not this checkout (see the hosted
       # job). Best effort: a failure means the run starts fresh, and the job goes on.
       - name: Resolve a checkpoint to resume (trusted code)

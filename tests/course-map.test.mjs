@@ -9,6 +9,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8');
 test('lore manifest: schema, unique Content paths, sha256 hex, includes the map', () => {
   const m = JSON.parse(read('lore-manifest.json'));
   assert.equal(m.schema, 1);
+  assert.match(m.lore_revision, /^[0-9a-f]{64}$/, 'top-level lore_revision (the revision the CI workspace syncs to)');
   assert.ok(Array.isArray(m.assets) && m.assets.length > 0);
   const paths = m.assets.map((a) => a.path);
   assert.equal(new Set(paths).size, paths.length, 'duplicate asset paths');
