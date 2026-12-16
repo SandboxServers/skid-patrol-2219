@@ -24,13 +24,13 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { candidates } from './lib/escape.mjs';
+import { candidates, escapeBlock, extractPaths } from './lib/escape.mjs';
 import { diagnosesOf } from './lib/fingerprint.mjs';
 import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
 import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
-import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects } from './lib/effects.mjs';
+import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects, escapeCheckFor } from './lib/effects.mjs';
 import { findNitsIssue, readNits, fixedIds, settleNits } from './lib/nits.mjs';
 import { findingCounts, findingClass, judgeFindings, CLASS_VERSION } from './lib/policy.mjs';
 import { buildPrompt } from './lib/prompts.mjs';
@@ -824,6 +824,11 @@ export async function cmdRun(a, { gh: given } = {}) {
   }
   // Reviewers and fixers of a pull request are shown its review threads: what is open, what must be answered.
   // A failed read leaves them out of the prompt; apply reads them again before it decides anything.
+  // The escape check (#72): a triage run on an issue gets the merged PRs that touched the paths its report names.
+  if (agent === 'triage' && context && w.subject?.type === 'issue') {
+    writeFileSync(join(outDir, 'escape-candidates.json'), JSON.stringify(escapeSearch(context), null, 2));
+  }
+  const escape = agent === 'triage' ? readEscapeCandidates(outDir) : undefined;
   let threads;
   if (a.offline !== true && w.subject?.type === 'pr' && THREAD_READERS.has(agent)) {
     try { threads = await readThreads(client(), w.subject.number); }
@@ -940,7 +945,7 @@ export async function cmdRun(a, { gh: given } = {}) {
       console.error(`incremental review: this round runs in full; the plan could not be made: ${e.message}`);
     }
   }
-  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental, resume });
+  const prompt = buildPrompt(agent, { subject: w.subject, hop: w.hop, event: w.event, data: w.data, context, contract, amendments, projectOnly, contextRole, threads, dependency, incremental, resume, escape });
   const claudeArgs = runArgs(agent, w, a, readFileSync(schemaPath, 'utf8'));
   const env = { ...process.env, SKID_FACTORY_AGENT: agent, SKID_FACTORY_HOP: String(w.hop) };
   // The prompt goes on stdin: a long issue thread would overflow one argument (Linux ~128 KB) or the
@@ -1149,6 +1154,29 @@ async function cmdFinalize(a) {
 }
 
 /** Add fields to out/run.json when it exists, so the finalizer can name what landed or was dropped. Never throws. */
+/**
+ * The escape candidates for a triage run (#72): the paths its title and body name that exist in the tree, and the
+ * merged PRs that touched them. Read-only git; a git failure leaves no candidates, and the check says so.
+ */
+function escapeSearch(context) {
+  const paths = extractPaths(`${context.title ?? ''}\n${context.body ?? ''}`, (p) => existsSync(join(ROOT, p)));
+  try {
+    const found = candidates({ repoDir: ROOT, paths, defectIsSource: paths.some((p) => p.startsWith('Source/')) });
+    return { paths, candidates: found.candidates, searched: found.searched };
+  } catch (e) {
+    console.error(`escape candidates not read: ${e.message}`);
+    return { paths, candidates: [], searched: [] };
+  }
+}
+
+/** The candidates file cmdRun wrote, or undefined when the run had none (not a triage run on an issue). */
+function readEscapeCandidates(outDir) {
+  const f = join(outDir, 'escape-candidates.json');
+  if (!existsSync(f)) return undefined;
+  try { return readJson(f); }
+  catch (e) { console.error(`escape candidates not read: ${e.message}`); return undefined; }
+}
+
 function mergeRunJson(outDir, fields) {
   try {
     const f = join(outDir, 'run.json');
@@ -1362,6 +1390,8 @@ export async function cmdApply(a, { gh: given } = {}) {
   const dry = Boolean(a['dry-run']);
   const runUrl = process.env.GITHUB_RUN_ID ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined;
   const ctxBase = { hop: w.hop, round: w.round ?? 0, subject: w.subject, data: w.data, runUrl, defaultBranch: a.base ?? 'main' };
+  // The candidates cmdRun wrote for a triage run (#72); the escape comment and run.json are both planned from them.
+  const escapeCands = agent === 'triage' ? readEscapeCandidates(outDir) : undefined;
 
   // The shadow full review of a sampled incremental round (#165) that produced no result is measured as skipped, and
   // never posted: a stop on the PR would be a comment the audit is not allowed to make.
@@ -1398,7 +1428,7 @@ export async function cmdApply(a, { gh: given } = {}) {
     const threads = a.threads ? readJson(String(a.threads)) : [];
     // A dry docs-keeper plan takes the open docs pull request as `--open-docs-pr N` (or `none`); it is not read from GitHub here.
     const openDocsPr = agent === 'docs-keeper' ? dryOpenDocsPr(a['open-docs-pr']) : undefined;
-    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads, openDocsPr });
+    const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue: undefined, pushed: undefined, threads, openDocsPr, escape: escapeCands });
     console.log(JSON.stringify(useStartComment(planned, w.start, w.subject?.number, agent, runUrl), null, 2));
     return;
   }
@@ -1422,7 +1452,10 @@ export async function cmdApply(a, { gh: given } = {}) {
   // A fix run that states closes reads its pull request's live body: updatePrBody is planned only if the closing line would change (#118).
   const livePr = IMPLEMENTERS.includes(agent) && w.subject?.type === 'pr' && w.subject.number && typeof result.closes === 'boolean'
     ? await readLivePr(gh, w.subject.number) : undefined;
-  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir) });
+  const planned = planEffects(agent, result, { ...ctxBase, perf, nitsIssue, pushed: Boolean(pushed), threads, openDocsPr, dependency, livePr, review: reviewScope(outDir), escape: escapeCands });
+  // run.json carries the escape block the scorecard rolls up (#72); pending until a reply, none when no PR owns it.
+  const escaped = escapeCheckFor(result, escapeCands);
+  if (escaped) mergeRunJson(outDir, { escape: escapeBlock(escaped.check) });
   const effects = useStartComment(planned, w.start, w.subject?.number, agent, runUrl);
   if (REVIEWERS_WITH_NITS.has(agent)) recordFindings(outDir, agent, result);
   await executeRecording(gh, effects, outDir, w.subject);

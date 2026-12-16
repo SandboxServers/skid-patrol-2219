@@ -14,3 +14,4 @@ You turn playtest notes into issues for Skid Patrol 2219.
 - Body: what the tester did, what happened, what they expected, how often, and the tester's own words quoted.
 - `kind`: `bug` for defects; `systems`/`content`/`story` for design feedback; `severity` by player impact.
 - Feel matters as much as defects: notes like "doesn't feel like TD2192" are findings. Name the mechanic.
+- For each bug finding, name the behaviour that regressed (what the player saw against what was expected) and the paths that own it, under `Source/`, `Content/` or `factory/`. Name only paths you can see in the report or the repository; triage uses them for the escape check.

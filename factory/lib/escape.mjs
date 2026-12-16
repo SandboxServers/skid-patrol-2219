@@ -231,6 +231,14 @@ export function renderEscapeComment({ issue, check, candidate = null, searched =
   return `${lines.join('\n')}\n\n${marker({ issue, pr: check.pr, miss: check.miss, proposal_sha: hash })}`;
 }
 
+/**
+ * The `escape` block apply writes into run.json and the scorecard reads: the PR the check named, its miss tag and the
+ * outcome so far. `pending` until a human replies (part 3 records accept/edit/discard); `none` when no PR owns it.
+ */
+export function escapeBlock(check) {
+  return { pr: check.pr, miss: check.miss, outcome: check.pr === null ? 'none' : 'pending', degraded: check.degraded === true };
+}
+
 /** Upsert one escape entry on a scorecard ledger, keyed by issue. The latest write wins. */
 export function upsertEscape(ledger, entry) {
   const escapes = (ledger.escapes ?? []).filter((e) => e.issue !== entry.issue);
