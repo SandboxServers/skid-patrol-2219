@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "lore_revision": "21951310e2764cb5f0f6f13f834dd0af47daa267ba29d093040e8bc09c4afc1e",
+  "lore_revision": "1ec8ca7ef7d060192d08b84227d0b0d97718459d4d6701ac1ed80913053670c2",
   "assets": [
     {
       "path": "Content/Maps/Course/MI_Course_Bend.uasset",
@@ -36,6 +36,21 @@
       "path": "Content/Maps/L_Harborline_Course.umap",
       "sha256": "23fa9a9c397f95fb538ff88934e843f219138590e3e8fdf39acbf9be132f337d",
       "lore_revision": "21951310e2764cb5f0f6f13f834dd0af47daa267ba29d093040e8bc09c4afc1e"
+    },
+    {
+      "path": "Content/Maps/L_E1M01.umap",
+      "sha256": "b16d5a2cf9d96bd78dc4b7fa816df6bdc1d3c2219dac851e14e5437a43191218",
+      "lore_revision": "1ec8ca7ef7d060192d08b84227d0b0d97718459d4d6701ac1ed80913053670c2"
+    },
+    {
+      "path": "Content/Maps/E1M01/BP_E1M01_GameMode.uasset",
+      "sha256": "20b70f545f8f4bbbff0297476a15c53765032dc96b39f8c4194facd62897bced",
+      "lore_revision": "1ec8ca7ef7d060192d08b84227d0b0d97718459d4d6701ac1ed80913053670c2"
+    },
+    {
+      "path": "Content/Missions/E1M01/DA_E1M01_CourierRoute.uasset",
+      "sha256": "1b2639f7429ba155291d54e84c7693609bb62fcfbb37686059d790a4e28df6c9",
+      "lore_revision": "1ec8ca7ef7d060192d08b84227d0b0d97718459d4d6701ac1ed80913053670c2"
     }
   ]
 }
