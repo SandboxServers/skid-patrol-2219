@@ -21,6 +21,15 @@ on:
   schedule:
     - cron: '0 9 * * 1'
   workflow_dispatch:
+    inputs:
+      republish_run:
+        description: 'Run id of a preserved factory run to publish again (leave empty for the nit sweep)'
+        type: string
+        default: ''
+      agent:
+        description: 'The agent of that run (for example cpp-implementer); needed with republish_run'
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -226,6 +235,68 @@ jobs:
           path: transcript/
           retention-days: 3
           if-no-files-found: ignore
+
+  # Human-only: a person dispatches it with republish_run (and agent) to publish a preserved run again. It takes
+  # the run's bundle, result and pins from its artifact, re-checks them, and pushes. It never adds spec:approved,
+  # never merges, and is not an agent hop: nothing here wakes another agent.
+  republish:
+    if: github.event_name == 'workflow_dispatch' && inputs.republish_run != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read         # download the preserved artifact of the run being republished
+      contents: write        # fallback token only
+      issues: write
+      pull-requests: write
+      statuses: write
+    concurrency:
+      group: factory-republish-${{ inputs.republish_run }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Check inputs
+        env:
+          RUN: ${{ inputs.republish_run }}
+          AGENT: ${{ inputs.agent }}
+        run: |
+          case "$RUN" in ''|*[!0-9]*) echo "::error::republish_run must be the numeric id of a run"; exit 1 ;; esac
+          if ! printf '%s' "$AGENT" | grep -Eq '^[a-z][a-z0-9-]*$'; then echo "::error::agent must name the run's agent"; exit 1; fi
+      - id: preserved
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: factory-${{ inputs.agent }}-preserved
+          path: out
+          run-id: ${{ inputs.republish_run }}
+          github-token: ${{ github.token }}
+      - id: full
+        if: steps.preserved.outcome == 'failure'
+        uses: actions/download-artifact@v4
+        with:
+          name: factory-${{ inputs.agent }}
+          path: out
+          run-id: ${{ inputs.republish_run }}
+          github-token: ${{ github.token }}
+      - name: Republish
+        env:
+          RUN: ${{ inputs.republish_run }}
+          AGENT: ${{ inputs.agent }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          node factory/cli.mjs republish --run "$RUN" --agent "$AGENT" --out out
 
   apply:
     needs: [route, agent-hosted, agent-windows]
