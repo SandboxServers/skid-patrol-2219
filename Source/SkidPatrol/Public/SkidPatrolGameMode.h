@@ -18,7 +18,19 @@ class SKIDPATROL_API ASkidPatrolGameMode : public AGameModeBase
 public:
 	ASkidPatrolGameMode();
 
+	virtual void InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage) override;
 	virtual void StartPlay() override;
+
+	/**
+	 * Makes this course's control scheme the given one, overriding the project setting and this asset's default. Used by
+	 * the capture hook, so a scripted run plays the scheme its request names. Settings are never written.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Controls")
+	void ForceControlScheme(ESkidControlScheme Scheme);
+
+	/** Forwards a mission event to the capture hook, so a shot waiting on it can fire. A no-op outside a capture. */
+	UFUNCTION(BlueprintCallable, Category = "Capture")
+	void NotifyMissionEvent(FName EventName);
 
 	/** The practice drone for this course. Spawned once in StartPlay and never respawned on reset. Null before play. */
 	UFUNCTION(BlueprintPure, Category = "Practice")

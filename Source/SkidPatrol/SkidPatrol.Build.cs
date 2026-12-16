@@ -9,6 +9,6 @@ public class SkidPatrol : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		// Skid and Weapons types appear in this module's public headers (the combat component, the drone).
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "SkidPatrolCore", "SkidPatrolSkid", "SkidPatrolWeapons" });
-		PrivateDependencyModuleNames.AddRange(new string[] { "SkidPatrolAI", "SkidPatrolMissions", "SkidPatrolStory" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "SkidPatrolAI", "SkidPatrolMissions", "SkidPatrolStory", "ImageWrapper", "RenderCore" });
 	}
 }

@@ -1,0 +1,34 @@
+{
+  "note": "Reference track for the game-side capture hook (#85). UNTUNED: the frame numbers and inputs are a first guess and have not been played on the reference runner. Tuning is part of #86, in the editor lane, before the determinism run.",
+  "tuned": false,
+  "map": "/Game/Maps/L_Harborline_Course",
+  "seed": 85,
+  "fixed_fps": 60,
+  "resolution": "1280x720",
+  "scheme": "classic",
+  "inputs": [
+    { "frame": 0, "action": "throttle.press" },
+    { "frame": 90, "action": "steer_left.press" },
+    { "frame": 120, "action": "steer_left.release" },
+    { "frame": 150, "action": "boost.press" },
+    { "frame": 180, "action": "boost.release" },
+    { "frame": 200, "action": "steer_right.press" },
+    { "frame": 230, "action": "steer_right.release" },
+    { "frame": 300, "action": "fire.press" },
+    { "frame": 330, "action": "fire.release" },
+    { "frame": 360, "action": "throttle.release" },
+    { "frame": 380, "action": "reverse.press" },
+    { "frame": 420, "action": "reverse.release" },
+    { "frame": 440, "action": "throttle.press" },
+    { "frame": 560, "action": "throttle.release" }
+  ],
+  "shots": [
+    { "name": "dock-spawn", "at_frame": 30, "criterion": "The skid sits on the Harborline dock at spawn, with the course ahead in view." },
+    { "name": "drift-turn", "at_frame": 150, "criterion": "The skid is turning left and begins its boost-drift." },
+    { "name": "fire-drone", "at_frame": 330, "criterion": "The skid has fired and the shot is visible on the course." },
+    { "name": "course-end", "at_frame": 599, "criterion": "The skid has come to rest after the throttle release, with the course behind it." }
+  ],
+  "clips": [
+    { "name": "drift-clip", "from_frame": 120, "to_frame": 240, "criterion": "The skid's heading and momentum change through the left turn and the boost-drift." }
+  ]
+}
