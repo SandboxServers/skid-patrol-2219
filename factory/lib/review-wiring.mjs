@@ -6,7 +6,7 @@
 import { factoryBotLogin, INCREMENTAL_REVIEW_ENABLED, REVIEW_BOUNDARY_PATHS, INCREMENTAL_THRESHOLDS } from './config.mjs';
 import { readThreads } from './github.mjs';
 import {
-  decideReviewMode, pinHashes, readRecord, recordCommentId, RECORD_MAX_CHARS,
+  buildRecord, decideReviewMode, incrementalPackage, pinHashes, readRecord, recordCommentId, RECORD_MAX_CHARS,
 } from './review-round.mjs';
 
 /** Is `ancestor` an ancestor of `head`? A 404 (an unknown or rewritten SHA) is "no"; other errors propagate. */
@@ -107,15 +107,122 @@ export async function reviewRoundContext({
 
 /**
  * The effects that store a review-round record after a full review. The marker is the buildRecord() marker; when it
- * is null (the record is over RECORD_MAX_CHARS) an invalid marker is written instead, so the next round reads it
- * as untrusted and runs in full. An existing bot record comment is edited in place; a second one is never posted.
+ * is null an invalid marker is written instead, saying why (`reason`), so the next round reads it as untrusted and
+ * runs in full. An existing bot record comment is edited in place; a second one is never posted.
  */
-export function reviewRecordEffects({ pr, marker, comments = [], bot = factoryBotLogin(), summary = '' }) {
+export function reviewRecordEffects({
+  pr,
+  marker,
+  comments = [],
+  bot = factoryBotLogin(),
+  summary = '',
+  reason = `it is over ${RECORD_MAX_CHARS} characters`,
+}) {
   const existing = recordCommentId({ comments, bot });
   const body = marker
     ? `Review-round record${summary ? `: ${summary}` : ''}\n\n${marker}`
-    : `Review-round record not stored: it is over ${RECORD_MAX_CHARS} characters, so the next round runs in full.\n\n<!-- skid-factory:review-round v=1 data= -->`;
+    : `Review-round record not stored: ${reason}, so the next round runs in full.\n\n<!-- skid-factory:review-round v=1 data= -->`;
   return existing
     ? [{ op: 'updateComment', id: existing, body }]
     : [{ op: 'comment', issue: pr, body }];
+}
+
+const reviewFields = (mode, triggers, changed, audit) => ({
+  review_mode: mode,
+  review_triggers: triggers,
+  review_changed: changed,
+  review_audit: audit,
+});
+
+/** What the PR's requirements are for a round that carries the previous findings: the pins are checked, not repeated. */
+const REQUIREMENTS = 'The pinned brief, plan and amendments are unchanged since the last full review (the round checked their pins against the record). They are in the spec above.';
+
+/**
+ * What cmdRun adds to a code-reviewer's prompt for this round (#122). With the switch off it returns no package and
+ * no review fields, and makes no GitHub call. With it on, the round is incremental only when the record allows it
+ * (reviewRoundContext); then the package carries the previous findings, the carried contract, the changed files, the
+ * failing checks and the open threads. A round whose checks cannot be read is full. `head` is the SHA being reviewed.
+ */
+export async function reviewRoundPlan({
+  gh,
+  pr,
+  head = null,
+  pins = {},
+  bot = factoryBotLogin(),
+  enabled = INCREMENTAL_REVIEW_ENABLED,
+  thresholds,
+  boundary,
+  auditSample,
+  nonce,
+} = {}) {
+  if (!enabled) return { incremental: undefined, review: null };
+  const ctx = await reviewRoundContext({ gh, pr, head, pins, bot, enabled, thresholds, boundary, auditSample });
+  const { decision } = ctx;
+  const triggers = [...decision.triggers];
+  if (decision.mode !== 'incremental') {
+    return { incremental: undefined, review: reviewFields('full', triggers, [], null) };
+  }
+  let tests;
+  try {
+    tests = await failingChecks(gh, head);
+  } catch {
+    // Without the checks the round would miss what is failing: it is full.
+    return { incremental: undefined, review: reviewFields('full', [...triggers, { trigger: 'untrusted-record', detail: 'checks-unreadable' }], [], null) };
+  }
+  const prev = ctx.record.record;
+  const patches = new Map(ctx.files.map((f) => [f.path, f.patch]));
+  const changed = decision.changed.map((path) => ({ path, patch: patches.get(path) ?? null }));
+  const pkg = incrementalPackage({
+    previous: prev,
+    requirements: REQUIREMENTS,
+    contract: prev.contract,
+    changed,
+    tests,
+    threads: ctx.threads.filter((t) => !t.resolved),
+    nonce,
+  });
+  return { incremental: pkg.text, review: reviewFields('incremental', triggers, decision.changed, decision.audit) };
+}
+
+/**
+ * The effects that store the round record after a full code-reviewer review of `head` (#122). The PR's comments and
+ * files are read here. The record keeps the verdict, the findings, the carried contract and the pins reviewed
+ * against; the areas it has seen carry over from the previous valid record. When something cannot be read or built,
+ * an invalid marker is written instead, so the next round runs in full. Never a second bot record: an existing one
+ * is edited in place.
+ */
+export async function reviewRecordWrite({ gh, pr, head, pins = {}, bot = factoryBotLogin(), result, at = new Date().toISOString() }) {
+  const summary = `verdict ${result.verdict}`;
+  let comments;
+  try {
+    comments = await prComments(gh, pr);
+  } catch {
+    return reviewRecordEffects({ pr, marker: null, comments: [], bot, reason: 'the PR comments could not be read' });
+  }
+  const prior = readRecord({ comments, bot, pr });
+  let files;
+  try {
+    files = await prPatches(gh, pr);
+  } catch {
+    return reviewRecordEffects({ pr, marker: null, comments, bot, reason: 'the PR files could not be read' });
+  }
+  let built;
+  try {
+    built = buildRecord({
+      pr,
+      head,
+      mode: 'full',
+      verdict: result.verdict,
+      summary: result.summary_markdown ?? '',
+      contract: result.contract ?? [],
+      comments: result.comments ?? [],
+      files,
+      pins: pinHashes(pins),
+      previous: prior.status === 'ok' ? prior.record : null,
+      at,
+    });
+  } catch (e) {
+    return reviewRecordEffects({ pr, marker: null, comments, bot, reason: `it could not be built (${String(e?.message ?? e).slice(0, 200)})` });
+  }
+  return reviewRecordEffects({ pr, marker: built.marker, comments, bot, summary });
 }
