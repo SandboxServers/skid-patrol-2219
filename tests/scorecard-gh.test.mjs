@@ -136,3 +136,26 @@ test('collect pages past 100 and rejects a bad limit', async () => {
   assert.ok(seen.some((p) => /&page=2/.test(p)));
   await assert.rejects(() => collect(gh, { limit: NaN }), /positive whole number/);
 });
+
+test('finalizeCard re-publishes when a writer lands after its PATCH, so the card keeps every run (#105)', async () => {
+  const gh = fakeGh();
+  await recordRun(gh, subject, tel(1));
+  const before = gh.comments[0].body;
+  const real = gh.req.bind(gh);
+  let raced = false;
+  gh.req = async (method, path, body) => {
+    const out = await real(method, path, body);
+    if (method === 'PATCH' && !raced && /\/issues\/comments\/\d+$/.test(path)) {
+      // A recordRun that read the card before our PATCH lands its write after it, carrying run 2 in its ledger.
+      raced = true;
+      const late = runEntry({ ...tel(2), run_id: 2 });
+      gh.comments[0].body = render({ ledger: addRun(parseLedger(before), late), facts: {}, subject });
+    }
+    return out;
+  };
+  const published = await finalizeCard(gh, subject);
+  assert.equal(gh.comments[0].body, published, 'the card on GitHub is the last roll-up finalize published');
+  const keys = parseLedger(gh.comments[0].body).runs.map((r) => r.key);
+  assert.equal(keys.length, 2, 'both runs are in the final roll-up ledger');
+  assert.ok(keys.some((k) => k.startsWith('2:')), 'the run recorded during the finalize window survives');
+});

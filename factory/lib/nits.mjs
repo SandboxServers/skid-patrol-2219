@@ -177,12 +177,20 @@ async function writeNits(gh, mutate, { create, check = [] }) {
     if (!issue) {
       if (!create) return null;
       const made = await gh.req('POST', '/repos/{repo}/issues', { title: NITS_TITLE, body: renderNits(mutate(emptyState())).body, labels: [LABELS.nits] });
+      // Two writers can both find no issue and both POST. Re-list: if an older one exists, close ours (best effort)
+      // and merge into the oldest through the normal read-modify-write path on the next attempt.
+      const oldest = await findNitsIssue(gh);
+      if (oldest && oldest.number !== made.number && oldest.number < made.number) {
+        await gh.req('PATCH', `/repos/{repo}/issues/${made.number}`, { state: 'closed' }).catch(() => {});
+        continue;
+      }
       return { number: made.number, created: true };
     }
-    const read = issue.updated_at;
+    // Compare the body, not updated_at: GitHub stamps updated_at to the second, so a same-second write is invisible to it.
+    const read = issue.body;
     const { body } = renderNits(mutate(readNits(issue.body)));
     const fresh = await gh.req('GET', `/repos/{repo}/issues/${issue.number}`);
-    if (fresh.updated_at !== read) continue;
+    if (fresh.body !== read) continue;
     await gh.req('PATCH', `/repos/{repo}/issues/${issue.number}`, { body });
     const after = await gh.req('GET', `/repos/{repo}/issues/${issue.number}`);
     const have = new Set(readNits(after.body).items.map((i) => i.key));
