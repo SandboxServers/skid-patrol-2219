@@ -6,6 +6,8 @@ import { isFactoryBranch, IMPLEMENTERS } from './effects.mjs';
 import { verifySkipReason } from './verify.mjs';
 import { isAmendment } from './contract.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
+import { fingerprint, dependencyKey } from './fingerprint.mjs';
+import { waitingText } from './dependency.mjs';
 
 /** Agent roster: lane and model per the design doc. */
 export const ROSTER = {
@@ -294,6 +296,14 @@ export function route(event, payload, ctx = {}) {
   if (event === 'pull_request') {
     const pr = payload.pull_request;
     // A merged code change to the default branch may start the docs batch. Forks count: their code merges too.
+    // A human clears an external dependency by removing its label; the next unreal run then proceeds.
+    if (payload.action === 'unlabeled' && payload.label?.name === LABELS.awaitingLore) {
+      return { wake: [], clearDependency: { issue: pr.number, headSha: pr.head?.sha, reason: 'label removed by a human' } };
+    }
+    // A closed PR, or one no longer touching a binary asset, drops its dependency with a note (see staleNote).
+    if (payload.action === 'closed' && !pr.merged && ctx.dependency?.set) {
+      return { wake: [], clearDependency: { issue: pr.number, headSha: pr.head?.sha, reason: 'pull request closed' } };
+    }
     if (payload.action === 'closed') {
       const defaultBranch = payload.repository?.default_branch ?? 'main';
       if (!pr.merged) return { wake: [], ignore: 'pull_request.closed without a merge wakes no one' };
@@ -322,11 +332,29 @@ export function route(event, payload, ctx = {}) {
   if (event === 'repository_dispatch') {
     const p = payload.client_payload ?? {};
     const subject = p.pr ? { type: 'pr', number: p.pr, headRef: p.head_ref, headSha: p.head_sha } : { type: 'none' };
+    // The probe (cli dependency-probe) found the Lore workspace matches lore-manifest.json. No model runs.
+    if (payload.action === 'dependency.cleared') {
+      if (!p.pr) return { wake: [], ignore: 'dependency.cleared without a pull request' };
+      const why = livePrRefusal(p, ctx.pr);
+      if (why) return { wake: [], ignore: why };
+      if (!ctx.dependency?.set) return { wake: [], ignore: 'no dependency is set on this pull request' };
+      if (ctx.dependency.generic) return { wake: [], ignore: 'a generic wait clears only when its label is removed' };
+      return { wake: [], clearDependency: { issue: p.pr, headSha: p.head_sha, reason: String(p.reason ?? 'the Lore workspace matches lore-manifest.json').slice(0, 200) } };
+    }
     if (payload.action === 'build.failed') {
       if (!p.pr) return { wake: [], ignore: 'build.failed without a pull request (main is fixed by a human)' };
       const why = livePrRefusal(p, ctx.pr);
       if (why) return { wake: [], ignore: why };
-      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: p, ...hostedLane(ctx.files ?? []) })] };
+      // A PR waiting on a binary asset: the integrated Unreal stage is not run and not diagnosed.
+      const dep = ctx.dependency;
+      if (p.stage === 'unreal' && dep?.set) {
+        return { wake: [], ignore: `waiting on ${waitingText(dep, p.pr)}` };
+      }
+      // An unchanged failure (same checks, tests, errors, runtime files and dependency state) is not diagnosed again.
+      const fp = fingerprint({ check: `${p.stage}`, firstStep: p.stage, logTail: p.log_tail ?? '', changed: ctx.changedShas ?? [], dependency: dependencyKey(dep) });
+      const seen = (ctx.diagnoses ?? []).find((d) => d.fingerprint === fp);
+      if (seen) return { wake: [], ignore: `same failure as diagnosis ${seen.commentId}`, sameFailure: { fingerprint: fp, diagnosis: seen, head: p.head_sha } };
+      return { wake: [wake('build-doctor', { ...subject, ...(ctx.pr?.autofix ? { autofix: true } : {}), ...(ctx.pr?.noAutofix ? { noAutofix: true } : {}) }, { data: { ...p, fingerprint: fp }, ...hostedLane(ctx.files ?? []) })] };
     }
     if (payload.action === 'review.changes') {
       // A blocking review wakes the implementer that opened a factory/ PR, or, on any other branch, the

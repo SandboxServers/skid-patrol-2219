@@ -26,6 +26,8 @@ export const LABELS = {
   factoryChanges: 'factory:changes',
   // On the bulk-fix issue that collects non-blocking nits. Never agent-applied: the issue is opened by apply.
   nits: 'factory:nits',
+  // Set while a PR waits on something a human or Lore must supply (see dependency.mjs). Integrated Unreal checks are held.
+  awaitingLore: 'awaiting:lore',
 };
 
 export const KINDS = ['systems', 'content', 'story', 'bug', 'chore'];
@@ -61,7 +63,16 @@ export const STATUS = {
   perf: 'factory/perf',
   // Advisory: verify's evidence is proof for the human, never a stand-in for the tests. Do not make it required.
   verify: 'factory/verify',
+  // The integrated Unreal checks: pending while a dependency is set ("Waiting on …"), success or failure otherwise.
+  unreal: 'factory/unreal',
 };
+
+/**
+ * External dependency kinds a PR can wait on. `lore`: a binary asset change is not yet in the CI Lore workspace.
+ * Extension point: a `human` kind (a decision or action that is not Lore) would be added here with its own
+ * clearing rule in dependency.mjs. Until then only `lore` is recorded; a label with no record is a generic wait.
+ */
+export const DEPENDENCY_KINDS = ['lore'];
 
 /**
  * Verify is built but gated off. Its capture needs a game-side hook (fixed-step simulation, frame-indexed input

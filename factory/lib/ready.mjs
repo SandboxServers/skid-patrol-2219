@@ -45,6 +45,10 @@ export function readyPlan({ pr, statuses, files, comments, reviewers, ci, eviden
   const optedIn = autofixOn({ labels: (pr.labels ?? []).map((l) => l.name ?? l), author: pr.user?.login });
   if (!isFactoryBranch(pr.head?.ref ?? '') && !optedIn) return no(`not a factory branch and its author is not set to autofix (or it is labelled ${LABELS.noAutofix}); its human author already knows`);
   if ((pr.labels ?? []).some((l) => (l.name ?? l) === 'factory:halted')) return no('halted');
+  // A PR waiting on an external dependency (Lore) is never announced: its integrated checks have not run.
+  if ((pr.labels ?? []).some((l) => (l.name ?? l) === LABELS.awaitingLore)) return no('waiting on an external dependency (awaiting:lore); integrated checks have not run');
+  const unrealPending = (statuses ?? []).some((s) => s.context === STATUS.unreal && s.state === 'pending');
+  if (unrealPending) return no(`${STATUS.unreal} is pending (waiting on an external dependency)`);
   if (!reviewers.length) return no('FACTORY_REVIEWERS is not set');
   const sha = pr.head.sha;
   if (comments.some((b) => String(b).includes(readyMarker(sha)))) return no(`already announced for ${sha.slice(0, 12)}`);

@@ -39,7 +39,8 @@ Every factory run passes `--autocompact`, so its context compacts at 200k tokens
 | PR opened / ready | test-engineer (Windows; hosted when every changed file is harness: `factory/`, `plugins/`, `tests/`, `docs/`, `.github/`, non-Unreal `scripts/`, root `.md`/`.json`; not on the factory's own `factory/pr-<n>-*` PRs) + code-reviewer (hosted) | |
 | PR pushed | code-reviewer; originality-reviewer when story or art-brief files change | hosted |
 | `review.changes` dispatch (a blocking review on a `factory/` branch) | the implementer that opened the PR; Haiku for rounds 1 to 4, Sonnet for 5 to 7 | its lane |
-| `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor | Windows |
+| `build.failed` dispatch on a PR (still open, not halted, not a fork, at the failed commit) | build-doctor, unless a [dependency wait](#external-dependencies) holds the Unreal stage or the failure fingerprint matches an earlier diagnosis (then one "Same failure" comment, no wake) | Windows |
+| `build.failed` with stage `unreal` while an `awaiting:lore` wait is set | none: ignored as `waiting on <thing>`; source-only (`harness`) failures still route | none |
 | Factory CI succeeded | the factory builds and captures perf; perf-sentinel runs only to explain a regression | Windows |
 | `verify.requested` dispatch (after the reviewers, perf, tests and CI are green on a head commit). Off in this build: `VERIFY_ENABLED = false` in `factory/lib/config.mjs`, so nothing is dispatched and the route ignores one | verify (captures evidence; a route-decided skip stays on hosted and sets the status without a model) | Windows editor, or hosted when skipped |
 | `playtest.reported` dispatch | playtest-analyst | hosted |
@@ -126,6 +127,46 @@ A finding is a conversation on its line, not a line in the review body. The logi
 - **Permissions.** Reading threads (GraphQL `reviewThreads`) and resolving them (`resolveReviewThread`) both use the factory App's pull-requests permission, which it already needs to post reviews. No new permission is requested. If a resolve is refused, check that permission on the App.
 - **Dry run.** `node factory/cli.mjs apply --agent code-reviewer --wake '<json>' --result result.json --threads threads.json --dry-run` lists what the reviewer would post, reply to and resolve, with no GitHub calls. `threads.json` is an array of threads as `threads.mjs` normalises them.
 - **Known gap.** A resolve is planned before it is sent. If one fails, the thread stays open: the status and dismissal holds still catch it, so the PR is not shown green, but `review.changes` was planned on the earlier view and is not sent again. A human (or the next push) unblocks it.
+
+## External dependencies
+
+A PR can be blocked on something only a person or Lore can supply: a binary map that must be submitted to Lore and reach the CI workspace. The factory records that once, says what it waits for and who acts, and stops re-running the integrated Unreal checks until it clears (#62).
+
+**The record.** Two things, both on the PR:
+
+- the label `awaiting:lore` (`factory/lib/labels.mjs`), for people to see and filter;
+- one factory-signed dependency comment with a hidden marker (`<!-- skid-factory:dependency b64=… -->`). Only the factory bot's comment counts; a marker typed by anyone else is ignored. The comment holds the kind, the "waiting for" line, who acts, the clearing rule, the assets, and the set time and head SHA. It is edited in place, never re-posted.
+
+The kinds are named in `DEPENDENCY_KINDS` (`factory/lib/config.mjs`): `lore` only. `human` is the extension point for a decision or action that is not Lore.
+
+A label with no matching bot comment is a human-set generic wait: it still holds the Unreal stage, and it clears only when the label is removed.
+
+**Who sets it.** content-builder, when it lists `lore_assets` (the PR starts waiting); build-doctor, when its result sets `awaiting` (`{kind, waiting_for, who_acts}` in `factory/schemas/build-doctor.json`; `apply` writes the label and comment); or a person, by adding the label.
+
+**Who acts.** For `lore`, the reviewers in `FACTORY_REVIEWERS` (or a note that none is set): "a human submits <assets> to Lore from the editor, updates `lore-manifest.json`, and syncs the CI workspace".
+
+**While it is set.**
+
+- The `unreal` job runs a cheap probe first (`node factory/cli.mjs dependency-probe`). While waiting it skips the Lore content check, compile and automation tests, and posts a notice naming the wait. The `harness` job (`npm test`, story validate, originality, workflow lint) runs as normal.
+- The `factory/unreal` status is `pending` with "Waiting on Lore: …; a human acts (#N)". `readyPlan` never announces a PR with the label or a pending `factory/unreal`.
+- `build.failed` with stage `unreal` is ignored with the reason "waiting on <thing>". A `harness` failure still reaches build-doctor.
+- Code-reviewer and test-engineer are told the known state ("integrated checks are waiting on <thing>; do not report that as a defect") and still review the diff.
+
+**Clearing.**
+
+- A person removes the `awaiting:lore` label. The `unlabeled` event clears the record and the comment, moves `factory/unreal` to success, and the next Factory CI run runs the integrated checks. (Open question 2 chose the label alone, not a comment command.)
+- The probe clears it on its own when every changed binary asset in `lore-manifest.json` has its `lore_revision` confirmed in the CI workspace (`SKID_LORE_REVISIONS`, a repository variable listing the revisions the workspace reports) and the file's SHA-256 equals the manifest's. The probe fails closed: a missing file, a differing hash, an unconfirmed revision, or an unset `SKID_LORE_REVISIONS` keeps the wait. It reads `SKID_LORE_WORKSPACE` (repository variable). A `dependency.cleared` dispatch then comes from a separate job that holds the App token; the self-hosted job never does.
+- A PR that closes, or that no longer changes any binary asset, is cleared with a note.
+- A new push re-evaluates: the probe runs each time the `unreal` job runs.
+
+**Failure fingerprint.** `factory/lib/fingerprint.mjs` hashes canonical JSON of: the check (the stage), the failed tests (sorted; the first failing step if none parse), the normalized first error per failed test, the runtime changed files with their blob SHAs (`PERF_PATHS`, plus `lore-manifest.json`), and the dependency key (`none` or the kind, the awaited set and the revision).
+
+- Normalization strips timestamps, durations, run ids, workspace and checkout paths, GUIDs, hex addresses, SHAs and float noise. Numbers are kept only on `MAP DEFECT` lines, which are asserted values.
+- A doctor result stores its fingerprint in a hidden marker (`<!-- skid-factory:failure fp=… run=… head=… -->`) on its diagnosis comment. A dropped result (the PR moved while it ran) stores nothing.
+- A `build.failed` whose fingerprint matches the newest diagnosis does not wake the doctor. One "Same failure as <diagnosis>" comment is posted and then edited with the count. A suppressed repeat is not a hop and not a fix round.
+- A clear changes the dependency key, so the next real failure is a new fingerprint and the doctor may run once on it.
+
+**Known limits.** Docs-only and comment-only pushes leave the fingerprint alone, because only runtime paths (`PERF_PATHS`) and `lore-manifest.json` count. A push that changes a runtime file changes its blob SHA, so the next failure gets a new fingerprint and the doctor may run again once the wait is clear (the replay in `tests/dependency-55.test.mjs` pushes a C++ change and stays suppressed only because the wait is set). The fingerprint check is the stage, not stage and job. The Lore revision probe needs `SKID_LORE_REVISIONS` until #63 supplies a revision query.
 
 ## Ready for review
 

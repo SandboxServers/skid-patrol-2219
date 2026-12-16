@@ -63,8 +63,14 @@ jobs:
     if: needs.scope.outputs.runtime == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, windows, unreal-build]   # any build runner; the editor runner also carries this label
     timeout-minutes: 120
+    # Read-only. The probe reads the PR's labels and bot comments; nothing here writes to GitHub.
     permissions:
       contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      cleared: ${{ steps.dep.outputs.cleared }}
+      reason: ${{ steps.dep.outputs.reason }}
     defaults:
       run:
         shell: pwsh
@@ -72,14 +78,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # While a PR waits on an external dependency (a binary asset not yet in the CI Lore workspace), the
+      # integrated checks below are skipped and the job says why. Source-only checks run in the harness job.
+      - id: dep
+        name: Dependency probe
+        if: github.event_name == 'pull_request'
+        run: node factory/cli.mjs dependency-probe --pr $env:PR
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+          SKID_LORE_WORKSPACE: ${{ vars.SKID_LORE_WORKSPACE }}
+          SKID_LORE_REVISIONS: ${{ vars.SKID_LORE_REVISIONS }}
+      - name: Waiting on a dependency
+        if: steps.dep.outputs.waiting == 'true'
+        run: Write-Output "::notice::Integrated Unreal checks skipped, waiting on $env:WAITING_FOR. Source-only checks ran in the harness job."
+        env:
+          WAITING_FOR: ${{ steps.dep.outputs.waiting_for }}
       - name: Lore content
+        if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/lore/sync-content.ps1
       - name: Compile Win64
+        if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/unreal/build.ps1 *>&1 | Tee-Object -FilePath ci-build-win64.log
       # LINUX_MULTIARCH_ROOT is the runner machine's variable, which a workflow `if:` cannot see (the env
       # context holds only what the workflow sets), so the check runs in the shell. Set the repository
       # variable SKID_REQUIRE_LINUX=1 to make a missing toolchain fail the run instead of skipping.
       - name: Compile Linux
+        if: steps.dep.outputs.waiting != 'true'
         run: |
           if (-not $env:LINUX_MULTIARCH_ROOT) {
             if ($env:SKID_REQUIRE_LINUX -eq '1') { Write-Error 'Linux build required (SKID_REQUIRE_LINUX=1), but LINUX_MULTIARCH_ROOT is not set on this runner. Install the UE Linux cross-compile toolchain and restart the runner service.'; exit 1 }
@@ -90,6 +118,7 @@ jobs:
         env:
           SKID_REQUIRE_LINUX: ${{ vars.SKID_REQUIRE_LINUX }}
       - name: Automation tests
+        if: steps.dep.outputs.waiting != 'true'
         run: pwsh -NoProfile -File scripts/unreal/test.ps1 *>&1 | Tee-Object -FilePath ci-test.log
       - name: Keep logs
         if: failure()
@@ -143,3 +172,39 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           ACTOR: ${{ github.actor }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  # The probe cleared a wait (the CI Lore workspace matches lore-manifest.json). The App token is used only here,
+  # never in the self-hosted build job. Routing then removes the label and records the clear on the dependency comment.
+  report-dependency:
+    needs: unreal
+    if: github.event_name == 'pull_request' && needs.unreal.result == 'success' && needs.unreal.outputs.cleared == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted dispatch code, not the PR's
+          sparse-checkout: factory
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Dispatch dependency.cleared
+        if: steps.app.outputs.token != ''
+        run: |
+          PAYLOAD=$(jq -n --argjson pr "$PR" --arg sha "$HEAD_SHA" --arg reason "$REASON" \
+            '{pr:$pr, head_sha:$sha, reason:$reason}')
+          node factory/cli.mjs dispatch --type dependency.cleared --payload "$PAYLOAD" --thread "$PR" --actor "$ACTOR"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REASON: ${{ needs.unreal.outputs.reason }}
+          ACTOR: ${{ github.actor }}
