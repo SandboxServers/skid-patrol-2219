@@ -1,9 +1,10 @@
 {"type":"object","additionalProperties":false,"required":["verdict","summary_markdown","contract","comments","thread_resolutions"],
  "properties":{
   "verdict":{"type":"string","enum":["pass","changes"]},
+  "needs_full_review":{"type":"string","maxLength":300,"description":"Incremental round only: why this round needs a full review (one sentence). Omit when the incremental review is enough. Ignored on a full review."},
   "summary_markdown":{"type":"string","maxLength":10000},
   "contract":{"type":"array","maxItems":40,"description":"Pass 1: the rules and acceptance criteria the change must keep, each with where it is stated.","items":{"type":"object","additionalProperties":false,"required":["rule","source"],
-    "properties":{"rule":{"type":"string","maxLength":400},"source":{"type":"string","maxLength":200}}}},
+    "properties":{"rule":{"type":"string","maxLength":400},"source":{"type":"string","maxLength":200},"carried":{"type":"boolean","description":"Incremental round only: true when the rule was carried from the previous review and not re-checked, because no file it depends on changed. Omit on a full review."}}}},
   "comments":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["path","line","body","severity","lenses"],
     "properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"start_line":{"type":"integer","minimum":1,"description":"Optional first line of a range ending at line, in the same diff hunk. Omit for a single line."},"body":{"type":"string","maxLength":4000},
       "severity":{"type":"string","enum":["blocking","nit"],"description":"blocking only with a blocking_reason; everything else is a nit."},

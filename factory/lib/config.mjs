@@ -149,3 +149,36 @@ export const PROBE_TIMEOUT_S = 5;
 /** Stage 0 (before checkout) budget and whole-preflight budget, seconds. A preflight over the kill limit is workspace_corrupt. */
 export const PREFLIGHT_BUDGET_S = 30;
 export const PREFLIGHT_KILL_S = 60;
+
+// Incremental review (#122, docs/factory.md#incremental-review). Part 1 only defines the rules: nothing reads
+// these yet, so every review round is full and runtime behaviour is unchanged while the switch is off.
+/** Rollout switch. Off: every review round is a full review. Turned on in a separate change, after the report shows the data. */
+export const INCREMENTAL_REVIEW_ENABLED = false;
+/** Fraction of incremental rounds that also get a shadow full review, so missed findings can be counted. 0 = none. */
+export const INCREMENTAL_AUDIT_RATE = 0;
+/**
+ * Escalation sizes, measured on the PR's own change since the last full review (added plus deleted lines, changed
+ * files). Starting values, not tuned: a round over any one of them is a full review.
+ */
+export const INCREMENTAL_THRESHOLDS = { lines: 300, files: 10, baselinePercent: 0.5 };
+/**
+ * Paths whose change forces a full review: trust and architecture boundaries (tokens, permissions, workflow
+ * triggers, routing, effects, the reviewer's own prompt and schema, runner setup). Globs: `**` any depth, `*` one segment.
+ */
+export const REVIEW_BOUNDARY_PATHS = [
+  '.github/**',
+  'factory/lib/routes.mjs',
+  'factory/lib/effects.mjs',
+  'factory/lib/actions.mjs',
+  'factory/lib/policy.mjs',
+  'factory/cli.mjs',
+  'factory/schemas/**',
+  'plugins/skid-factory/agents/**',
+  'plugins/skid-factory/hooks/**',
+  '.claude/**',
+  'scripts/setup/**',
+  '.mcp.json',
+  'package.json',
+];
+/** Caps on the incremental prompt (#122 table): previous comments, characters per comment, carried rules, failing test names. */
+export const INCREMENTAL_LIMITS = { previousComments: 30, commentChars: 1500, contractRules: 40, failingTests: 40 };
