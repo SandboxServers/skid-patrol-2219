@@ -227,10 +227,6 @@ test('check-subcommands sees doctor in the CLI table, and passes when a workflow
   // Once the base has doctor, nothing needs declaring.
   assert.equal(checkSubcommands({ headSource: src, baseSource: src, workflows: wf, body: '' }).ok, true);
 });
-  assert.equal(ok.ok ?? ok.missing?.length === 0, true, JSON.stringify(ok));
-  const bad = checkSubcommands({ headSource: base, baseSource: base, workflows: wf, body: '' });
-  assert.notEqual(JSON.stringify(bad), JSON.stringify(ok));
-});
 
 test('docs/factory.md documents the doctor subcommand', async () => {
   const { readFile } = await import('node:fs/promises');
