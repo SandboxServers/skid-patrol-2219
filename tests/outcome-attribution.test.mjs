@@ -200,11 +200,45 @@ test('mark-started writes out/agent-started.json with the hop, round and agent',
 
 test('the workflow marks the agent started before it runs and records the failed step', () => {
   const wf = readFileSync(join(ROOT, '.github/workflows/factory.yml'), 'utf8');
-  assert.match(wf, /node factory\/cli\.mjs mark-started/);
   assert.match(wf, /Record failed step/);
   assert.match(wf, /failed-step\.json/);
   assert.match(wf, /id: lore/);
-  const mark = wf.indexOf('node factory/cli.mjs mark-started');
+  // The marker is written inline, never by the checkout's cli.mjs: a branch cut before mark-started existed would exit 64.
+  assert.doesNotMatch(wf, /node factory\/cli\.mjs mark-started/);
+  assert.match(wf, /out\/agent-started\.json/);
+  const mark = wf.indexOf('out/agent-started.json');
   const run = wf.indexOf('Run agent (read-only token)');
-  assert.ok(mark > 0 && run > mark, 'mark-started runs before the agent');
+  assert.ok(mark > 0 && run > mark, 'the marker is written before the agent runs');
+});
+
+test('the hosted inline marker writes the same record as cmdMarkStarted, with no cli.mjs mark-started', () => {
+  const wf = readFileSync(join(ROOT, '.github/workflows/factory.yml'), 'utf8');
+  const m = wf.match(/^ {10}node -e '(.+)'$/m);
+  assert.ok(m, 'the hosted job has an inline node -e marker writer');
+  const dir = mkdtempSync(join(tmpdir(), 'inline-mark-'));
+  mkdirSync(join(dir, 'out'));
+  const env = { ...process.env, WAKE: JSON.stringify(WAKE) };
+  const inline = spawnSync(process.execPath, ['-e', m[1]], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(inline.status, 0, inline.stderr);
+  const written = JSON.parse(readFileSync(join(dir, 'out/agent-started.json'), 'utf8'));
+  const outDir = join(dir, 'cli');
+  const cli = spawnSync(process.execPath, [join(ROOT, 'factory/cli.mjs'), 'mark-started', '--wake', JSON.stringify(WAKE), '--out', outDir], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const reference = JSON.parse(readFileSync(join(outDir, 'agent-started.json'), 'utf8'));
+  assert.deepEqual(Object.keys(written).sort(), Object.keys(reference).sort());
+  assert.equal(written.agent, reference.agent);
+  assert.equal(written.hop, reference.hop);
+  assert.equal(written.round, reference.round);
+  assert.ok(written.started_at, 'started_at is recorded');
+});
+
+test('the inline marker tolerates a wake with no hop or round', () => {
+  const wf = readFileSync(join(ROOT, '.github/workflows/factory.yml'), 'utf8');
+  const m = wf.match(/^ {10}node -e '(.+)'$/m);
+  const dir = mkdtempSync(join(tmpdir(), 'inline-mark-bare-'));
+  mkdirSync(join(dir, 'out'));
+  const r = spawnSync(process.execPath, ['-e', m[1]], { cwd: dir, encoding: 'utf8', env: { ...process.env, WAKE: '{"agent":"triage"}' } });
+  assert.equal(r.status, 0, r.stderr);
+  const written = JSON.parse(readFileSync(join(dir, 'out/agent-started.json'), 'utf8'));
+  assert.deepEqual({ agent: written.agent, hop: written.hop, round: written.round }, { agent: 'triage', hop: null, round: 0 });
 });

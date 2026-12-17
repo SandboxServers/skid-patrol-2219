@@ -116,7 +116,7 @@ export function readState({ wake = {}, outDir, env = {} }) {
   const resultValid = hasResult ? (result !== null && resultIsValid(agent, result)) : undefined;
   const publishFailed = env.PUSH_OUTCOME === 'failure' || env.APPLY_OUTCOME === 'failure' || env.JOB_STATUS === 'failure';
   const cls = failure?.error_class;
-  // The marker is written by `cli.mjs mark-started` just before the agent runs. Without it, no model call started.
+  // The marker is written by the workflow just before the agent runs (inline, same record as `cli.mjs mark-started`). Without it, no model call started.
   const agentStarted = readOptional(join(outDir, 'agent-started.json')) !== null;
   // The workflow step that failed before the agent started (`Record failed step`). Only the step name is recorded.
   const failedStepFile = readOptional(join(outDir, 'failed-step.json'));

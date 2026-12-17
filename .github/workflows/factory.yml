@@ -190,9 +190,14 @@ jobs:
           WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ github.token }}
       # The agent-started marker (#197): written just before the model runs, so a failure before it is never agent_failed.
+      # Written inline, not by `cli.mjs mark-started`: this checkout is the pull request's own code, and a branch cut before
+      # that subcommand existed has no such command (it exits 64 and the job would fail before the agent runs). The record
+      # has the same shape as cmdMarkStarted (tests/outcome-attribution.test.mjs runs this line and compares them).
       - name: Mark agent started
         id: mark
-        run: node factory/cli.mjs mark-started --wake "$WAKE" --out out
+        run: |
+          mkdir -p out
+          node -e 'const fs = require("node:fs"); const w = JSON.parse(process.env.WAKE || "{}"); const int = (v, d) => (Number.isInteger(v) ? v : d); fs.writeFileSync("out/agent-started.json", JSON.stringify({ agent: w.agent ?? null, hop: int(w.hop, null), round: int(w.round, 0), started_at: new Date().toISOString() }, null, 2) + "\n");'
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
       - name: Run agent (read-only token)
@@ -473,9 +478,19 @@ jobs:
         run: |
           "at=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_OUTPUT
       # The agent-started marker (#197): written only here, just before the model can run. Finalize reads it, so a run
-      # that fails before this point is infrastructure_failed, never agent_failed.
+      # that fails before this point is infrastructure_failed, never agent_failed. Written inline, not by
+      # `cli.mjs mark-started`: a branch cut before that subcommand existed would fail here (exit 64) before the agent runs.
+      # The record has the same shape as cmdMarkStarted.
       - name: Mark agent started
-        run: node factory/cli.mjs mark-started --wake "$env:WAKE" --out out
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wake = $env:WAKE | ConvertFrom-Json
+          $hop = $null
+          if ($null -ne $wake.hop) { $hop = [int]$wake.hop }
+          $round = 0
+          if ($null -ne $wake.round) { $round = [int]$wake.round }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          [ordered]@{ agent = $wake.agent; hop = $hop; round = $round; started_at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath out/agent-started.json -Encoding utf8
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
       - name: Run agent (read-only token)
