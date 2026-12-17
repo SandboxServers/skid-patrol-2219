@@ -832,6 +832,26 @@ A `factory/*` branch cut before the manifest carried `lore_revision` (#198) stil
 
 **A push moves the PR head.** When the resume pushes to a pull request's branch, the PR's head SHA changes. A result recorded against the old head is dropped as stale (`staleReason` in `cli.mjs`). This is an open decision: the apply step does not yet allow the new tip for a resumed PR. See [Results are bound to the commit](#results-are-bound-to-the-commit).
 
+## Doctor (#203)
+
+`node factory/cli.mjs doctor --issue <n>` prints one read-only report on an issue's factory state, for a human who asks "why is this stuck?". It makes no model call, no GitHub write and no label change, and it always exits 0: a read that fails is listed under `unreadable` and the rest of the report still prints. A missing `GH_TOKEN`, a bad `--issue` or a 404 is reported as text too. A bare `--issue` (or one that is not a number) prints the usage line.
+
+The fields, in order (`factory/lib/doctor.mjs`):
+
+| Field | What it shows |
+|---|---|
+| `issue` | Number, title and labels, or `unreadable` |
+| `approval`, `approved at` | Whether `spec:approved` is on the issue and when a human last added it |
+| `pin`, `pinned hashes` | The pinned brief, plan and amendment hashes, and whether the issue text still matches them (`mismatch` names the reason) |
+| `branch`, `manifest` | The branch the work sits on (`factory/issue-<n>`, or the open PR's head) and its `lore-manifest.json` shape: `current`, `legacy`, `invalid` or `absent` |
+| `pull request` | The open PR for the branch and its head SHA |
+| `last run`, `runner`, `slot`, `outcome`, `failed_step` | The newest run on the scorecard (issue and PR cards, bot-written only) |
+| `class`, `recovery`, `scope`, `human action` | The infrastructure class of that run, its recovery, and the `RECOVERY` table's scope and human action (`factory/lib/infra.mjs`); `n/a` when the run had no infra failure |
+| `last useful progress` | The newest of a commit on head, a resolved review thread, a closed blocker or passing CI on head, with its age; the same clock as the stall check (#201) |
+| `unreadable` | Every read that failed, by name, or `none` |
+
+Reads that fail show as `unknown`, never as `not approved` or `none`. The reads run through a proxy that refuses every non-GET request, every GraphQL mutation and every upload before it leaves the process, so the command cannot write even by accident. Tests: `tests/doctor.test.mjs`. Doctor is not called from any workflow; it is for a human at a terminal.
+
 ## Runner pools
 
 Windows work splits in two by what it needs. `ROSTER` lanes stay `hosted`/`windows`; `runsOn()` in `routes.mjs` picks the runner labels per wake and the route output carries them as `runs_on`.
