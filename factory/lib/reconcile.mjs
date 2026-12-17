@@ -106,7 +106,15 @@ const isScanRun = (r) => r.name === SCAN_WORKFLOW || r.path === '.github/workflo
 const short = (sha) => String(sha ?? '').slice(0, 7);
 /** Items a human must act on next: they are not stalled, whatever their progress. */
 const HUMAN_WAITING = [LABELS.ready, LABELS.awaitingLore, LABELS.blocker, LABELS.noAutofix, LABELS.specReady];
-const waitingOnHuman = (x) => HUMAN_WAITING.some((l) => (x.labels ?? []).includes(l));
+/**
+ * spec:ready means "waiting for your approval". Nothing removes it on approval, so an approved issue can still carry
+ * it (a decomposed child, or the parent itself): once spec:approved is present, spec:ready no longer means waiting.
+ */
+const waitingOnHuman = (x) => {
+  const labels = x.labels ?? [];
+  const approvedNow = labels.includes(LABELS.specApproved);
+  return HUMAN_WAITING.some((l) => labels.includes(l) && !(l === LABELS.specReady && approvedNow));
+};
 const AREA_PREFIX = 'area:';
 
 /** Attempts recorded in the tracking comment: item key -> { n, at }. */

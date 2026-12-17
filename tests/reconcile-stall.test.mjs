@@ -172,6 +172,15 @@ test('stall: blocked children (open or unread blockers) and decomposed parents g
   assert.deepEqual(stallKeys(reconcile(s, NOW)), []);
 });
 
+test('stall: an approved issue that still carries spec:ready is not human-waiting; spec:ready alone still is', () => {
+  // spec:ready is never removed on approval (decomposed children and the parent keep it), so it must not hide a stall.
+  const stillReady = approved(12, { labels: ['spec:ready', 'spec:approved', 'area:factory'] });
+  assert.deepEqual(stallKeys(reconcile(snapshot({ issues: [stillReady] }), NOW)), ['stalled:12']);
+  // Not yet approved: spec:ready means waiting for the human's approval, so no stall finding.
+  const awaiting = approved(13, { labels: ['spec:ready', 'area:factory'] });
+  assert.deepEqual(stallKeys(reconcile(snapshot({ issues: [awaiting] }), NOW)), []);
+});
+
 test('stall: an approved issue with an open linked pull request is judged through the pull request only', () => {
   const s = snapshot({
     issues: [approved(12)],
