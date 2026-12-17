@@ -5,6 +5,9 @@
 //
 // The current shape has a top-level `lore_revision` (64 hex) and an `assets` array. A manifest without the top-level
 // revision is the legacy shape: scripts/lore/sync-content.ps1 refuses it, so the factory refuses it earlier.
+//
+// The resume check (#199, resume-check-gh.mjs) uses `isLegacyManifest` and `resumePlan` to merge the default branch into
+// such a branch, and `classifyConflicts` to name the paths of a merge that cannot be resolved.
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 
@@ -33,4 +36,33 @@ export function manifestProblem(text) {
     if (typeof asset.sha256 !== 'string' || !HEX64.test(asset.sha256)) return `lore-manifest.json assets[${i}] sha256 is not a 64-character hex digest`;
   }
   return null;
+}
+
+/**
+ * Sort the paths a resume merge left unmerged (#199). `Content/**` is an asset, `lore-manifest.json` is the manifest,
+ * anything else is text. Each list keeps the order git printed.
+ * @returns {{ assets: string[], manifest: string[], text: string[] }}
+ */
+export function classifyConflicts(paths) {
+  const out = { assets: [], manifest: [], text: [] };
+  for (const p of paths ?? []) {
+    const path = String(p);
+    if (path.startsWith('Content/')) out.assets.push(path);
+    else if (path === 'lore-manifest.json') out.manifest.push(path);
+    else out.text.push(path);
+  }
+  return out;
+}
+
+/**
+ * What a resume check does with a branch, from its lore-manifest.json text (#199). A legacy manifest (no top-level
+ * lore_revision) is merged with the default branch; anything else is left alone. A missing or unparseable file is
+ * left alone too: the Resolve manifest step names that problem, and a merge would not fix it.
+ * @returns {{ action: 'merge'|'unchanged', reason: string }}
+ */
+export function resumePlan(text) {
+  let m;
+  try { m = JSON.parse(text); } catch { return { action: 'unchanged', reason: 'lore-manifest.json is missing or not JSON; the Resolve manifest step names the problem' }; }
+  if (isLegacyManifest(m)) return { action: 'merge', reason: 'legacy manifest (no top-level lore_revision)' };
+  return { action: 'unchanged', reason: 'the manifest already has the current shape' };
 }

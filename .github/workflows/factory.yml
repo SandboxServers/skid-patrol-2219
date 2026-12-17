@@ -78,6 +78,7 @@ jobs:
       windows: ${{ steps.route.outputs.windows }}
       ready: ${{ steps.route.outputs.ready }}   # the wakes the ready job can check (PR reviewers only)
       decompose: ${{ steps.route.outputs.decompose }}   # issue number of an approved, decomposed plan (#92); no agent
+      resume: ${{ steps.route.outputs.resume }}   # Windows-lane wakes on a factory branch the resume check reads first (#199)
     steps:
       - uses: actions/checkout@v4
         with:
@@ -133,6 +134,58 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+  # Brings a factory branch up to date with the default branch before its Windows agent runs (#199). Hosted, not
+  # self-hosted: it runs git only, never an agent, and its code (the cli and the git helper) comes from the default
+  # branch. It runs only for a Windows-lane wake on a factory branch; a branch whose lore-manifest.json already pins a
+  # lore revision is left alone. A conflict on Content/** or lore-manifest.json pushes nothing, exits non-zero (so
+  # agent-windows is skipped) and leaves out/infra.json (manifest_invalid) for apply to record.
+  resume-check:
+    needs: route
+    if: >-
+      needs.route.result == 'success' &&
+      needs.route.outputs.resume != '' && needs.route.outputs.resume != '[]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # fallback token only: pushes the default branch merged into the factory branch (the App token is preferred, passed below)
+    # One merge at a time per branch. cancel-in-progress is false so a second wake waits and then finds the manifest current.
+    concurrency:
+      group: factory-resume-${{ matrix.resume.branch }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        resume: ${{ fromJSON(needs.route.outputs.resume) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}   # trusted default-branch code
+          sparse-checkout: factory
+          fetch-depth: 0       # the merge needs the branch history; the git helper fetches the branches itself
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: app
+        if: vars.FACTORY_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.FACTORY_APP_ID }}
+          private-key: ${{ secrets.FACTORY_APP_PRIVATE_KEY }}
+      - name: Merge the default branch into a legacy-manifest factory branch
+        run: node factory/cli.mjs resume-check --branch "$BRANCH" --default "$DEFAULT_BRANCH" --out out
+        env:
+          BRANCH: ${{ matrix.resume.branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('out/infra.json') != ''
+        with:
+          name: factory-${{ matrix.resume.agent }}
+          path: out/
+          retention-days: 14
 
   agent-hosted:
     needs: route
@@ -246,10 +299,14 @@ jobs:
           if-no-files-found: ignore
 
   agent-windows:
-    needs: route
-    # Self-hosted box: never for forks (route ignores them too; this is the belt to its braces).
+    needs: [route, resume-check]
+    # resume-check (#199) runs first on a factory branch. A skipped check (nothing to resume) lets the agent run; a
+    # failed or conflicted one (manifest_invalid, nothing pushed) stops it, and apply records the infra.json it left.
+    # always() is needed so a skipped resume-check does not skip this job too.
     if: >-
+      always() && needs.route.result == 'success' &&
       needs.route.outputs.windows != '' && needs.route.outputs.windows != '[]' &&
+      (needs.resume-check.result == 'success' || needs.resume-check.result == 'skipped') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # The route job names the runner pool per wake: the editor/perf runner (label unreal, one machine, one
     # editor) or any build runner (label unreal-build). A runner takes one job at a time, so the single editor
@@ -325,10 +382,12 @@ jobs:
       # job-level env would override it. A runner with none gets 8001.
       - name: Default the MCP port
         run: if (-not $env:SKID_MCP_PORT) { "SKID_MCP_PORT=8001" | Add-Content $env:GITHUB_ENV }
-      # The exact commit the event named, never whatever the branch points at by now.
+      # The exact commit the event named, never whatever the branch points at by now. A resumed wake (#199) checks out
+      # its branch instead: the resume-check job has just pushed the default branch merged into it. Only a pull request's
+      # branch is checked out that way: an issue's factory/issue-<n> may not exist yet on its first run.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.wake.subject.headSha || matrix.wake.subject.headRef || github.event.repository.default_branch }}
+          ref: ${{ (matrix.wake.subject.type == 'pr' && matrix.wake.resume) || matrix.wake.subject.headSha || matrix.wake.subject.headRef || github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
       - name: Configure git identity
@@ -780,7 +839,7 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
   apply:
-    needs: [route, agent-hosted, agent-windows]
+    needs: [route, resume-check, agent-hosted, agent-windows]
     if: always() && needs.route.outputs.count != '' && needs.route.outputs.count != '0'
     runs-on: ubuntu-latest
     permissions:

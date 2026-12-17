@@ -27,7 +27,8 @@ import { createHash } from 'node:crypto';
 import { candidates, escapeBlock, extractPaths } from './lib/escape.mjs';
 import { diagnosesOf } from './lib/fingerprint.mjs';
 import { dependencyState, latestDependencyRecord, clearDependencyEffects, setDependencyEffects, probeLore, staleNote, unrealStatusFor } from './lib/dependency.mjs';
-import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor } from './lib/routes.mjs';
+import { route, classifySender, ROSTER, kindsOf, amendNotice, amendMarker, projectOnlyFor, resumeBranchOf } from './lib/routes.mjs';
+import { resumeCheck } from './lib/resume-check-gh.mjs';
 import { incomingHop, nextHop, marker, latestHop, latestRound, parseMarkers } from './lib/hop.mjs';
 import { validate, stripUnknown, readyErrors } from './lib/validate.mjs';
 import { planEffects, pushPlan, pushMode, stopEffects, perfStatus, perfReport, IMPLEMENTERS, readyOffEffect, docsDuplicateEffects, escapeCheckFor } from './lib/effects.mjs';
@@ -492,9 +493,13 @@ export async function cmdRoute(a, { gh: given } = {}) {
     }
   }
   summary(`Waking: ${wake.map((w) => `${w.agent} (${w.lane}, hop ${hop})`).join(', ')}`);
-  setOutput('wake', wake);
+  // A Windows-lane wake on a factory branch carries `resume: <branch>` (#199): the resume check runs before the agent
+  // and the agent checks out the branch after it. `resume` lists those wakes for the resume-check job.
+  const routed = wake.map((w) => (resumeBranchOf(w) ? { ...w, resume: resumeBranchOf(w) } : w));
+  setOutput('wake', routed);
   setOutput('count', String(wake.length));
-  for (const lane of ['hosted', 'windows']) setOutput(lane, wake.filter((w) => w.lane === lane));
+  for (const lane of ['hosted', 'windows']) setOutput(lane, routed.filter((w) => w.lane === lane));
+  setOutput('resume', routed.filter((w) => w.resume).map((w) => ({ agent: w.agent, branch: w.resume })));
   setOutput('ready', wake.filter((w) => w.subject?.type === 'pr' && READY_AGENTS.has(w.agent)));
   setOutput('decompose', decision.decompose ? String(decision.decompose.issue) : '');
   if (decision.decompose) summary(`Decomposing #${decision.decompose.issue} into ${decision.decompose.count} sub-issues (no agent)`);
@@ -2324,7 +2329,36 @@ async function cmdMarkStarted(a) {
   console.log(`mark-started: ${join(outDir, 'agent-started.json')}`);
 }
 
-export const COMMANDS = { escape: cmdEscape, route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra, 'mark-started': cmdMarkStarted };
+/**
+ * `resume-check` (#199): before a Windows-lane agent runs on a factory branch, merge the default branch into it when
+ * its lore-manifest.json is the legacy shape, and push that as a fast-forward. A branch with a current manifest is
+ * left alone. A merge conflict pushes nothing: out/infra.json records manifest_invalid with the conflicting paths
+ * (assets, manifest and text), and the run stops with exit 2.
+ * Usage: cli.mjs resume-check --branch factory/issue-199 --default main [--out out] [--runner NAME] [--slot ID] [--attempt 1]
+ * The token is GH_TOKEN (the factory App token in the resume-check job); it is never printed.
+ */
+async function cmdResumeCheck(a) {
+  const branch = typeof a.branch === 'string' ? a.branch : '';
+  const defaultBranch = typeof a.default === 'string' ? a.default : '';
+  if (!branch.startsWith('factory/') || !defaultBranch) {
+    console.error('resume-check: needs --branch factory/<name> and --default <branch>');
+    process.exitCode = 1;
+    return;
+  }
+  const res = resumeCheck({
+    branch,
+    defaultBranch,
+    out: String(a.out ?? 'out'),
+    runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null),
+    slot: runnerSlot(a.slot, process.env),
+    attempt: Number(a.attempt ?? 1) || 1,
+    token: process.env.GH_TOKEN || null,
+  });
+  console.log(`resume-check: ${res.status}: ${res.reason}`);
+  if (res.status === 'conflict') process.exitCode = 2;
+}
+
+export const COMMANDS = { escape: cmdEscape, route: cmdRoute, 'resume-check': cmdResumeCheck, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra, 'mark-started': cmdMarkStarted };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

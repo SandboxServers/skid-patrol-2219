@@ -786,6 +786,27 @@ The delete runs after the artifacts upload, so `out/` survives for the classifie
 
 **CI.** The `unreal` CI job runs Stage 0 and the same preflight (without the clean and re-check, which only agent jobs need) and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. The preflight runs after the Lore dependency probe, and not at all while a PR waits on that probe: the wait belongs to the probe (a PR's Lore submit is #62's), so a waiting PR reports `waiting`, not an infrastructure failure, and nothing compiles on it. Its job summary says so. A release (`release.yml`) runs Stage 0 and the preflight before packaging and fails on a failed preflight; a human re-runs it.
 
+## Resume check (#199)
+
+A `factory/*` branch cut before the manifest carried `lore_revision` (#198) still has the legacy shape: a `lore-manifest.json` with no top-level 64-hex `lore_revision`. The Lore sync refuses that shape, so the agent would fail at "Lore content" after a model-free preflight. The resume check runs first and fixes the branch, so that case is not left to a human.
+
+**The job.** `resume-check` in `factory.yml` runs after `route` and before `agent-windows`. It is a hosted (ubuntu) job, so it never touches the self-hosted runner. For each `resume` entry on the route output (only Windows-lane wakes on a `factory/*` branch carry one; fork PRs are dropped by the router), it runs `node factory/cli.mjs resume-check --branch <branch> --default <default branch> --out out`. The job's `if:` repeats the route's fork guard, and the agent job waits on it: `agent-windows` runs when the check passed or was skipped, and does not run when it failed.
+
+**What it does.** `factory/lib/resume-check-gh.mjs` reads the branch's `lore-manifest.json` at its tip:
+
+- **Absent** (the branch is not on the remote): nothing to do.
+- **Unchanged** (the manifest has a top-level `lore_revision`, or cannot be read as JSON): the branch is not touched.
+- **Legacy**: it merges `origin/<default>` into the branch in a detached temporary worktree with `--no-ff`. The branch's own commits stay ancestors, and the push is a fast-forward of the tip it read (`--force-with-lease` against that tip). It never rebases, so the branch's history is never rewritten. The checkout the run uses is not touched.
+
+**Conflicts stop the chain.** Any conflict aborts the merge (`merge --abort`), pushes nothing, and writes `out/infra.json` as `manifest_invalid` with `failed_step: "Resolve manifest"`, the branch, the default branch, and `conflicts` grouped as `assets` (`Content/**`), `manifest` (`lore-manifest.json`) and `text` (anything else), each by path. The check exits 2, and the agent job does not run.
+
+**Decision: text conflicts also abort.** A conflict in an ordinary text file (a source file, a doc, a CSV) is not merged automatically. It is recorded under `conflicts.text` with the same `manifest_invalid` class, so a human resolves it on the branch. Only the manifest is the reason the check exists, but a half-merged branch is a worse input for the agent than a stopped one, and the class is the one that already has no retry. `manifest_invalid` never retries: the same conflict would fail on every runner.
+**Known gap.** If `git merge` fails for a reason other than a content conflict, the unmerged list is empty and the reason reads "no unmerged paths listed". The outcome is still `manifest_invalid`, which is the right stop, but the text names no path.
+
+**Credentials.** The check pushes with the factory App token when the repository has `FACTORY_APP_ID` (the same token `apply` uses). It is passed to git only through `GIT_CONFIG_*` environment variables, never in a URL or argv. Without the App, it falls back to the job's own token, which has `contents: write` on this job only. Agent jobs still get read-only tokens and never see this token; the write token exists only in this job.
+
+**A push moves the PR head.** When the resume pushes to a pull request's branch, the PR's head SHA changes. A result recorded against the old head is dropped as stale (`staleReason` in `cli.mjs`). This is an open decision: the apply step does not yet allow the new tip for a resumed PR. See Results are bound to the commit.
+
 ## Runner pools
 
 Windows work splits in two by what it needs. `ROSTER` lanes stay `hosted`/`windows`; `runsOn()` in `routes.mjs` picks the runner labels per wake and the route output carries them as `runs_on`.
