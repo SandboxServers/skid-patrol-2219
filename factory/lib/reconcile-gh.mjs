@@ -4,12 +4,13 @@
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { linkedIssueNumber, note, prFiles } from './github.mjs';
+import { linkedIssueNumber, note, prFiles, readThreads } from './github.mjs';
 import { factoryBotLogin, autofixOn, LABELS, CI_WORKFLOW_NAME } from './config.mjs';
 import { parseMarkers } from './hop.mjs';
 import { findSpec } from './contract.mjs';
 import { isFactoryBranch } from './effects.mjs';
-import { windowFor, parseWatermark, atWakePoint, deliveredPr, MERGED_LOOKUP_CAP, BLOCKER_LOOKUP_CAP } from './reconcile.mjs';
+import { windowFor, parseWatermark, atWakePoint, deliveredPr, progressCandidates, MERGED_LOOKUP_CAP, BLOCKER_LOOKUP_CAP } from './reconcile.mjs';
+import { parseLedger, SCORECARD_TAG } from './scorecard.mjs';
 import { blockersOf } from './decompose.mjs';
 import { packageMarkerOf, planIsDecomposed } from './packages.mjs';
 
@@ -90,7 +91,7 @@ async function readPrs(gh, env) {
       merged: Boolean(p.merged_at), mergedAt: p.merged_at ?? null,
       headRef: p.head?.ref, headSha: p.head?.sha,
       // updated_at is at or after the head commit's push, so grace measured from it is never too short.
-      headAt: p.updated_at ?? null, closedAt: p.closed_at ?? null,
+      headAt: p.updated_at ?? null, createdAt: p.created_at ?? null, closedAt: p.closed_at ?? null,
       texts: [p.body ?? '', ...comments.map((c) => c.body)], comments,
       reviews: [], files: [], statuses: [],
     };
@@ -158,6 +159,47 @@ async function readBlockers(gh, issues, prs, now) {
     .sort((a, b) => a.number - b.number)
     .slice(0, BLOCKER_LOOKUP_CAP);
   for (const i of candidates) i.blockers = await blockersOf(gh, i.number);
+}
+
+/**
+ * The last agent run the scorecard card on this item records (the bot's comment, read with the comments already
+ * fetched: no extra read), or null. Its `at` is the run's time.
+ */
+function lastRunOf(comments, env) {
+  const bot = factoryBotLogin(env);
+  const runs = (comments ?? [])
+    .filter((c) => c.author === bot && String(c.body ?? '').includes(SCORECARD_TAG))
+    .flatMap((c) => parseLedger(c.body).runs)
+    .filter((r) => Number.isFinite(time(r?.at)));
+  if (!runs.length) return null;
+  const e = runs.reduce((a, b) => (time(b.at) > time(a.at) ? b : a));
+  return { agent: e.agent ?? null, outcome: e.outcome ?? null, failedStep: e.failed_step ?? null, at: e.at };
+}
+
+/**
+ * Progress for the stall candidates old enough to judge (progressCandidates: oldest first, at most
+ * PROGRESS_LOOKUP_CAP). A pull request gets its head commit's date (one GET) and its resolved review threads (the
+ * review-thread GraphQL pages). A work package with no blockers read yet gets its native blockers (blockersOf).
+ * A failed read leaves `progress` null, so the planner gives no finding: it never guesses.
+ */
+async function readProgress(gh, issues, prs, env, now, log) {
+  for (const { kind, item: x } of progressCandidates({ issues, prs }, now)) {
+    try {
+      const progress = { commitAt: null, resolvedAt: [], lastRun: lastRunOf(x.comments, env) };
+      if (kind === 'pr') {
+        const head = await gh.req('GET', `/repos/{repo}/commits/${x.headSha}`);
+        progress.commitAt = head?.commit?.committer?.date ?? null;
+        const threads = await readThreads(gh, x.number, factoryBotLogin(env));
+        progress.resolvedAt = threads.filter((t) => t.resolved).map((t) => t.comments.at(-1)?.at).filter(Boolean);
+      } else if (x.package && x.blockers === undefined) {
+        x.blockers = await blockersOf(gh, x.number);
+      }
+      x.progress = progress;
+    } catch (err) {
+      x.progress = null;
+      log(`reconcile: progress for #${x.number} not read (${err.message})`);
+    }
+  }
 }
 
 /** One page of runs created in [from, to] (epoch ms). */
@@ -355,6 +397,7 @@ export async function readSnapshot(gh, { env = process.env, root = process.cwd()
   await readMergedPrs(gh, issues, prs, now);
   await readBlockers(gh, issues, prs, now);
   const runs = await readRuns(gh, [...issues, ...prs], { since: window.since, until: now });
+  await readProgress(gh, issues, prs, env, now, log);
   const applyFailures = await readApplyFailures(gh, runs, now);
   const milestone = await readMilestone(gh, root, log);
   const runWindow = { since: new Date(window.since).toISOString(), until: new Date(now).toISOString(), mode: window.mode, note: window.note, watermark: stored };
