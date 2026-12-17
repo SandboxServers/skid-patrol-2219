@@ -185,7 +185,7 @@ test('a run with no start comment gets a new comment on its subject, only when t
 test('a quiet shadow audit that ends agent_failed posts no comment, patches none and sets no status; run.json and the ledger still record it', async () => {
   const shadow = { agent: 'code-reviewer', hop: 2, round: 1, quiet: true, data: { audit: true }, subject: { type: 'pr', number: 180, headSha: 'a'.repeat(40) } };
   const gh = fakeGh();
-  const r = await finalize({ wake: { ...shadow }, files: {}, gh });
+  const r = await finalize({ wake: { ...shadow }, files: { 'agent-started.json': { agent: 'code-reviewer', hop: 2, round: 1 } }, gh });
   assert.equal(r.outcome, 'agent_failed');
   assert.equal(gh.comments.filter((c) => !/skid-factory:scorecard/.test(c.body)).length, 0, 'no comment is posted on the PR');
   assert.equal(gh.statuses.length, 0, 'no status is set');
@@ -198,7 +198,7 @@ test('a quiet shadow audit that ends agent_failed posts no comment, patches none
 
 test('a verify run that produced no result leaves an error status on its head, not a pending one', async () => {
   const wake = { agent: 'verify', hop: 4, round: 0, subject: { type: 'pr', number: 9, headSha: 'abc123' } };
-  const r = await finalize({ wake, gh: fakeGh() });
+  const r = await finalize({ wake, files: { 'agent-started.json': { agent: 'verify', hop: 4, round: 0 } }, gh: fakeGh() });
   assert.equal(r.outcome, 'agent_failed');
   assert.equal(r.gh.statuses.length, 1);
   assert.deepEqual(
@@ -224,8 +224,8 @@ test('a re-run of the same run id leaves one ledger entry for it, not two', asyn
   assert.equal(ledger.runs.filter((x) => x.run_id === '777').length, 1);
 });
 
-test('an unreadable run.json does not stop the finalizer; the run is then an agent failure', async () => {
-  const r = await finalize({ files: { 'run.json': '{ not json' }, gh: null });
+test('an unreadable run.json does not stop the finalizer; with the agent-started marker the run is an agent failure', async () => {
+  const r = await finalize({ files: { 'run.json': '{ not json', 'agent-started.json': { agent: 'cpp-implementer', hop: 2, round: 3 } }, gh: null });
   assert.equal(r.outcome, 'agent_failed');
 });
 

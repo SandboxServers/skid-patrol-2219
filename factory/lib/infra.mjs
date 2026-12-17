@@ -11,7 +11,8 @@ import { sanitize } from './outcome.mjs';
 
 /** Every class a preflight or a mid-run signature can produce. `unknown` is the fallback: it never retries. */
 export const INFRA_CLASSES = Object.freeze([
-  'workspace_corrupt', 'stale_process', 'port_conflict', 'lore_behind', 'disk_low', 'tooling_missing', 'unknown',
+  'workspace_corrupt', 'stale_process', 'port_conflict', 'lore_behind', 'disk_low', 'tooling_missing',
+  'lore_sync_failed', 'manifest_invalid', 'unknown',
 ]);
 
 /** A wake gets at most this many runner attempts in total: the first run, and one automatic retry. */
@@ -28,7 +29,16 @@ export const RECOVERY = Object.freeze({
   lore_behind: { clean: false, retry: true, human: 'a human runs `lore sync` on the named runner' },
   disk_low: { clean: false, retry: false, human: 'a human frees disk space on the named runner; the same class would repeat on every slot' },
   tooling_missing: { clean: false, retry: false, human: 'a human installs or fixes the named tool on the named runner; the same class would repeat on every slot' },
+  lore_sync_failed: { clean: false, retry: true, human: 'a human runs the Lore sync on the named runner' },
+  manifest_invalid: { clean: false, retry: false, human: 'a human fixes lore-manifest.json on the work branch; the same manifest would fail on every runner' },
   unknown: { clean: false, retry: false, human: 'a maintainer reads the preflight output in the run log' },
+});
+
+/** The workflow step that failed before the agent started, mapped to its class. Unmapped steps are `unknown`. */
+export const STEP_CLASS = Object.freeze({
+  lore: 'lore_sync_failed',
+  manifest: 'manifest_invalid',
+  preflight: 'unknown',
 });
 
 /** Which preflight check reports which class. Stage 0 uses the same ids for the checks it repeats. */
@@ -52,6 +62,8 @@ const REASON = Object.freeze({
   lore_behind: 'the runner\'s Lore workspace lacks revisions the manifest names, so no model call was made.',
   disk_low: 'the runner is short of free disk space, so no model call was made.',
   tooling_missing: 'a required tool is missing or too old on the runner, so no model call was made.',
+  lore_sync_failed: 'the Lore sync for this runner failed before the agent started, so no model call was made.',
+  manifest_invalid: 'the lore-manifest.json named by the work branch is missing or invalid, so no model call was made.',
   unknown: 'the runner failed a check the factory does not recognise, so no model call was made.',
 });
 
@@ -138,6 +150,14 @@ export function classifyPreflight(text, ctx = {}) {
   if (!failed.length) return describeClass('unknown', { ...ctx, check: 'preflight' });
   const first = failed[0];
   return describeClass(CHECK_CLASS[first.id] ?? 'unknown', { ...ctx, check: first.id });
+}
+
+/**
+ * Classify a pre-agent step that failed with no agent-started marker (see STEP_CLASS). The class names the step, never
+ * its log text, so the comment built from it carries no raw output. An unmapped step is `unknown`.
+ */
+export function classifyStep(step) {
+  return Object.prototype.hasOwnProperty.call(STEP_CLASS, step) ? STEP_CLASS[step] : 'unknown';
 }
 
 /**

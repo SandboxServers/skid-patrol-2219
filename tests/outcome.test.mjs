@@ -21,7 +21,7 @@ test('each of the ten outcomes is reached by decideOutcome from its own state', 
     rejected: { rejected: true, hasResult: true },
     stale: { hasResult: true, resultValid: true, bundleValid: true, stale: 'PR head moved from abc to def' },
     cancelled: { cancelled: true },
-    agent_failed: { agent: 'failed' },
+    agent_failed: { agentStarted: true, agent: 'failed' },
     validation_failed: { hasResult: true, resultValid: false },
     publication_failed: { hasResult: true, resultValid: true, bundleValid: true, publishFailed: true, errorText: 'fatal: unable to access the remote' },
     permission_denied: { hasResult: true, resultValid: true, bundleValid: true, publishFailed: true, errorText: WORKFLOW_REFUSAL },
@@ -53,14 +53,27 @@ test('a stop before the model call is blocked, even though no result exists', ()
 });
 
 test('an agent-reported blocker is blocked, and a failed agent is agent_failed even with a result on disk', () => {
-  assert.equal(decideOutcome({ agentReport: 'blocked', hasResult: true, resultValid: true }), 'blocked');
-  assert.equal(decideOutcome({ agent: 'failed', hasResult: true, resultValid: true }), 'agent_failed');
+  assert.equal(decideOutcome({ agentStarted: true, agentReport: 'blocked', hasResult: true, resultValid: true }), 'blocked');
+  assert.equal(decideOutcome({ agentStarted: true, agent: 'failed', hasResult: true, resultValid: true }), 'agent_failed');
 });
 
-test('no result and no stop means no structured output: agent_failed', () => {
-  assert.equal(decideOutcome({}), 'agent_failed');
-  assert.equal(decideOutcome(undefined), 'agent_failed');
-  assert.equal(decideOutcome(null), 'agent_failed');
+test('no result and no stop, with the agent-started marker, means no structured output: agent_failed', () => {
+  assert.equal(decideOutcome({ agentStarted: true }), 'agent_failed');
+  assert.equal(decideOutcome({ agentStarted: true, agent: 'failed', hasResult: false }), 'agent_failed');
+});
+
+test('a run with no agent-started marker is never agent_failed (#197): no result means infrastructure_failed', () => {
+  assert.equal(decideOutcome({}), 'infrastructure_failed');
+  assert.equal(decideOutcome(undefined), 'infrastructure_failed');
+  assert.equal(decideOutcome(null), 'infrastructure_failed');
+  assert.equal(decideOutcome({ agent: 'failed' }), 'infrastructure_failed');
+  assert.equal(decideOutcome({ agent: 'failed', hasResult: false }), 'infrastructure_failed');
+  assert.equal(decideOutcome({ agentReport: 'blocked', hasResult: false }), 'infrastructure_failed');
+});
+
+test('a failed agent with a marker but a valid result is still agent_failed; a stop before any marker is blocked (#197)', () => {
+  assert.equal(decideOutcome({ agentStarted: true, agent: 'failed', hasResult: true, resultValid: true, bundleValid: true }), 'agent_failed');
+  assert.equal(decideOutcome({ stopped: true, agentStarted: false }), 'blocked');
 });
 
 test('an invalid result or bundle is validation_failed and wins over stale and publication', () => {

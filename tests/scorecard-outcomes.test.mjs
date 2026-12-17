@@ -58,12 +58,17 @@ test('addRun replace keeps the position of the run it replaces', () => {
 
 test('countOutcomes counts each canonical outcome once, in vocabulary order, and maps legacy names', () => {
   const runs = [
-    { outcome: 'completed' }, { outcome: 'result' }, { outcome: 'stopped' }, { outcome: 'failed' },
+    { outcome: 'completed' }, { outcome: 'result' }, { outcome: 'stopped' }, { outcome: 'failed', agent_started: true },
     { outcome: 'publication_failed' }, { outcome: 'permission_denied' }, { outcome: 'permission_denied' }, { outcome: 'mystery' }, {},
   ];
   const c = countOutcomes(runs);
   assert.deepEqual(Object.keys(c), ['completed', 'blocked', 'agent_failed', 'publication_failed', 'permission_denied']);
   assert.deepEqual(c, { completed: 2, blocked: 1, agent_failed: 1, publication_failed: 1, permission_denied: 2 });
+});
+
+test('countOutcomes counts a legacy marker-less agent_failed with no model calls as infrastructure (#197)', () => {
+  const c = countOutcomes([{ outcome: 'failed', calls: 0 }, { outcome: 'agent_failed' }, { outcome: 'agent_failed', agent_started: true, calls: 0 }]);
+  assert.deepEqual(c, { agent_failed: 1, infrastructure_failed: 2 });
 });
 
 test('countOutcomes of nothing is empty', () => {

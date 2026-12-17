@@ -42,7 +42,7 @@ test('a run without infra facts gets no infra fields', () => {
 });
 
 test('an infrastructure failure is not counted as an agent failure', () => {
-  const runs = [infraRun(), okRun(), runEntry({ run_id: 4, agent: 'cpp-implementer', model: 'm', effort: 'high', outcome: 'agent_failed', started_at: started })];
+  const runs = [infraRun(), okRun(), runEntry({ run_id: 4, agent: 'cpp-implementer', model: 'm', effort: 'high', outcome: 'agent_failed', agent_started: true, started_at: started })];
   const s = summarize(runs);
   assert.equal(s.total.runs, 3);
   assert.equal(s.total.failed, 1, 'only the agent_failed run counts as failed');

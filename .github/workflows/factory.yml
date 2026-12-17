@@ -189,6 +189,12 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ github.token }}
+      # The agent-started marker (#197): written just before the model runs, so a failure before it is never agent_failed.
+      - name: Mark agent started
+        id: mark
+        run: node factory/cli.mjs mark-started --wake "$WAKE" --out out
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
       - name: Run agent (read-only token)
         id: agent
         run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json --max-turns 150
@@ -419,6 +425,7 @@ jobs:
           CLEAN_OUTCOME: ${{ steps.clean.outcome }}
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
+        id: lore
         env:
           # Strict (-Require) for the Windows-lane agents that build or run the game (LORE_STRICT_AGENTS in
           # factory/lib/routes.mjs; tests/lore-sync.test.mjs fails if this list and that one differ). A missing
@@ -465,6 +472,12 @@ jobs:
         id: start
         run: |
           "at=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_OUTPUT
+      # The agent-started marker (#197): written only here, just before the model can run. Finalize reads it, so a run
+      # that fails before this point is infrastructure_failed, never agent_failed.
+      - name: Mark agent started
+        run: node factory/cli.mjs mark-started --wake "$env:WAKE" --out out
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
       - name: Run agent (read-only token)
         id: agent
         run: node factory/cli.mjs run --wake "$env:WAKE" --out out/result.json --max-turns 150
@@ -495,6 +508,24 @@ jobs:
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
+      # Names the pre-agent step that failed (#197), so finalize can record infrastructure_failed with failed_step. It writes
+      # only the step name, never the log text. Runs before the uploads so the record is kept. Only a failed Lore sync, or a
+      # failed preflight that the re-check did not clear, is named; a run that got past both writes nothing.
+      - name: Record failed step
+        if: always()
+        env:
+          LORE_OUTCOME: ${{ steps.lore.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          RECHECK_OUTCOME: ${{ steps.recheck.outcome }}
+        run: |
+          $failed = $null
+          if ($env:LORE_OUTCOME -eq 'failure') { $failed = 'lore' }
+          elseif ($env:PREFLIGHT_OUTCOME -eq 'failure' -and $env:RECHECK_OUTCOME -ne 'success') { $failed = 'preflight' }
+          if ($failed) {
+            New-Item -ItemType Directory -Force -Path out | Out-Null
+            @{ step = $failed } | ConvertTo-Json -Compress | Set-Content -LiteralPath out/failed-step.json -Encoding utf8
+            Write-Host "Recorded failed pre-agent step: $failed"
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
