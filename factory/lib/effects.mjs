@@ -5,6 +5,7 @@ import { LABELS, KINDS, AGENT_LABEL_ALLOW, STATUS, MAX_HOPS, factoryBotLogin, DO
 import { failureMarker } from './fingerprint.mjs';
 import { checkEscape, renderEscapeComment } from './escape.mjs';
 import { newRecord, setDependencyEffects, whoActsFor } from './dependency.mjs';
+import { harnessBrief } from './routes.mjs';
 
 /** The Lore wait a content-builder PR starts in: named assets, and who acts (FACTORY_REVIEWERS as the fallback). */
 function loreRecord(assets) {
@@ -38,6 +39,35 @@ export function nextSteps(lines, hop) {
 /** Agent-proposed labels, filtered to the allowlist. Gate labels can never pass. */
 export function allowedLabels(labels) {
   return [...new Set(labels.map((l) => l.trim()).filter((l) => AGENT_LABEL_ALLOW.some((re) => re.test(l))))];
+}
+
+// A repo path: at least one slash, the last segment may be a glob (`tests/*.mjs`) or a directory (`factory/`).
+const BRIEF_PATH_RE = /(?<![\w./#-])((?:[\w.-]+\/)+[\w.*-]*)/g;
+// A root file with an extension the repo uses (`CLAUDE.md`, `Skid.uproject`).
+const BRIEF_ROOT_FILE_RE = /(?<![\w./#-])([\w-]+\.(?:md|json|mjs|js|cjs|yml|yaml|ps1|csv|sh|ts|toml|txt|cpp|h|cs|ini|uproject|uasset|umap))(?![\w/])/g;
+// Words for the game tree. Named on their own they stay non-harness, so a brief that mentions Source or a module never qualifies.
+const BRIEF_GAME_WORD_RE = /\b(?:Source|Content|Config|Plugins|SkidPatrol\w*)\b/g;
+
+/**
+ * The repo paths a triage summary or a spec-writer brief names (#202), normalised for harnessBrief. Anything path-shaped
+ * counts, so an unknown path is treated as not harness-only: a brief that names too much gets no area:factory, which is
+ * the safe side (the implementer then stays on the Windows lane). Game-tree words are returned as they are.
+ */
+export function briefPaths(text = '') {
+  const s = String(text);
+  const found = new Set();
+  for (const m of s.matchAll(BRIEF_PATH_RE)) found.add(m[1].replace(/^\.\//, '').replace(/\.+$/, ''));
+  for (const m of s.matchAll(BRIEF_ROOT_FILE_RE)) found.add(m[1]);
+  for (const m of s.matchAll(BRIEF_GAME_WORD_RE)) found.add(m[0]);
+  return [...found].filter(Boolean).sort();
+}
+
+/** The area a harness-only brief gets; routes.mjs HOSTED_AREAS lists it as a hosted area. */
+const FACTORY_AREA = 'area:factory';
+
+/** The labels a triage summary or spec-writer brief adds: area:factory when it names only harness paths (#202). */
+export function areaLabelsFor(text) {
+  return harnessBrief(briefPaths(text)) ? [FACTORY_AREA] : [];
 }
 
 /** Branch names agents may push: factory/<something>, no traversal or odd refs. */
@@ -451,7 +481,7 @@ function planEffectsRaw(agent, out, ctx) {
         break;
       }
       fx.push({ op: 'comment', issue: n, body: say(`**Triage:** ${out.kind}\n\n${out.summary}`, out.needs_spec ? auto('spec-writer writes the design brief next (`needs-spec`).') : human(`no brief was requested. Add \`${LABELS.needsSpec}\` if you want the factory to write one.`)) });
-      const labels = allowedLabels([`kind:${out.kind}`, ...out.labels.filter((l) => !String(l).trim().startsWith('kind:'))]);
+      const labels = allowedLabels([`kind:${out.kind}`, ...out.labels.filter((l) => !String(l).trim().startsWith('kind:')), ...areaLabelsFor(out.summary)]);
       if (out.needs_spec) labels.push(LABELS.needsSpec);
       fx.push(...replaceKind(n, out.kind));
       fx.push({ op: 'addLabels', issue: n, labels });
@@ -468,7 +498,7 @@ function planEffectsRaw(agent, out, ctx) {
         out.kind === 'systems' ? human(`after the plan appears, review brief and plan, then add \`${LABELS.specApproved}\` to start ${IMPLEMENTER_FOR[out.kind]}.`) : human(`review the brief, then add \`${LABELS.specApproved}\` to start ${IMPLEMENTER_FOR[out.kind] ?? 'the implementer'}. Editing it after approval stops the run.`)) });
       fx.push({ op: 'removeLabel', issue: n, label: LABELS.needsSpec });
       fx.push(...replaceKind(n, out.kind));
-      fx.push({ op: 'addLabels', issue: n, labels: allowedLabels([`kind:${out.kind}`]) });
+      fx.push({ op: 'addLabels', issue: n, labels: allowedLabels([`kind:${out.kind}`, ...areaLabelsFor(out.brief_markdown)]) });
       if (out.kind === 'systems') fx.push({ op: 'addLabels', issue: n, labels: [LABELS.needsPlan] });
       else fx.push({ op: 'addLabels', issue: n, labels: [LABELS.specReady] });
       break;
