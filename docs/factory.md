@@ -801,11 +801,12 @@ A `factory/*` branch cut before the manifest carried `lore_revision` (#198) stil
 **Conflicts stop the chain.** Any conflict aborts the merge (`merge --abort`), pushes nothing, and writes `out/infra.json` as `manifest_invalid` with `failed_step: "Resolve manifest"`, the branch, the default branch, and `conflicts` grouped as `assets` (`Content/**`), `manifest` (`lore-manifest.json`) and `text` (anything else), each by path. The check exits 2, and the agent job does not run.
 
 **Decision: text conflicts also abort.** A conflict in an ordinary text file (a source file, a doc, a CSV) is not merged automatically. It is recorded under `conflicts.text` with the same `manifest_invalid` class, so a human resolves it on the branch. Only the manifest is the reason the check exists, but a half-merged branch is a worse input for the agent than a stopped one, and the class is the one that already has no retry. `manifest_invalid` never retries: the same conflict would fail on every runner.
+
 **Known gap.** If `git merge` fails for a reason other than a content conflict, the unmerged list is empty and the reason reads "no unmerged paths listed". The outcome is still `manifest_invalid`, which is the right stop, but the text names no path.
 
 **Credentials.** The check pushes with the factory App token when the repository has `FACTORY_APP_ID` (the same token `apply` uses). It is passed to git only through `GIT_CONFIG_*` environment variables, never in a URL or argv. Without the App, it falls back to the job's own token, which has `contents: write` on this job only. Agent jobs still get read-only tokens and never see this token; the write token exists only in this job.
 
-**A push moves the PR head.** When the resume pushes to a pull request's branch, the PR's head SHA changes. A result recorded against the old head is dropped as stale (`staleReason` in `cli.mjs`). This is an open decision: the apply step does not yet allow the new tip for a resumed PR. See Results are bound to the commit.
+**A push moves the PR head.** When the resume pushes to a pull request's branch, the PR's head SHA changes. A result recorded against the old head is dropped as stale (`staleReason` in `cli.mjs`). This is an open decision: the apply step does not yet allow the new tip for a resumed PR. See [Results are bound to the commit](#results-are-bound-to-the-commit).
 
 ## Runner pools
 
