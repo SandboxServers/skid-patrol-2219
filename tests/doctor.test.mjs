@@ -207,3 +207,33 @@ test('the CLI exits 0 and prints the report when the API returns 500 for every r
     server.close();
   }
 });
+
+test('check-subcommands sees doctor in the CLI table, and passes when a workflow calls it (criterion c)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { commandNames, checkSubcommands } = await import('../factory/lib/subcommands.mjs');
+  const src = await readFile(join(ROOT, 'factory/cli.mjs'), 'utf8');
+  assert.ok(commandNames(src).includes('doctor'));
+  const { COMMANDS } = await import('../factory/cli.mjs');
+  assert.equal(typeof COMMANDS.doctor, 'function');
+  // A base that lacks doctor, with a workflow that calls it: head has it, so nothing is missing.
+  const base = src.replace(/ doctor: cmdDoctor,/, '');
+  assert.ok(!commandNames(base).includes('doctor'));
+  const wf = [{ path: '.github/workflows/x.yml', file: 'x.yml', text: 'run: node factory/cli.mjs doctor --issue 1' }];
+  const ok = checkSubcommands({ headSource: src, baseSource: base, workflows: wf, body: 'New CLI subcommands: doctor' });
+  assert.equal(ok.ok, true, ok.message);
+  const bad = checkSubcommands({ headSource: src, baseSource: base, workflows: wf, body: '' });
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.missing, ['doctor']);
+  // Once the base has doctor, nothing needs declaring.
+  assert.equal(checkSubcommands({ headSource: src, baseSource: src, workflows: wf, body: '' }).ok, true);
+});
+  assert.equal(ok.ok ?? ok.missing?.length === 0, true, JSON.stringify(ok));
+  const bad = checkSubcommands({ headSource: base, baseSource: base, workflows: wf, body: '' });
+  assert.notEqual(JSON.stringify(bad), JSON.stringify(ok));
+});
+
+test('docs/factory.md documents the doctor subcommand', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const md = await readFile(join(ROOT, 'docs/factory.md'), 'utf8');
+  assert.match(md, /doctor --issue/);
+});
