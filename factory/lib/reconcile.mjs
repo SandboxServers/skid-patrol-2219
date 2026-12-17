@@ -10,14 +10,17 @@
 //              mergedPrs:[{ number, merged:true, mergedAt, linked }]|null,
 //              decomposed: boolean (label factory:decomposed, or the pinned plan's bot-written block is decomposed),
 //              package: { parent, id, plan }|null (the bot-authored work-package marker),
-//              blockers: { open:[numbers] }|{ error }|undefined (native blocked_by, read for work packages at the wake point) }]
+//              blockers: { open:[numbers], closed:[{ number, closedAt }] }|{ error }|undefined (native blocked_by, read for
+//              work packages at the wake point, and for stall candidates; see PROGRESS_LOOKUP_CAP),
+//              progress: { commitAt, resolvedAt:[iso], lastRun }|null|undefined (stall candidates only; see readProgress) }]
 //            mergedPrs: merged pull requests GitHub links to the issue, read only for approved issues at the
 //            wake point (see MERGED_LOOKUP_CAP); null when that lookup failed or was not made.
 //            blockers: read for approved work packages at the wake point (see BLOCKER_LOOKUP_CAP); undefined when
 //            not read, which holds the package (fails closed).
 //   prs:     [{ number, state, merged, mergedAt, draft, fork, bot, member, labels[], linked, agent, autofix,
-//              factoryBranch, headRef, headSha, headAt, closedAt, texts[], comments[],
-//              reviews:[{ state, commitId, submittedAt }], files[], statuses:[{ context, state }] }]
+//              factoryBranch, headRef, headSha, headAt, createdAt, closedAt, texts[], comments[],
+//              reviews:[{ state, commitId, submittedAt }], files[], statuses:[{ context, state }],
+//              progress: { commitAt, resolvedAt:[iso], lastRun }|null|undefined (open stall candidates only) }]
 //   runs:    [{ id, runAttempt, name, status, conclusion, headSha, createdAt, updatedAt, url }]
 //            every attempt of every run created in runWindow (plus runs a started comment links to)
 //   runWindow: { since, until, mode:'window'|'full', note, watermark }|null  what the reader was asked to read
@@ -61,6 +64,18 @@ export const MERGED_LOOKUP_CAP = 5;
  * shape as MERGED_LOOKUP_CAP). A package past the cap is held with a "blockers not read" finding, never woken (#176).
  */
 export const BLOCKER_LOOKUP_CAP = 5;
+/**
+ * A stall is no useful progress for this long: reported at STALL_REPORT_MS, escalated (a human is needed) at
+ * STALL_ESCALATE_MS. The clock starts at the item's baseline (a pull request's creation, an issue's approval) or at
+ * the newest useful progress after it.
+ */
+export const STALL_REPORT_MS = 6 * 60 * 60 * 1000;
+export const STALL_ESCALATE_MS = 24 * 60 * 60 * 1000;
+/**
+ * At most this many stall candidates per sweep have their progress read (the oldest baseline first). A candidate past
+ * the cap has no progress this sweep and gets no stall finding (fails closed; the planner never guesses).
+ */
+export const PROGRESS_LOOKUP_CAP = 5;
 
 const ACTIVE = new Set(['queued', 'in_progress']);
 /** Why a repair is report-only when there is no tracking comment: the attempt guard lives only in that comment. */
@@ -89,6 +104,10 @@ const ignored = (x) => Boolean(x.fork) || (Boolean(x.bot) && !x.member);
 const runIdOf = (url) => { const m = /\/actions\/runs\/(\d+)/.exec(url ?? ''); return m ? Number(m[1]) : null; };
 const isScanRun = (r) => r.name === SCAN_WORKFLOW || r.path === '.github/workflows/factory-reconcile.yml';
 const short = (sha) => String(sha ?? '').slice(0, 7);
+/** Items a human must act on next: they are not stalled, whatever their progress. */
+const HUMAN_WAITING = [LABELS.ready, LABELS.awaitingLore, LABELS.blocker, LABELS.noAutofix, LABELS.specReady];
+const waitingOnHuman = (x) => HUMAN_WAITING.some((l) => (x.labels ?? []).includes(l));
+const AREA_PREFIX = 'area:';
 
 /** Attempts recorded in the tracking comment: item key -> { n, at }. */
 export function parseAttempts(body) {
@@ -243,6 +262,68 @@ export function deliveredPr(i, prs) {
   if (listed) return listed.number;
   const found = (i.mergedPrs ?? []).find((p) => time(p.mergedAt) >= at);
   return found ? found.number : null;
+}
+
+/**
+ * The items the stall check (check 8) can judge: open, not draft, not halted or ignored, not waiting on a human, and
+ * with a baseline (a pull request's creation, an approved issue's approval). An approved issue is a candidate only
+ * when it has a brief, is not decomposed, has no open pull request linked to it and has not delivered one. Returns
+ * [{ kind: 'pr'|'issue', item, baseline }] (baseline in epoch ms), sorted by number.
+ */
+export function stallCandidates(s) {
+  const issues = s.issues ?? [];
+  const prs = s.prs ?? [];
+  const out = [];
+  for (const p of prs) {
+    if (p.state !== 'open' || p.draft || halted(p) || ignored(p) || waitingOnHuman(p)) continue;
+    const baseline = time(p.createdAt);
+    if (Number.isFinite(baseline)) out.push({ kind: 'pr', item: p, baseline });
+  }
+  for (const i of issues) {
+    if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || halted(i) || ignored(i) || waitingOnHuman(i)) continue;
+    if (!i.hasBrief || i.decomposed === true) continue;
+    if (prs.some((p) => p.linked === i.number && p.state === 'open')) continue;
+    if (deliveredPr(i, prs) !== null) continue;
+    const baseline = time(i.approvedAt);
+    if (Number.isFinite(baseline)) out.push({ kind: 'issue', item: i, baseline });
+  }
+  return out.sort((a, b) => a.item.number - b.item.number);
+}
+
+/**
+ * The stall candidates old enough to be stalled at all, oldest baseline first, at most PROGRESS_LOOKUP_CAP. The
+ * reader reads progress for these only (reconcile-gh.mjs readProgress); a candidate younger than STALL_REPORT_MS
+ * cannot be stalled, since no progress can make its clock start before its baseline.
+ */
+export function progressCandidates(s, now) {
+  const nowMs = typeof now === 'number' ? now : Date.parse(now);
+  return stallCandidates(s)
+    .filter((c) => nowMs - c.baseline >= STALL_REPORT_MS)
+    .sort((a, b) => a.baseline - b.baseline || a.item.number - b.item.number)
+    .slice(0, PROGRESS_LOOKUP_CAP);
+}
+
+/**
+ * The newest useful progress on an item: a commit on its head, a passing Factory CI run on its head, a resolved
+ * review thread, or a closed native blocker. Comments, labels, infra retries and reconcile dispatches are not
+ * progress. Returns { at, kind } or null. `runs` are the snapshot's runs.
+ */
+export function lastUsefulProgress(x, runs = []) {
+  const p = x.progress ?? {};
+  const events = [];
+  if (p.commitAt) events.push({ at: p.commitAt, kind: 'commit on head' });
+  for (const at of p.resolvedAt ?? []) events.push({ at, kind: 'resolved review thread' });
+  for (const b of x.blockers?.closed ?? []) events.push({ at: b.closedAt, kind: `blocker #${b.number} closed` });
+  if (x.headSha) {
+    for (const r of runs) {
+      if (r.name === CI_WORKFLOW_NAME && r.headSha === x.headSha && r.status === 'completed' && r.conclusion === 'success') {
+        events.push({ at: r.updatedAt, kind: 'passing CI on head' });
+      }
+    }
+  }
+  const valid = events.filter((e) => Number.isFinite(time(e.at)));
+  if (!valid.length) return null;
+  return valid.reduce((a, b) => (time(b.at) > time(a.at) ? b : a));
 }
 
 /** Plan every check over a snapshot. Returns { findings, repairs }, both sorted by key. */
@@ -410,6 +491,44 @@ export function reconcile(s, now) {
       subject: { type: 'pr', number: p.number, headRef: p.headRef, headSha: p.headSha }, wake,
       message: `#${p.number} has a blocking review on ${short(p.headSha)} and no fixer started for 30 minutes`,
     });
+  }
+
+  // 8. Stalled: no useful progress for STALL_REPORT_MS (report) or STALL_ESCALATE_MS (escalate). Report-only: no
+  // wake, no label, no repair. An item whose progress was not read this sweep gets no finding.
+  for (const c of stallCandidates(s)) {
+    const x = c.item;
+    if (!x.progress) continue;
+    // A blocked work package (open native blockers, or blockers unreadable) is waiting, not stalled.
+    if (c.kind === 'issue' && x.package && (!x.blockers || x.blockers.error !== undefined || x.blockers.open.length > 0)) continue;
+    const useful = lastUsefulProgress(x, runs);
+    const reset = useful && time(useful.at) > c.baseline ? useful : null;
+    const since = reset ? time(reset.at) : c.baseline;
+    const age = nowMs - since;
+    if (age < STALL_REPORT_MS) continue;
+    const escalate = age >= STALL_ESCALATE_MS;
+    const label = c.kind === 'pr' ? `PR #${x.number}` : `#${x.number}`;
+    const sinceText = reset
+      ? `last useful progress: ${reset.kind} at ${reset.at}`
+      : `no useful progress since ${new Date(c.baseline).toISOString()}`;
+    const newest = !reset && useful ? ` (earlier progress: ${useful.kind} at ${useful.at})` : '';
+    const lr = x.progress.lastRun;
+    const runText = lr
+      ? `last run: ${lr.agent ?? 'unknown'} ${lr.outcome ?? 'unknown'}${lr.failedStep ? ` (failed step ${lr.failedStep})` : ''} at ${lr.at ?? 'unknown'}`
+      : 'no run recorded';
+    const finding = {
+      key: `stalled:${x.number}`, check: 8,
+      message: `${label} has had no useful progress for ${Math.floor(age / (60 * 60 * 1000))} h; ${sinceText}${newest}; ${runText}`,
+      action: escalate ? 'escalate' : 'report',
+    };
+    if (escalate) finding.why = 'a human is needed: no useful progress for 24 h';
+    ctx.findings.push(finding);
+  }
+
+  // 9. Approved open issue with no area: label. Report-only: routing and the area gates need the label.
+  for (const i of issues) {
+    if (i.state !== 'open' || !(i.labels ?? []).includes(LABELS.specApproved) || ignored(i)) continue;
+    if ((i.labels ?? []).some((l) => String(l).startsWith(AREA_PREFIX))) continue;
+    ctx.findings.push({ key: `no-area:${i.number}`, check: 9, message: `#${i.number} is approved and has no ${AREA_PREFIX} label`, action: 'report' });
   }
 
   const findings = ctx.findings.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));

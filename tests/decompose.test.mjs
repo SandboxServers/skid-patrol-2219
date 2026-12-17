@@ -308,7 +308,9 @@ test('blockersOf lists only open blockers and fails closed on a read error', asy
   gh.store.issues.set(40, { number: 40, id: 1040, title: 'open dep', body: '', labels: [], user: BOT, author_association: 'MEMBER', state: 'open' });
   gh.store.issues.set(41, { number: 41, id: 1041, title: 'closed dep', body: '', labels: [], user: BOT, author_association: 'MEMBER', state: 'closed' });
   gh.store.blocked.set(10, [40, 41]);
-  assert.deepEqual(await blockersOf(gh, 10), { open: [40] });
+  const listed = await blockersOf(gh, 10);
+  assert.deepEqual(listed.open, [40]);
+  assert.deepEqual(listed.closed.map((b) => b.number), [41]);
 
   const broken = fakeGithub(parentSeed(), { fail: (method, p) => /blocked_by/.test(p) });
   const read = await blockersOf(broken, 10);

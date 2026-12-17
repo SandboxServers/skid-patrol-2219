@@ -542,7 +542,7 @@ function readerGh({ paged = {}, req = {}, fail = [] } = {}) {
 
 /** The GitHub records of an open issue approved by a human at `at`, with a brief and a plan from the factory. */
 function approvedIssue(n, at = '2026-06-01T10:00:00Z') {
-  const issueRecord = { number: n, title: `Issue ${n}`, body: 'Work.', state: 'open', labels: [{ name: 'spec:approved' }, { name: 'kind:systems' }], user: HUMAN_USER, author_association: 'OWNER' };
+  const issueRecord = { number: n, title: `Issue ${n}`, body: 'Work.', state: 'open', labels: [{ name: 'spec:approved' }, { name: 'kind:systems' }, { name: 'area:factory' }], user: HUMAN_USER, author_association: 'OWNER' };
   const paged = {
     [`/repos/{repo}/issues/${n}/comments`]: [
       { id: 100 + n, body: '## Design brief\n\nBrief.', user: BOT, author_association: 'NONE', created_at: '2026-06-01T09:00:00Z' },
@@ -776,8 +776,8 @@ test('reader (#176): an approved child with an open blocker, a closed one and a 
   });
   const s = await readSnapshot(gh, { env: readerEnv, root: NO_ROOT, now: NOW });
   const by = Object.fromEntries(s.issues.map((i) => [i.number, i]));
-  assert.deepEqual(by[12].blockers, { open: [40] });
-  assert.deepEqual(by[13].blockers, { open: [] });
+  assert.deepEqual(by[12].blockers, { open: [40], closed: [] });
+  assert.deepEqual(by[13].blockers, { open: [], closed: [{ number: 41, closedAt: null }] });
   assert.match(by[14].blockers.error, /500/);
   assert.equal(by[12].package.id, 'WP2');
   const { findings, repairs } = reconcile(s, NOW);

@@ -34,11 +34,18 @@ export function pinnedPlan(parent) {
   return { id: c.id, sha256: sha, body: c.body, author: c.author };
 }
 
-/** Open and closed native blockers of an issue. Returns { open: [numbers] } or { error }. Read-only. */
+/**
+ * Native blockers of an issue: { open: [numbers], closed: [{ number, closedAt }] }, or { error }. Read-only. `closedAt`
+ * is when the blocker closed (null when GitHub gives none); the stall check reads it as progress (reconcile.mjs).
+ */
 export async function blockersOf(gh, number) {
   try {
     const list = await gh.req('GET', `/repos/{repo}/issues/${number}/dependencies/blocked_by`);
-    return { open: (Array.isArray(list) ? list : []).filter((i) => i.state === 'open').map((i) => i.number) };
+    const all = Array.isArray(list) ? list : [];
+    return {
+      open: all.filter((i) => i.state === 'open').map((i) => i.number),
+      closed: all.filter((i) => i.state !== 'open').map((i) => ({ number: i.number, closedAt: i.closed_at ?? null })),
+    };
   } catch (err) {
     return { error: err.message };
   }

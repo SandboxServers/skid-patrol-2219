@@ -5,7 +5,7 @@
     {
       "number": 122,
       "state": "open",
-      "labels": ["spec:approved", "kind:systems"],
+      "labels": ["spec:approved", "kind:systems", "area:factory"],
       "bot": false,
       "member": true,
       "fork": false,
