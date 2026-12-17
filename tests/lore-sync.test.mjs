@@ -338,12 +338,21 @@ test('runtime CI makes Lore content mandatory', () => {
   assert.match(read('.github/workflows/release.yml'), /sync-content\.ps1 -Require/);
 });
 
-// The workflow's "Lore content" step: its text, from its name to the next step.
+// The workflow's "Lore content" step: its text, from its name to the Validate Lore step (#198 split it).
 const loreStep = () => {
   const wf = read('.github/workflows/factory.yml');
   const start = wf.indexOf('- name: Lore content');
-  const end = wf.indexOf('- name: Resolve a checkpoint to resume', start);
+  const end = wf.indexOf('- name: Validate Lore', start);
   assert.ok(start > 0 && end > start, 'the Lore content step is in factory.yml');
+  return { wf, step: wf.slice(start, end), start };
+};
+
+// The "Resolve manifest" step (#198 stage 2): it picks the manifest the sync reads, from its name to the Lore content step.
+const manifestStep = () => {
+  const wf = read('.github/workflows/factory.yml');
+  const start = wf.indexOf('- name: Resolve manifest');
+  const end = wf.indexOf('- name: Lore content', start);
+  assert.ok(start > 0 && end > start, 'the Resolve manifest step is in factory.yml');
   return { wf, step: wf.slice(start, end), start };
 };
 
@@ -430,10 +439,12 @@ test('sync: -Manifest syncs to that manifest\'s revision, not the checkout\'s (#
 });
 
 test('Windows-lane agents: an issue wake syncs to the work branch\'s manifest, with the number passed through env (#188)', () => {
-  const { step } = loreStep();
+  const { step } = manifestStep();
   assert.match(step, /SUBJECT_NUMBER: \$\{\{ matrix\.wake\.subject\.number \}\}/);
   assert.match(step, /refs\/remotes\/origin\/factory\/issue-\$\(\$env:SUBJECT_NUMBER\):lore-manifest\.json/);
-  assert.match(step, /\$lore\['Manifest'\] = \$branchManifest/);
+  assert.match(step, /\$manifest = \$branchManifest/);
+  assert.match(loreStep().step, /\$lore\['Manifest'\] = \$env:LORE_MANIFEST/, 'the sync reads the path the manifest step chose');
+  assert.match(loreStep().step, /LORE_MANIFEST: \$\{\{ steps\.manifest\.outputs\.path \}\}/);
   assert.doesNotMatch(step, /\$\{\{\s*github\.event/, 'no event text is interpolated into the script');
 });
 
@@ -447,9 +458,73 @@ test('sync: a -Manifest that does not exist fails under -Require and does not fa
 });
 
 test('Windows-lane agents: the branch manifest is only used for issue wakes and only when it was read, else main\'s manifest stands (#188)', () => {
-  const { step } = loreStep();
+  const { step } = manifestStep();
   assert.match(step, /\$env:SUBJECT_TYPE -eq 'issue'/);
   assert.match(step, /SUBJECT_NUMBER -match '\^\[0-9\]\+\$'/, 'the number is validated as digits');
-  assert.match(step, /\$LASTEXITCODE -eq 0[^\n]*Length -gt 0\)\s*\{\s*\$lore\['Manifest'\]/, 'Manifest is set only after a successful, non-empty read');
-  assert.ok(step.indexOf("$lore['Manifest']") < step.indexOf('sync-content.ps1'), 'Manifest is set before the sync runs');
+  assert.match(step, /\$LASTEXITCODE -eq 0[^\n]*Length -gt 0\)\s*\{\s*\$manifest = \$branchManifest/, 'the manifest is set only after a successful, non-empty read');
+  assert.match(step, /"path=\$manifest" >> \$env:GITHUB_OUTPUT/, 'the chosen path is passed to the next steps');
+});
+
+test('preflight order (#198): the manifest is resolved before the Lore sync, and the sync before the Lore validation', () => {
+  const m = manifestStep();
+  const l = loreStep();
+  const wf = m.wf;
+  const validateAt = wf.indexOf('- name: Validate Lore');
+  assert.ok(m.start > 0 && l.start > m.start && validateAt > l.start, 'Resolve manifest < Lore content < Validate Lore');
+  assert.ok(wf.indexOf('- name: Resolve manifest') < wf.indexOf('- name: Lore content'));
+});
+
+test('the Lore sync failure is classified from its own line, before the agent starts (#198)', () => {
+  const { step } = loreStep();
+  assert.match(step, /node factory\/cli\.mjs infra --log \$log --out out/, 'the failed sync is classified from its log');
+  assert.match(step, /exit \$code/, 'a failed sync exits non-zero, before Mark start');
+});
+
+test('a mirror missing 3 of 10 manifest paths is synced forward and the validate stage passes (#198)', { skip: shimSkip, timeout: 600000 }, (t) => {
+  const paths = Array.from({ length: 10 }, (_, i) => `Content/Maps/Course/Asset_${i}.uasset`);
+  const oldBody = (p) => `old ${p}`;
+  const newBody = (p) => `new ${p}`;
+  // No manifest from setup(): this test writes the checkout's manifest itself, naming 10 assets at B.
+  const ctx = setup(t, { manifest: null, remoteNoContent: true, wsContent: false });
+  writeFiles(join(ctx.remote, A), Object.fromEntries(paths.map((p) => [p, oldBody(p)])));
+  writeFiles(join(ctx.remote, B), Object.fromEntries(paths.map((p) => [p, newBody(p)])));
+  // The mirror is at A with the first 7 paths only: 3 of the 10 are missing.
+  writeFiles(ctx.ws, Object.fromEntries(paths.slice(0, 7).map((p) => [p, oldBody(p)])));
+  const manifestPath = join(ctx.checkout, 'lore-manifest.json');
+  writeFileSync(manifestPath, JSON.stringify({
+    schema: 1,
+    lore_revision: B,
+    assets: paths.map((path) => ({ path, sha256: sha(newBody(path)), lore_revision: B })),
+  }, null, 2));
+
+  const validate = () => {
+    const r = spawnSync('pwsh', ['-NoProfile', '-File', join(root, 'scripts/setup/run-preflight.ps1'),
+      '-OutFile', join(ctx.dir, 'validate.txt'), '-WorkRoot', ctx.checkout, '-Stage', 'validate', '-Manifest', manifestPath],
+    { env: envFor(ctx, { SKID_LORE_WORKSPACE: ctx.ws }), encoding: 'utf8', timeout: 240000 });
+    return { code: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+  };
+
+  // Before the sync: the validate stage fails on the 3 missing paths.
+  const before = validate();
+  assert.equal(before.code, 2, before.out);
+  assert.match(before.out, /CHECK lore fail .*3 of 10 manifest asset\(s\) are missing/);
+
+  // The sync moves the mirror forward to the manifest's revision and copies all 10 paths.
+  const synced = runScript([...base(ctx), '-Manifest', manifestPath], envFor(ctx));
+  assert.equal(synced.code, 0, synced.out);
+  assert.match(synced.out, new RegExp(`Verified 10 assets at revision ${B}`));
+  assert.match(callsLog(ctx), new RegExp(`^sync ${B} --repository .* reset=1$`, 'm'));
+
+  // After the sync: the validate stage passes, so the run proceeds.
+  const after = validate();
+  assert.equal(after.code, 0, after.out);
+  assert.match(after.out, /CHECK lore ok Lore workspace present with all 10 manifest asset\(s\)/);
+});
+
+test('sync: a failed sync prints one "lore sync failed: wanted <rev> found <rev>" line that the factory classifies (#198)', { skip: shimSkip, timeout: 300000 }, (t) => {
+  // The remote has no revision C, so the sync fails with the workspace still at A.
+  const ctx = setup(t, { manifest: { manifestRev: C } });
+  const r = runScript(base(ctx), envFor(ctx));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, new RegExp(`lore sync failed: wanted ${C} found ${A}\\.`));
 });

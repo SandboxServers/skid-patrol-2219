@@ -9,8 +9,13 @@
 # Exit 0 when healthy (warnings do not block), 2 when a check failed.
 #
 # Check ids map to infrastructure classes in factory/lib/infra.mjs (CHECK_CLASS): tools, workspace, git, clock -> see there;
-# disk -> disk_low; unreal_install, tools -> tooling_missing; stale_editor -> stale_process; mcp_port -> port_conflict;
+# disk -> disk_low; unreal_install, tools, lore_cli -> tooling_missing; stale_editor -> stale_process; mcp_port -> port_conflict;
 # lore -> lore_behind. `budget` is a warning only (the whole run took longer than its 30 s budget).
+#
+# Two stages (#198). `-Stage tooling` (the default) runs before the Lore sync: every check above except the asset check,
+# plus `lore_cli` (the Lore CLI is installed, when the runner has a Lore workspace or runs an editor job). `-Stage validate`
+# runs after the sync and checks only the `lore` assets: every binary asset that -Manifest (or the checkout's
+# lore-manifest.json) lists is present in the Lore workspace. A mirror that was behind is synced forward before this runs.
 #
 # Flags say which job this is. -EditorJob (content-builder, verify, perf-sentinel and build jobs that drive the editor)
 # adds the MCP port check. -AgentJob adds the `claude` CLI check. CI and release jobs pass neither.
@@ -28,7 +33,9 @@ param(
     [switch]$AgentJob,
     [string]$ExpectedSha = '',
     [string]$DefaultBranch = '',
-    [string]$HeadRef = ''
+    [string]$HeadRef = '',
+    [ValidateSet('tooling', 'validate')][string]$Stage = 'tooling',
+    [string]$Manifest = ''
 )
 
 Set-StrictMode -Version Latest
@@ -53,6 +60,70 @@ function Add-Check([string]$Id, [string]$Status, [string]$Detail) {
 function Invoke-Git([string[]]$GitArgs) {
     $out = & git -C $WorkRoot @GitArgs 2>$null
     [pscustomobject]@{ Code = $LASTEXITCODE; Out = (@($out) -join "`n").Trim() }
+}
+
+# Finds the Lore CLI the way sync-content.ps1 does: on PATH, else in the user bin folder (docs/factory.md). Returns its path or $null.
+function Find-LoreCli {
+    $cmd = Get-Command lore -ErrorAction SilentlyContinue
+    if ($cmd) { return [string]$cmd.Source }
+    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($HOME) { $HOME } else { $null }
+    if ($homeDir) {
+        foreach ($name in @('lore.exe', 'lore')) {
+            $candidate = Join-Path (Join-Path $homeDir 'bin') $name
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    }
+    return $null
+}
+
+# lore (validate stage): every binary asset the manifest lists is present in this runner's Lore workspace, when one is
+# configured. It runs after the sync. Presence is checked, not hashed; sync-content.ps1 hashes what it copies.
+function Test-LoreAssets {
+    $manifestPath = if ($Manifest) { $Manifest } else { Join-Path $repo 'lore-manifest.json' }
+    $assets = @()
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try { $assets = @((Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).assets) }
+        catch { Add-Check 'lore' 'warn' "the manifest could not be read: $($_.Exception.Message)" }
+    }
+    $loreWorkspace = $env:SKID_LORE_WORKSPACE
+    if (-not $loreWorkspace) {
+        if ($EditorJob -and $assets.Count -gt 0) { Add-Check 'lore' 'fail' "no Lore workspace on this editor runner (SKID_LORE_WORKSPACE is unset) for $($assets.Count) binary asset(s)" }
+        else { Add-Check 'lore' 'ok' 'no Lore workspace configured on this runner' }
+    }
+    elseif (-not (Test-Path -LiteralPath (Join-Path $loreWorkspace '.lore') -PathType Container)) {
+        Add-Check 'lore' 'fail' "the Lore workspace $loreWorkspace has no .lore folder"
+    }
+    else {
+        $missing = @($assets | Where-Object { -not (Test-Path -LiteralPath (Join-Path $loreWorkspace ([string]$_.path)) -PathType Leaf) })
+        if ($missing.Count -eq 0) { Add-Check 'lore' 'ok' "Lore workspace present with all $($assets.Count) manifest asset(s)" }
+        else { Add-Check 'lore' 'fail' "$($missing.Count) of $($assets.Count) manifest asset(s) are missing from the Lore workspace (first: $($missing[0].path))" }
+    }
+}
+
+# Ends either stage: the budget warning, the JSON summary line and, on failure, the REASON line. Exits 0 when healthy, 2 when not.
+function Complete-Preflight {
+    if ($clock.Elapsed.TotalSeconds -gt $BudgetSeconds) {
+        Add-Check 'budget' 'warn' "the preflight took $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s, over its $BudgetSeconds s budget"
+    }
+    $failed = @($results | Where-Object { $_.status -eq 'fail' })
+    $ok = $failed.Count -eq 0
+    $summary = [ordered]@{
+        ok = $ok
+        checks = $results.Count
+        failed = @($failed | ForEach-Object { $_.id })
+        warned = @($results | Where-Object { $_.status -eq 'warn' } | ForEach-Object { $_.id })
+        host = $env:COMPUTERNAME
+        checked_at = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    Write-Output ($summary | ConvertTo-Json -Compress)
+    if ($ok) { exit 0 }
+    Write-Output "REASON: $($failed[0].id) failed: $($failed[0].detail)"
+    exit 2
+}
+
+if ($Stage -eq 'validate') {
+    Test-LoreAssets
+    Complete-Preflight
 }
 
 # The engine helpers live in UnrealCommon.psm1, shared with check-workstation.ps1 and the build scripts.
@@ -252,46 +323,13 @@ else {
     }
 }
 
-# lore: this runner's Lore workspace, when configured, has its .lore folder and every binary asset the lore manifest
-# lists. Presence is checked, not revision: a Lore CLI is not part of this repository, so the revision a manifest entry
-# names cannot be queried here (see docs/factory.md). The manifest's sha256 is not hashed, to keep within budget.
-$manifestPath = Join-Path $repo 'lore-manifest.json'
-$assets = @()
-if (Test-Path -LiteralPath $manifestPath) {
-    try { $assets = @((Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).assets) }
-    catch { Add-Check 'lore' 'warn' "lore-manifest.json could not be read: $($_.Exception.Message)" }
-}
-$loreWorkspace = $env:SKID_LORE_WORKSPACE
-if (-not $loreWorkspace) {
-    if ($EditorJob -and $assets.Count -gt 0) { Add-Check 'lore' 'fail' "no Lore workspace on this editor runner (SKID_LORE_WORKSPACE is unset) for $($assets.Count) binary asset(s)" }
-    else { Add-Check 'lore' 'ok' 'no Lore workspace configured on this runner' }
-}
-elseif (-not (Test-Path -LiteralPath (Join-Path $loreWorkspace '.lore') -PathType Container)) {
-    Add-Check 'lore' 'fail' "the Lore workspace $loreWorkspace has no .lore folder"
-}
+# lore_cli (tooling stage): the Lore CLI that sync-content.ps1 drives is installed when this runner has a Lore workspace or
+# runs an editor job. The asset check runs in the validate stage, after the sync, so a mirror that is behind is not failed here.
+if (-not $env:SKID_LORE_WORKSPACE -and -not $EditorJob) { Add-Check 'lore_cli' 'ok' 'no Lore workspace configured on this runner' }
 else {
-    $missing = @($assets | Where-Object { -not (Test-Path -LiteralPath (Join-Path $loreWorkspace ([string]$_.path)) -PathType Leaf) })
-    if ($missing.Count -eq 0) { Add-Check 'lore' 'ok' "Lore workspace present with all $($assets.Count) manifest asset(s)" }
-    else { Add-Check 'lore' 'fail' "$($missing.Count) of $($assets.Count) manifest asset(s) are missing from the Lore workspace (first: $($missing[0].path))" }
+    $cli = Find-LoreCli
+    if ($cli) { Add-Check 'lore_cli' 'ok' "the Lore CLI is at $cli" }
+    else { Add-Check 'lore_cli' 'fail' 'the lore CLI is not on PATH or in the user bin folder, so the Lore content cannot be synced' }
 }
 
-if ($clock.Elapsed.TotalSeconds -gt $BudgetSeconds) {
-    Add-Check 'budget' 'warn' "the preflight took $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s, over its $BudgetSeconds s budget"
-}
-
-$failed = @($results | Where-Object { $_.status -eq 'fail' })
-$ok = $failed.Count -eq 0
-$summary = [ordered]@{
-    ok = $ok
-    checks = $results.Count
-    failed = @($failed | ForEach-Object { $_.id })
-    warned = @($results | Where-Object { $_.status -eq 'warn' } | ForEach-Object { $_.id })
-    host = $env:COMPUTERNAME
-    checked_at = $stamp
-}
-Write-Output ($summary | ConvertTo-Json -Compress)
-
-if ($ok) { exit 0 }
-$first = $failed[0]
-Write-Output "REASON: $($first.id) failed: $($first.detail)"
-exit 2
+Complete-Preflight

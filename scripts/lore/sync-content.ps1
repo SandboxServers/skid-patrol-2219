@@ -107,7 +107,7 @@ $workspaceRevision = $target
 try {
     if (-not $isCheckout) {
         $status = @(& lore status --repository $Workspace 2>&1 | ForEach-Object { "$_" })
-        if ($LASTEXITCODE -ne 0) { Fail "lore status failed for $Workspace (exit $LASTEXITCODE), needed revision ${target}: $($status -join ' ')" }
+        if ($LASTEXITCODE -ne 0) { Fail "lore sync failed: wanted $target found unknown. lore status failed for $Workspace (exit $LASTEXITCODE): $($status -join ' ')" }
         $before = Get-RevisionFrom $status
         $changes = Get-LocalChanges $status
         if ($before -eq $target -and $changes.Count -eq 0) {
@@ -118,7 +118,7 @@ try {
             $code = $LASTEXITCODE
             $out | Out-Host
             if ($code -ne 0) {
-                Fail "lore sync to revision $target failed (exit $code): the workspace $Workspace was at revision $before. The revision may be unreachable or unpushed, the Lore server may be down, or the sync reported conflicts. See the CLI output above."
+                Fail "lore sync failed: wanted $target found $before. lore sync to revision $target failed (exit $code): the workspace $Workspace was at revision $before. The revision may be unreachable or unpushed, the Lore server may be down, or the sync reported conflicts. See the CLI output above."
             }
             Write-Host "Lore workspace: from $before to $target."
         }
