@@ -399,12 +399,14 @@ jobs:
         run: git switch -C "$env:HEAD_REF"
         env:
           HEAD_REF: ${{ matrix.wake.subject.headRef }}
-      # The retry after an infrastructure failure never lands on the runner that failed (#93). The pool has no
-      # per-runner label yet, so this runner refuses the job and the failure goes to a human (see docs/factory.md).
+      # Defence only (#200): routes.mjs pins a retry to a sibling slot's label, so the failed runner should never take it.
+      # If it does anyway, this runner refuses the job and records class unknown with failed_step runner_excluded.
       - name: Refuse an excluded runner
         if: matrix.wake.exclude_runner != '' && matrix.wake.exclude_runner == runner.name
         run: |
           Set-Content -Path "$env:RUNNER_TEMP\excluded.txt" -Value 'CHECK runner_excluded fail this runner was excluded for the automatic retry'
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          @{ step = 'runner_excluded' } | ConvertTo-Json -Compress | Set-Content -LiteralPath out/failed-step.json -Encoding utf8
           node factory/cli.mjs infra --text "$env:RUNNER_TEMP\excluded.txt" --out out --attempt $env:INFRA_ATTEMPT
           exit 2
         env:
@@ -948,6 +950,8 @@ jobs:
           PUSH_OUTCOME: ${{ steps.push.outcome }}
           APPLY_OUTCOME: ${{ steps.apply.outcome }}
           JOB_STATUS: ${{ job.status }}
+          # The runner pool (JSON: [{"host","slot","label"}]) a slot-level retry picks its sibling from (infra.mjs). Unset: no retry.
+          FACTORY_RUNNER_SLOTS: ${{ vars.FACTORY_RUNNER_SLOTS }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
       # Kept 30 days when a human must decide what to do with the saved bundle (publication_failed,
       # permission_denied): `factory/cli.mjs republish --run <id>` reads it. Never the transcript.

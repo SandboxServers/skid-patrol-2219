@@ -1,0 +1,27 @@
+{
+  "id": "run-49861182402",
+  "source": {
+    "run": "49861182402",
+    "issue": 179,
+    "retry_run": "49861399492",
+    "outcome_before": "infrastructure_failed (lore_behind)",
+    "outcome_after": "retried on BATTLESTATION-unreal slot 1, recovery human",
+    "reconstructed": true,
+    "note": "Issue #192 recorded no run ids, so this run is rebuilt from the scorecard. The old retry did not produce runner_excluded: it landed on another runner. It is replayed as the same lore_behind failure on the failed runner. Flagged for a human."
+  },
+  "wake": { "agent": "cpp-implementer", "hop": 1, "round": 0, "event": "issues.labeled", "subject": { "type": "issue", "number": 179 } },
+  "runner": { "name": "BATTLESTATION-editor-2", "host": "BATTLESTATION", "slot": "2" },
+  "attempt": 1,
+  "preflight": "CHECK lore fail the revision the manifest names is missing from the Lore workspace\n{\"ok\":false}\n",
+  "pool": [
+    { "host": "BATTLESTATION", "slot": "1", "label": "unreal-slot-1" },
+    { "host": "BATTLESTATION", "slot": "2", "label": "unreal-slot-2" },
+    { "host": "BATTLESTATION", "slot": "3", "label": "unreal-slot-3" }
+  ],
+  "old_retry": {
+    "exclude_runner": "BATTLESTATION-editor-2",
+    "infra_attempt": 2,
+    "wake": { "agent": "cpp-implementer", "hop": 1, "round": 0, "lane": "windows", "event": "issues.labeled", "subject": { "type": "issue", "number": 179 } }
+  },
+  "expect": { "class": "lore_behind", "scope": "host", "retry": false, "recovery": "human", "infra_retry_dispatches": 0 }
+}

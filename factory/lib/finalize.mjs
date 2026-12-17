@@ -12,7 +12,7 @@ import { decideOutcome, describe, isCompleted, isPreserved, normalizeOutcome, sa
 import { marker } from './hop.mjs';
 import { validate, stripUnknown, readyErrors } from './validate.mjs';
 import { recordRun } from './scorecard-gh.mjs';
-import { CHECK_CLASS, INFRA_CLASSES, classifyStep, describeClass, infraTelemetry, renderInfraComment, retryDecision, runnerStamp } from './infra.mjs';
+import { CHECK_CLASS, INFRA_CLASSES, classifyStep, describeClass, infraTelemetry, parseRunnerPool, renderInfraComment, retryDecision, runnerStamp } from './infra.mjs';
 import { execute } from './github.mjs';
 import { STATUS } from './config.mjs';
 
@@ -65,17 +65,26 @@ function resultIsValid(agent, value) {
  * the check id a mid-run failure recorded (recorded.mjs). Returns the classification or undefined. A failure with no infra
  * signature keeps its game or agent outcome.
  */
-export function infraFacts({ outDir, failure, wake = {} }) {
+export function infraFacts({ outDir, failure, wake = {}, pool = [] }) {
   const pre = readOptional(join(outDir, 'infra.json'));
   // The runner is the one that ran the job, recorded by the job itself (runner.json or infra.json). The apply job's
-  // RUNNER_NAME is a different machine (GitHub-hosted), so it is never used here.
+  // RUNNER_NAME is a different machine (GitHub-hosted), so it is never used here. The host and slot say which
+  // runner slot failed, so the retry decision (and the pool it reads) is made from the same facts at every step.
   const who = runnerFacts(outDir);
-  if (pre && INFRA_CLASSES.includes(pre.class)) return { ...pre, runner: pre.runner ?? who?.runner ?? null };
-  // Stage 0 (the inline check before checkout) writes the raw check, not a class: { check, detail, runner, slot, infra_attempt, stage }.
   const attempt = Number(pre?.infra_attempt ?? wake.infra_attempt) || 1;
+  if (pre && INFRA_CLASSES.includes(pre.class)) {
+    // Re-described with the pool the finalizer reads, so the retry fields match the dispatch decision.
+    return describeClass(pre.class, {
+      check: pre.check ?? null, runner: pre.runner ?? who?.runner ?? null, slot: pre.slot ?? who?.slot ?? null,
+      host: pre.host ?? who?.host ?? null, infraAttempt: Number(pre.infra_attempt) || attempt, pool, midRun: pre.mid_run === true,
+      detail: pre.detail ?? null,
+    });
+  }
+  // Stage 0 (the inline check before checkout) writes the raw check, not a class: { check, detail, runner, slot, infra_attempt, stage }.
   if (pre && typeof pre.check === 'string' && CHECK_CLASS[pre.check]) {
     return describeClass(CHECK_CLASS[pre.check], {
-      check: pre.check, runner: pre.runner ?? who?.runner ?? null, slot: pre.slot ?? who?.slot ?? null, infraAttempt: attempt,
+      check: pre.check, runner: pre.runner ?? who?.runner ?? null, slot: pre.slot ?? who?.slot ?? null,
+      host: pre.host ?? who?.host ?? null, infraAttempt: attempt, pool,
     });
   }
   // A mid-run failure carries only the check id (recorded.mjs), so the class comes from the same table as preflight.
@@ -83,7 +92,8 @@ export function infraFacts({ outDir, failure, wake = {} }) {
   const check = typeof failure?.infra_check === 'string' ? failure.infra_check : null;
   return check && CHECK_CLASS[check]
     ? describeClass(CHECK_CLASS[check], {
-      check, runner: who?.runner ?? null, slot: who?.slot ?? null, infraAttempt: who?.infraAttempt ?? attempt, midRun: true,
+      check, runner: who?.runner ?? null, slot: who?.slot ?? null, host: who?.host ?? null,
+      infraAttempt: who?.infraAttempt ?? attempt, pool, midRun: true,
     })
     : undefined;
 }
@@ -96,8 +106,8 @@ export function runnerFacts(outDir) {
   const r = readOptional(join(outDir, 'runner.json'));
   if (!r || r.ok !== true || !r.runner) return null;
   return {
-    runner: String(r.runner), slot: r.slot ?? null, infraAttempt: Number(r.infra_attempt) || 1,
-    recovery: r.recovery === 'cleaned' ? 'cleaned' : null,
+    runner: String(r.runner), host: typeof r.host === 'string' && r.host ? r.host : null, slot: r.slot ?? null,
+    infraAttempt: Number(r.infra_attempt) || 1, recovery: r.recovery === 'cleaned' ? 'cleaned' : null,
   };
 }
 
@@ -122,14 +132,17 @@ export function readState({ wake = {}, outDir, env = {} }) {
   const failedStepFile = readOptional(join(outDir, 'failed-step.json'));
   const failedStep = typeof failedStepFile?.step === 'string' && /^[a-z][a-z_]{0,39}$/.test(failedStepFile.step)
     ? failedStepFile.step : undefined;
-  let infra = infraFacts({ outDir, failure, env, wake });
+  // The runner pool is a repo variable the finalize step receives (FACTORY_RUNNER_SLOTS); an unset or invalid pool is empty.
+  const pool = parseRunnerPool(env.FACTORY_RUNNER_SLOTS);
+  let infra = infraFacts({ outDir, failure, wake, pool });
   // A pre-agent step failure with no preflight classification: the step names the class, so it takes the same
   // comment, retry table and telemetry as a preflight failure. Guarded on the marker: a run that reached the agent
   // keeps its own outcome.
   if (!infra && !agentStarted && failedStep) {
     const who = runnerFacts(outDir);
     infra = describeClass(classifyStep(failedStep), {
-      check: failedStep, runner: who?.runner ?? null, slot: who?.slot ?? null, infraAttempt: who?.infraAttempt ?? (Number(wake.infra_attempt) || 1),
+      check: failedStep, runner: who?.runner ?? null, slot: who?.slot ?? null, host: who?.host ?? null,
+      infraAttempt: who?.infraAttempt ?? (Number(wake.infra_attempt) || 1), pool,
     });
   }
   return {
@@ -234,11 +247,17 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
     // the same hop and round (routes.mjs), so it never spends a hop or a fix round.
     if (outcome === 'infrastructure_failed' && state.infra) {
       const cls = state.infra;
-      const decision = retryDecision({ class: cls.class, infraAttempt: cls.infra_attempt ?? 1, runner: cls.runner });
+      // The same decision describeClass made (same pool), recomputed here so the dispatch reads its own inputs.
+      const decision = retryDecision({
+        class: cls.class, infraAttempt: cls.infra_attempt ?? 1, host: cls.host ?? null, slot: cls.slot ?? null,
+        runner: cls.runner ?? null, pool: parseRunnerPool(env.FACTORY_RUNNER_SLOTS),
+      });
       let retried = false;
+      // Only a slot-level class with an eligible sibling dispatches. The payload names the failed runner (the guard
+      // step's defence) and the sibling label the retry must run on; the route pins runs_on to that label.
       if (decision.retry && gh && w.agent) {
         try {
-          await execute(gh, [{ op: 'dispatch', type: 'infra.retry', payload: { wake: { ...w, infra_attempt: 2 }, exclude_runner: decision.exclude, infra_attempt: 2 } }]);
+          await execute(gh, [{ op: 'dispatch', type: 'infra.retry', payload: { wake: { ...w, infra_attempt: 2 }, exclude_runner: cls.runner ?? null, target_label: decision.target_label, infra_attempt: 2 } }]);
           retried = true;
           note('infra.retry');
         } catch (e) { note('infra.retry', e); }

@@ -43,6 +43,9 @@ function outDirWith(files) {
 const dispatches = (gh) => gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches');
 const commentBodies = (gh) => gh.calls.filter((c) => c.method === 'POST' && /\/comments$/.test(c.path)).map((c) => c.body.body);
 const readRun = (outDir) => JSON.parse(readFileSync(join(outDir, 'run.json'), 'utf8'));
+// A runner pool with a sibling slot, so a slot-level mid-run failure has somewhere to retry.
+const POOL = [{ host: 'h1', slot: 'a', label: 'unreal-slot-a' }, { host: 'h1', slot: 'b', label: 'unreal-slot-b' }];
+const ENV_POOL = { ...ENV, FACTORY_RUNNER_SLOTS: JSON.stringify(POOL) };
 
 // --- The decision: a saved result outranks a mid-run signature ---------------------------------------------------
 
@@ -109,11 +112,12 @@ test('a valid result whose push fails with a git signature is kept for republish
 test('a mid-run infrastructure failure with no saved result keeps the model spend and never claims a clean', async () => {
   const outDir = outDirWith({
     'agent-started.json': { agent: 'cpp-implementer', hop: 1, round: 0, started_at: NOW.toISOString() },
+    'runner.json': { runner: 'r5', host: 'h1', slot: 'a', infra_attempt: 1, ok: true },
     'run.json': { agent: 'cpp-implementer', hop: 1, model_calls: 12, cost_usd: 0.87, outcome: 'completed' },
     'failure.json': { step: 'apply', exit_code: 1, error_class: 'git', infra_check: 'git', at: NOW.toISOString() },
   });
   const gh = ghStub();
-  const r = await finalizeRun({ wake: WAKE, outDir, env: { ...ENV, APPLY_OUTCOME: 'failure', JOB_STATUS: 'failure' }, gh, log: () => {}, annotate: () => {}, now: NOW });
+  const r = await finalizeRun({ wake: WAKE, outDir, env: { ...ENV_POOL, APPLY_OUTCOME: 'failure', JOB_STATUS: 'failure' }, gh, log: () => {}, annotate: () => {}, now: NOW });
   assert.equal(r.outcome, 'infrastructure_failed');
   const run = readRun(outDir);
   assert.equal(run.model_calls, 12, 'the model ran, so its calls stay on the record');
@@ -136,8 +140,8 @@ test('a preflight failure still records zero model calls, because it never reach
 });
 
 test('describeClass gives cleaned only to a preflight that can clean, and retried to a mid-run failure', () => {
-  assert.equal(describeClass('workspace_corrupt', { check: 'git', runner: 'r1' }).recovery, 'cleaned');
-  const mid = describeClass('workspace_corrupt', { check: 'git', runner: 'r1', midRun: true });
+  assert.equal(describeClass('workspace_corrupt', { check: 'git', runner: 'r1', host: 'h1', slot: 'a', pool: POOL }).recovery, 'cleaned');
+  const mid = describeClass('workspace_corrupt', { check: 'git', runner: 'r1', host: 'h1', slot: 'a', pool: POOL, midRun: true });
   assert.equal(mid.recovery, 'retried');
   assert.equal(mid.mid_run, true);
   assert.equal(describeClass('disk_low', { check: 'disk', runner: 'r1', midRun: true }).recovery, 'human');

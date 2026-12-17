@@ -64,7 +64,7 @@ import { captureCheckpoint, committedRunMetadata } from './lib/checkpoint-captur
 import { gitDeps } from './lib/checkpoint-resolve.mjs';
 import { resolveForSubject, postPointer, ghRunDownload, chosenFromResolution } from './lib/checkpoint-gh.mjs';
 import { restoreCheckpoint } from './lib/checkpoint-restore.mjs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { auditDispatch, auditRoundFields, auditSampleOf, compareAudit, parseAuditRate, reviewerEscalation, roundFindings } from './lib/review-round.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
@@ -2238,12 +2238,15 @@ async function cmdRepublish(a) {
  * `--manifest FILE` checks the lore-manifest.json the run will sync (#198): exit 2 and out/infra.json as
  * `manifest_invalid` (no retry, a human fixes the file) when the file is missing or has the legacy shape; exit 0 and
  * "infra: manifest ok" otherwise. The problem is printed for the run log, and the comment names only the class.
- * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--slot ID] [--attempt 1] [--out out]
+ * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--host NAME] [--slot ID] [--attempt 1] [--out out]
  *        cli.mjs infra --log logs/ci-build-win64.log [--out out]
  *        cli.mjs infra --manifest lore-manifest.json [--runner NAME] [--slot ID] [--attempt 1] [--out out]
  */
 async function cmdInfra(a) {
-  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
+  // The host is the machine the slot runs on: SKID_RUNNER_HOST when the runner sets it, else the machine name. A
+  // slot-level retry excludes {host, slot}, so the host must be recorded with the slot (infra.mjs retryDecision).
+  const host = a.host ? String(a.host) : (process.env.SKID_RUNNER_HOST || hostname() || null);
+  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), host, slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
   if (a.manifest !== undefined) {
     // A missing file reads as a problem, so the run stops at the Resolve manifest step rather than at the sync.
     const file = typeof a.manifest === 'string' ? a.manifest : '';
@@ -2283,7 +2286,7 @@ async function cmdInfra(a) {
       const first = classifyPreflight(readFileSync(String(a['cleaned-from']), 'utf8'), ctx);
       if (first?.class === 'workspace_corrupt') recovery = 'cleaned';
     }
-    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, slot, infra_attempt: ctx.infraAttempt, ok: true, recovery }, null, 2));
+    writeFileSync(join(outDir, 'runner.json'), JSON.stringify({ runner: ctx.runner, host: ctx.host, slot, infra_attempt: ctx.infraAttempt, ok: true, recovery }, null, 2));
     if (recovery) console.log('infra: preflight healthy after the clean (recovery: cleaned)');
     console.log('infra: preflight healthy');
     return;

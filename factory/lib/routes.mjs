@@ -9,6 +9,7 @@ import { mergeOnlyVerdict } from './merge-only.mjs';
 import { resolveDocsBase, watermarkAgeDays, docsTrigger, docsHintApplies, isCodePr } from './docs.mjs';
 import { fingerprint, dependencyKey } from './fingerprint.mjs';
 import { waitingText } from './dependency.mjs';
+import { RUNNER_LABEL_RE } from './infra.mjs';
 import { approvalEligibility, packageMarkerOf, planBlockOf, validatePlan } from './packages.mjs';
 
 /**
@@ -539,6 +540,9 @@ function routeWake(event, payload, ctx = {}) {
       if (!Number.isInteger(orig.hop) || orig.hop < 1 || orig.hop > MAX_HOPS) return { wake: [], ignore: 'infra.retry carries no valid hop' };
       if (!Number.isInteger(orig.round ?? 0) || (orig.round ?? 0) < 0) return { wake: [], ignore: 'infra.retry carries no valid round' };
       const exclude = typeof p.exclude_runner === 'string' && p.exclude_runner.length <= 60 ? p.exclude_runner : null;
+      // The sibling slot's label (finalize.mjs reads it from FACTORY_RUNNER_SLOTS). A windows-lane retry must name one:
+      // without it the job would match any runner on the lane, including the failed slot. Hosted lanes ignore it.
+      const target = typeof p.target_label === 'string' && RUNNER_LABEL_RE.test(p.target_label) ? p.target_label : null;
       // The wake may be minutes old: it is checked against the live pull request, as every other dispatch that names one.
       // cli.mjs reads ctx.pr for infra.retry from this same subject (infraRetryPr). A missing read refuses.
       const s = orig.subject;
@@ -549,10 +553,14 @@ function routeWake(event, payload, ctx = {}) {
       // The retry keeps the lane the failed wake had. nit-sweeper's Source/ group runs on Windows (wake()), and the
       // roster's hosted lane must not overwrite that. The roster fills only what the payload does not carry.
       const lane = orig.lane === 'windows' || orig.lane === 'hosted' ? orig.lane : ROSTER[orig.agent].lane;
+      if (lane === 'windows' && !target) return { wake: [], ignore: 'infra.retry on a windows lane carries no target_label' };
       const base = { ...orig };
       delete base.runs_on;
+      delete base.target_label;
       const retry = { ...ROSTER[orig.agent], ...base, agent: orig.agent, lane, infra_attempt: 2, exclude_runner: exclude, event: 'infra.retry' };
-      return { wake: [lane === 'windows' ? { ...retry, runs_on: runsOn(orig.agent) } : retry] };
+      // The retry is pinned to the sibling slot's label, kept with the lane's own labels: GitHub matches every label.
+      if (lane === 'windows') return { wake: [{ ...retry, target_label: target, runs_on: [...runsOn(orig.agent), target] }] };
+      return { wake: [retry] };
     }
     // The probe (cli dependency-probe) found the Lore workspace matches lore-manifest.json. No model runs.
     if (payload.action === 'dependency.cleared') {

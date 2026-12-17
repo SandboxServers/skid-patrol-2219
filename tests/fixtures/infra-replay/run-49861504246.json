@@ -1,0 +1,27 @@
+{
+  "id": "run-49861504246",
+  "source": {
+    "run": "49861504246",
+    "issue": 106,
+    "retry_run": "49861740604",
+    "outcome_before": "infrastructure_failed (lore_behind)",
+    "outcome_after": "runner_excluded",
+    "reconstructed": true,
+    "note": "Inputs rebuilt from the run's scorecard entry and its retry record. The run log was not read, so the preflight text is the signature the class maps from, not the log. The agent is assumed to be cpp-implementer (the agent for issue #106); it was not confirmed from the run."
+  },
+  "wake": { "agent": "cpp-implementer", "hop": 1, "round": 0, "event": "issues.labeled", "subject": { "type": "issue", "number": 106 } },
+  "runner": { "name": "BATTLESTATION-unreal", "host": "BATTLESTATION", "slot": "1" },
+  "attempt": 1,
+  "preflight": "CHECK lore fail the revision the manifest names is missing from the Lore workspace\n{\"ok\":false}\n",
+  "pool": [
+    { "host": "BATTLESTATION", "slot": "1", "label": "unreal-slot-1" },
+    { "host": "BATTLESTATION", "slot": "2", "label": "unreal-slot-2" },
+    { "host": "BATTLESTATION", "slot": "3", "label": "unreal-slot-3" }
+  ],
+  "old_retry": {
+    "exclude_runner": "BATTLESTATION-unreal",
+    "infra_attempt": 2,
+    "wake": { "agent": "cpp-implementer", "hop": 1, "round": 0, "lane": "windows", "event": "issues.labeled", "subject": { "type": "issue", "number": 106 } }
+  },
+  "expect": { "class": "lore_behind", "scope": "host", "retry": false, "recovery": "human", "infra_retry_dispatches": 0 }
+}
