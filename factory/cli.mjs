@@ -68,7 +68,8 @@ import { reviewRoundPlan, reviewRecordWrite } from './lib/review-wiring.mjs';
 import { auditDispatch, auditRoundFields, auditSampleOf, compareAudit, parseAuditRate, reviewerEscalation, roundFindings } from './lib/review-round.mjs';
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
-import { classifyPreflight, classifyText, runnerSlot } from './lib/infra.mjs';
+import { classifyPreflight, classifyText, describeClass, runnerSlot } from './lib/infra.mjs';
+import { manifestProblem } from './lib/manifest-schema.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry, REPUBLISH_STALE_MS, republishState, parseRepublishing, claimedBody, republishEffectTag, resumeRefusal } from './lib/republish.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -2229,16 +2230,34 @@ async function cmdRepublish(a) {
  * `--log FILE` classifies a failed job's log instead of a preflight: exit 2 when the log carries an infrastructure
  * signature (a locked DLL, a broken checkout), so CI does not send build.failed for it (#93). It writes nothing
  * for a log that matches no signature, and never stamps a runner.
+ * `--manifest FILE` checks the lore-manifest.json the run will sync (#198): exit 2 and out/infra.json as
+ * `manifest_invalid` (no retry, a human fixes the file) when the file is missing or has the legacy shape; exit 0 and
+ * "infra: manifest ok" otherwise. The problem is printed for the run log, and the comment names only the class.
  * Usage: cli.mjs infra --text out/preflight.txt [--cleaned-from out/preflight-first.txt] [--runner NAME] [--slot ID] [--attempt 1] [--out out]
  *        cli.mjs infra --log logs/ci-build-win64.log [--out out]
+ *        cli.mjs infra --manifest lore-manifest.json [--runner NAME] [--slot ID] [--attempt 1] [--out out]
  */
 async function cmdInfra(a) {
+  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
+  if (a.manifest !== undefined) {
+    // A missing file reads as a problem, so the run stops at the Resolve manifest step rather than at the sync.
+    const file = typeof a.manifest === 'string' ? a.manifest : '';
+    const problem = manifestProblem(file && existsSync(file) ? readFileSync(file, 'utf8') : null);
+    if (!problem) { console.log('infra: manifest ok'); return; }
+    const outDir = String(a.out ?? 'out');
+    mkdirSync(outDir, { recursive: true });
+    const cls = describeClass('manifest_invalid', { ...ctx, check: 'manifest' });
+    writeFileSync(join(outDir, 'infra.json'), JSON.stringify(cls, null, 2));
+    console.log(`infra: ${problem}`);
+    console.log(`infra: manifest_invalid (check manifest), recovery ${cls.recovery}`);
+    process.exitCode = 2;
+    return;
+  }
   const logMode = a.log !== undefined;
   const textFile = String(logMode ? a.log : (a.text ?? ''));
   const text = textFile && existsSync(textFile) ? readFileSync(textFile, 'utf8') : '';
   const outDir = String(a.out ?? 'out');
   // The slot is resolved once, here, so the failure path and the healthy stamp read the same value (#93).
-  const ctx = { runner: a.runner ? String(a.runner) : (process.env.RUNNER_NAME ?? null), slot: runnerSlot(a.slot, process.env), infraAttempt: Number(a.attempt ?? 1) || 1 };
   if (logMode) {
     const hit = classifyText(text, ctx);
     if (!hit) { console.log('infra: no infrastructure signature in the log'); return; }

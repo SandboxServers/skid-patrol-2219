@@ -38,6 +38,7 @@ export const RECOVERY = Object.freeze({
 export const STEP_CLASS = Object.freeze({
   lore: 'lore_sync_failed',
   manifest: 'manifest_invalid',
+  validate: 'lore_behind',
   preflight: 'unknown',
 });
 
@@ -52,6 +53,8 @@ export const CHECK_CLASS = Object.freeze({
   stale_editor: 'stale_process',
   mcp_port: 'port_conflict',
   lore: 'lore_behind',
+  lore_sync: 'lore_sync_failed',
+  lore_cli: 'tooling_missing',
 });
 
 /** The factory's reason sentence per class: plain words, no paths, no logs. */
@@ -78,6 +81,8 @@ export const SIGNATURES = Object.freeze([
   { pattern: /LNK1104[^\n]*(?:UnrealEditor|UnrealBuildTool)[^\n]*\.dll|(?:UnrealEditor|UnrealBuildTool)[^\n]*\.dll[^\n]*(?:being used by another process|locked|access to the path .* is denied)/i, check: 'stale_editor' },
   { pattern: /(?:cannot bind|cannot validate)[^\n]*['"]?Since['"]?|Since\s*(?:is|=)?\s*['"]{2}/i, check: 'clock' },
   { pattern: /MCP port \d+ (?:is )?(?:answered|in use) by (?:another|a foreign|an unowned) editor/i, check: 'mcp_port' },
+  // The Lore sync script names both revisions when it cannot reach the wanted one (#198): the sync failed, not the mirror.
+  { pattern: /lore sync failed: wanted [^\s.]+ found [^\s.]+/i, check: 'lore_sync' },
   { pattern: /lore revision \S+ (?:is )?(?:missing|not found)/i, check: 'lore' },
   { pattern: /No space left on device|not enough space on the disk/i, check: 'disk' },
   { pattern: /(?:pwsh|node|git|claude)(?:\.exe)?: (?:command not found|not found)|is not recognized as (?:the name of )?a cmdlet/i, check: 'tools' },
@@ -88,7 +93,7 @@ export const SIGNATURES = Object.freeze([
  * `midRun` marks a signature found at finalization (a push or apply step failed). No clean runs at finalization, so
  * a mid-run failure never claims `cleaned`: its recovery is `retried` when one retry is allowed, `human` otherwise.
  */
-export function describeClass(cls, { check = null, runner = null, slot = null, infraAttempt = 1, runners = null, midRun = false } = {}) {
+export function describeClass(cls, { check = null, runner = null, slot = null, infraAttempt = 1, runners = null, midRun = false, detail = null } = {}) {
   const c = INFRA_CLASSES.includes(cls) ? cls : 'unknown';
   const decision = retryDecision({ class: c, infraAttempt, runner, runners });
   const recovery = midRun && decision.recovery === 'cleaned' ? 'retried' : decision.recovery;
@@ -105,7 +110,14 @@ export function describeClass(cls, { check = null, runner = null, slot = null, i
     mid_run: midRun === true,
     reason: `${REASON[c]}${where}`.trim(),
     next_step: decision.retry ? null : RECOVERY[c].human,
+    // Only set for a sync failure: the two revisions, each 64 hex or `unknown`. Never raw log text.
+    ...(detail ? { detail: { wanted: revisionOrUnknown(detail.wanted), found: revisionOrUnknown(detail.found) } } : {}),
   };
+}
+
+/** A revision as the sync reports it: 64 hex, or `unknown`. Anything else is dropped, so no log text reaches a comment. */
+function revisionOrUnknown(v) {
+  return typeof v === 'string' && /^[0-9a-f]{64}$/i.test(v) ? v.toLowerCase() : 'unknown';
 }
 
 /**
@@ -167,9 +179,21 @@ export function classifyStep(step) {
 export function classifyText(text, ctx = {}) {
   if (typeof text !== 'string' || !text) return null;
   for (const sig of SIGNATURES) {
-    if (sig.pattern.test(text)) return describeClass(CHECK_CLASS[sig.check] ?? 'unknown', { ...ctx, check: sig.check });
+    if (sig.pattern.test(text)) {
+      const detail = sig.check === 'lore_sync' ? syncDetail(text) : null;
+      return describeClass(CHECK_CLASS[sig.check] ?? 'unknown', { ...ctx, check: sig.check, detail });
+    }
   }
   return null;
+}
+
+/**
+ * The wanted and found revisions from a sync failure line (`lore sync failed: wanted <rev> found <rev>`), or null when
+ * the text has none. Each value is 64 hex or `unknown` (the sync prints `unknown` when it could not read the workspace).
+ */
+export function syncDetail(text) {
+  const m = /lore sync failed: wanted ([^\s.]+) found ([^\s.]+)/i.exec(String(text ?? ''));
+  return m ? { wanted: revisionOrUnknown(m[1]), found: revisionOrUnknown(m[2]) } : null;
 }
 
 /**
@@ -232,6 +256,7 @@ export function infraTelemetry(cls, { runner = null, slot = null, run = null } =
     infra: {
       class: cls.class, check: cls.check, runner: cls.runner ?? runner, slot: cls.slot ?? slot,
       recovery: cls.recovery, infra_attempt: cls.infra_attempt,
+      ...(cls.detail ? { detail: cls.detail } : {}),
     },
     ...spent,
   };
@@ -299,6 +324,7 @@ export function renderInfraComment({ agent, cls, retried = false }) {
   const did = cls.recovery === 'cleaned' && retried
     ? 'The factory cleaned the checkout and queued one retry on another runner.'
     : cls.recovery === 'retried' && retried ? 'The factory queued one retry on another runner.' : '';
+  const syncLine = cls.detail ? `The Lore sync wanted revision ${cls.detail.wanted} and found ${cls.detail.found}.` : '';
   const next = retried ? 'none unless the retry fails.' : (cls.next_step ?? RECOVERY[cls.class]?.human ?? 'a maintainer reads the run log.');
-  return [head, did, `**Next step:** ${next}`].filter(Boolean).join('\n\n');
+  return [head, syncLine, did, `**Next step:** ${next}`].filter(Boolean).join('\n\n');
 }

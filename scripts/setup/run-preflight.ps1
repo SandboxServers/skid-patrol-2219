@@ -6,6 +6,9 @@
 #
 # Output contract is the preflight's (CHECK lines, one JSON summary line, REASON on failure), echoed to the console and
 # written to -OutFile for `factory/cli.mjs infra --text <OutFile>`. Exit code is the preflight's (0 healthy, 2 failed).
+#
+# -Stage tooling (default) runs before the Lore sync; -Stage validate runs after it and checks the Lore assets listed in
+# -Manifest (#198). A hang in the validate stage is reported as a `lore` failure, not a workspace one.
 
 [CmdletBinding()]
 param(
@@ -17,7 +20,9 @@ param(
     [string]$ExpectedSha = '',
     [string]$DefaultBranch = '',
     [string]$HeadRef = '',
-    [int]$HangSeconds = 60
+    [int]$HangSeconds = 60,
+    [ValidateSet('tooling', 'validate')][string]$Stage = 'tooling',
+    [string]$Manifest = ''
 )
 
 Set-StrictMode -Version Latest
@@ -30,6 +35,9 @@ if ($WorkRoot) { $childArgs.AddRange([string[]]@('-WorkRoot', $WorkRoot)) }
 $childArgs.AddRange([string[]]@('-DiskFloorGb', "$DiskFloorGb", '-ExpectedSha', $ExpectedSha, '-DefaultBranch', $DefaultBranch, '-HeadRef', $HeadRef))
 if ($EditorJob) { $childArgs.Add('-EditorJob') }
 if ($AgentJob) { $childArgs.Add('-AgentJob') }
+$childArgs.AddRange([string[]]@('-Stage', $Stage))
+if ($Manifest) { $childArgs.AddRange([string[]]@('-Manifest', $Manifest)) }
+$hungCheck = if ($Stage -eq 'validate') { 'lore' } else { 'workspace' }
 
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
 $psi.FileName = [System.Environment]::ProcessPath
@@ -47,11 +55,11 @@ $stderrTask = $proc.StandardError.ReadToEndAsync()
 if (-not $proc.WaitForExit($HangSeconds * 1000)) {
     try { $proc.Kill($true) } catch { }
     $stamp = (Get-Date).ToUniversalTime().ToString('o')
-    $summary = [ordered]@{ ok = $false; checks = 1; failed = @('workspace'); warned = @(); host = $env:COMPUTERNAME; checked_at = $stamp }
+    $summary = [ordered]@{ ok = $false; checks = 1; failed = @($hungCheck); warned = @(); host = $env:COMPUTERNAME; checked_at = $stamp }
     $text = @(
-        "CHECK workspace fail the preflight hung past $HangSeconds s and was stopped"
+        "CHECK $hungCheck fail the preflight hung past $HangSeconds s and was stopped"
         ($summary | ConvertTo-Json -Compress)
-        "REASON: workspace failed: the preflight hung past $HangSeconds s and was stopped"
+        "REASON: $hungCheck failed: the preflight hung past $HangSeconds s and was stopped"
     ) -join [Environment]::NewLine
     Set-Content -LiteralPath $OutFile -Value $text -Encoding utf8
     Write-Output $text
