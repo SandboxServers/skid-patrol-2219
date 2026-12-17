@@ -214,6 +214,18 @@ const wake = (agent, subject, extra = {}) => {
   return w.lane === 'windows' ? { ...w, runs_on: runsOn(agent) } : w;
 };
 
+/**
+ * The factory branch a Windows-lane wake works on, when the resume check (#199) must look at it first: an issue's
+ * `factory/issue-<n>`, or the head of a `factory/*` pull request. Null for everything else (a human's branch, a
+ * hosted wake). The resume check merges the default branch into a legacy-manifest branch before the agent runs.
+ */
+export function resumeBranchOf(w) {
+  if (w?.lane !== 'windows') return null;
+  const s = w.subject ?? {};
+  const branch = s.type === 'pr' ? s.headRef : Number.isInteger(s.number) ? `factory/issue-${s.number}` : null;
+  return typeof branch === 'string' && branch.startsWith('factory/') ? branch : null;
+}
+
 /** Who implements an approved issue of each kind. */
 export const IMPLEMENTER_FOR = { story: 'story-writer', content: 'content-builder', systems: 'cpp-implementer', bug: 'cpp-implementer', chore: 'cpp-implementer' };
 
