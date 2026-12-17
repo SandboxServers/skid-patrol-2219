@@ -70,6 +70,7 @@ import { auditDispatch, auditRoundFields, auditSampleOf, compareAudit, parseAudi
 import { startBody, useStartComment, finishedBody } from './lib/progress.mjs';
 import { permissionDenied, sanitize } from './lib/outcome.mjs';
 import { classifyPreflight, classifyText, describeClass, runnerSlot } from './lib/infra.mjs';
+import { runDoctor } from './lib/doctor.mjs';
 import { manifestProblem } from './lib/manifest-schema.mjs';
 import { republishedMarker, alreadyRepublished, runRefusal, workflowRefusal, workflowsAllowed, republishedTelemetry, REPUBLISH_STALE_MS, republishState, parseRepublishing, claimedBody, republishEffectTag, resumeRefusal } from './lib/republish.mjs';
 
@@ -2227,6 +2228,12 @@ async function cmdRepublish(a) {
   summary(`### Republished run ${runId}\n\n- agent: ${agent}\n- branch: ${plan.remote}\n- PR: ${pr ? `#${pr}` : 'none'}\n`);
 }
 
+// `doctor --issue N` (#203): a read-only report on one issue's factory state. It writes nothing and always exits 0:
+// every read that fails is listed under `unreadable` and the rest of the report still prints.
+async function cmdDoctor(a) {
+  process.stdout.write(await runDoctor({ issue: a.issue, gh: () => client(), env: process.env }));
+}
+
 /**
  * `infra`: classify a preflight output file into out/infra.json (the class, check, runner, slot, attempt and the
  * retry decision). Exit 0 when healthy (no infra.json is written), 2 when a check failed, so the workflow can stop.
@@ -2361,7 +2368,7 @@ async function cmdResumeCheck(a) {
   if (res.status === 'conflict') process.exitCode = 2;
 }
 
-export const COMMANDS = { escape: cmdEscape, route: cmdRoute, 'resume-check': cmdResumeCheck, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra, 'mark-started': cmdMarkStarted };
+export const COMMANDS = { escape: cmdEscape, route: cmdRoute, 'resume-check': cmdResumeCheck, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra, doctor: cmdDoctor, 'mark-started': cmdMarkStarted };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));
