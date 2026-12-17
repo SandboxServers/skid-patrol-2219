@@ -778,11 +778,35 @@ A stale mirror is therefore synced forward, not failed: a mirror missing three o
 2. re-runs the Stage 1 preflight. If it now passes, the job continues on the same runner, with no classification and no retry. The run is stamped `recovery: cleaned` in `runner.json`, the ledger and runner health (the Cleaned column), and no `out/infra.json` is written. This is the only recovery that keeps the job on the runner it started on;
 3. if the re-check still fails, the failure is classified from the first preflight (`workspace_corrupt`, recovery `cleaned`), which leads to one retry on another runner (below). The last step deletes the checkout with `clean-workspace.ps1 -Delete`, but only under a path with a `_work` segment (the runner's work root). It refuses a work root with no `.git`, a drive root, a path containing `.lore`, or a path overlapping `SKID_LORE_WORKSPACE`. The Lore workspace is never touched.
 
-The delete runs after the artifacts upload, so `out/` survives for the classifier and the human. `disk_low`, `tooling_missing`, `manifest_invalid` and `unknown` never retry: a person must fix them. `manifest_invalid` never retries because the same `lore-manifest.json` fails on every runner. `lore_sync_failed` retries once on another runner, as a preflight failure does, because a failed Lore sync is usually a runner's own workspace.
+The delete runs after the artifacts upload, so `out/` survives for the classifier and the human.
 
-**One retry, another runner.** A recoverable failure whose re-check still fails produces exactly one `infra.retry` repository dispatch (a pass after the clean produces none), carrying `infra_attempt: 2` and `exclude_runner`. `routes.mjs` wakes the same agent with the same hop and fix round, and the agent job on the excluded runner refuses the job (it writes an `unknown` infrastructure outcome, so it never retries again). A second infrastructure failure, or any failure on attempt 2, is final and posts one human comment that shows the class, a plain reason, the next step, and no raw logs. `MAX_INFRA_ATTEMPTS` is 2. The retry never counts as a hop and never increases the fix-round count, so it cannot push a chain past `MAX_HOPS` or `MAX_FIX_ROUNDS`.
+**Scope: host or slot (#200).** Each class has a scope. A `host` failure is about the machine (its Lore workspace, its disk, its tools, its editor install, its port, its manifest read), so the same failure would follow any retry to another slot on that machine, and it never retries. A `slot` failure is about one runner's own checkout, so it may retry, but only on a different slot. `RECOVERY` in `factory/lib/infra.mjs` holds the table:
 
-**Open for a human.** The pool has no per-runner label yet, so the exclusion works by refusal, and a pool with only one runner for that role will end the retry as `infrastructure_failed` rather than find another machine. Adding a per-runner label to `register-runner.ps1` would let the retry route to another runner directly. The finalizer cannot see the pool, so it does not check for another runner before dispatching.
+| Class | Scope | Clean first | Automatic retry | Who acts |
+|---|---|---|---|---|
+| `workspace_corrupt` | slot | yes (the guarded clean above) | yes: one retry on a sibling slot, if the pool has one | a human, if the retry also fails or no sibling slot exists |
+| `lore_behind` | host | no | no | a human |
+| `lore_sync_failed` | host | no | no | a human |
+| `manifest_invalid` | host | no | no | a human (the same `lore-manifest.json` fails on every runner) |
+| `disk_low` | host | no | no | a human |
+| `tooling_missing` | host | no | no | a human |
+| `stale_process` | host | no | no | a human |
+| `port_conflict` | host | no | no | a human |
+| `unknown` | host | no | no | a human |
+
+`lore_sync_failed` is host-level, like the other Lore classes: it is not retried, and a person checks the machine's Lore workspace.
+
+**One retry, another slot.** A slot-level failure whose re-check still fails produces exactly one `infra.retry` repository dispatch (a pass after the clean produces none). The finalizer (`factory/lib/finalize.mjs`) calls `retryDecision({ class, infraAttempt, host, slot, runner, pool })`, and dispatches only when the decision says `retry: true`. The pool is the `FACTORY_RUNNER_SLOTS` repository variable (below). The retry names the sibling slot's label as `target_label`, and it carries `infra_attempt: 2` and `exclude_runner` (the failed runner's name). `routes.mjs` wakes the same agent with the same hop and fix round, and pins the job to the target label: `runs_on` is the agent's own labels plus `target_label`, and GitHub matches every label, so the job can only land on that slot. A windows-lane retry with no valid `target_label` is refused by the router, and the job never lands on the failed slot. The excluded-runner step in `factory.yml` remains as a defence: if the failed runner ever takes the job, it writes class `unknown` with `failed_step: runner_excluded`, so it never retries again. A second infrastructure failure, or any failure on attempt 2, is final and posts one human comment that shows the class, a plain reason, the next step, and no raw logs. `MAX_INFRA_ATTEMPTS` is 2. The retry never counts as a hop and never increases the fix-round count, so it cannot push a chain past `MAX_HOPS` or `MAX_FIX_ROUNDS`.
+
+If no pool entry is eligible, no retry is dispatched, and the comment says `no eligible runner`, with the reason (the pool lists no other slot for this class, or the slot was not recorded).
+
+**The pool and the host (for a human).** `FACTORY_RUNNER_SLOTS` is a repository variable that a human sets (Settings, Variables). It holds a JSON array, one entry per slot the factory may retry onto:
+
+```json
+[{"host":"BATTLESTATION","slot":"1","label":"unreal-slot-1"},{"host":"BATTLESTATION","slot":"2","label":"unreal-slot-2"}]
+```
+
+`label` is the custom runner label that sends a job to that slot. `register-runner.ps1` does not add per-slot labels (this change does not touch it), so a human adds the label to each runner and lists it here. A label must match `[A-Za-z0-9._-]`, up to 60 characters. A malformed entry is dropped, and an unset variable means an empty pool, so no slot-level retry is possible. `host` is the machine name: a runner sets `SKID_RUNNER_HOST` for it, and otherwise the run records the machine's name. A pool entry with no host counts as the same slot on every host, so it is excluded whenever its slot number matches the failed one (the conservative reading). The finalizer excludes the failed `{host, slot}` and dispatches only to another entry.
 
 **CI.** The `unreal` CI job runs Stage 0 and the same preflight (without the clean and re-check, which only agent jobs need) and fails the job on an unhealthy runner, but it never retries, and it does not send `build.failed`: no agent is woken to fix code for a sick runner. The preflight runs after the Lore dependency probe, and not at all while a PR waits on that probe: the wait belongs to the probe (a PR's Lore submit is #62's), so a waiting PR reports `waiting`, not an infrastructure failure, and nothing compiles on it. Its job summary says so. A release (`release.yml`) runs Stage 0 and the preflight before packaging and fails on a failed preflight; a human re-runs it.
 

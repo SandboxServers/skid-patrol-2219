@@ -3,16 +3,24 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   INFRA_CLASSES, MAX_INFRA_ATTEMPTS, RECOVERY, SIGNATURES, classifyPreflight, classifyText, describeClass,
-  guardCleanPath, infraTelemetry, parsePreflight, renderInfraComment, retryDecision, runnerHealth, runnerStamp,
+  guardCleanPath, infraTelemetry, parsePreflight, parseRunnerPool, renderInfraComment, retryDecision, runnerHealth, runnerStamp,
 } from '../factory/lib/infra.mjs';
 import { finalizeRun, runnerFacts } from '../factory/lib/finalize.mjs';
 import { route } from '../factory/lib/routes.mjs';
 import { infraRetryPr } from '../factory/cli.mjs';
+
+// The runner pool (FACTORY_RUNNER_SLOTS): two slots on one host, each with its own label.
+const POOL = [
+  { host: 'h1', slot: 'a', label: 'unreal-slot-a' },
+  { host: 'h1', slot: 'b', label: 'unreal-slot-b' },
+];
+const POOL_JSON = JSON.stringify(POOL);
+const ENV_POOL = { RUNNER_NAME: 'r1', FACTORY_RUNNER_SLOTS: POOL_JSON };
 
 const HEALTHY = [
   'CHECK workspace ok', 'CHECK git ok', 'CHECK disk ok 120 GB free',
@@ -90,33 +98,98 @@ test('ordinary game or agent errors keep their outcome: no infrastructure class'
   assert.equal(classifyText(undefined), null);
 });
 
-test('the class table covers every class and never retries a class marked human-only', () => {
+test('the class table covers every class, names a scope for each, and never retries a class marked human-only', () => {
   for (const c of INFRA_CLASSES) {
     assert.ok(RECOVERY[c], c);
     assert.ok(RECOVERY[c].human.length > 0, c);
+    assert.ok(['host', 'slot'].includes(RECOVERY[c].scope), c);
   }
   for (const c of ['disk_low', 'tooling_missing', 'unknown']) {
     assert.equal(RECOVERY[c].retry, false, c);
     assert.equal(describeClass(c).retry, false, c);
     assert.ok(describeClass(c).next_step, c);
   }
+  // Host-level: the whole machine (or its shared Lore workspace, toolchain or disk) is the problem, so no retry.
+  for (const c of ['lore_behind', 'lore_sync_failed', 'manifest_invalid', 'disk_low', 'tooling_missing', 'stale_process', 'port_conflict', 'unknown']) {
+    assert.equal(RECOVERY[c].scope, 'host', c);
+    assert.equal(RECOVERY[c].retry, false, c);
+  }
+  // Slot-level: one runner slot's own workspace is corrupt, so a sibling slot can take the job.
+  assert.equal(RECOVERY.workspace_corrupt.scope, 'slot');
+  assert.equal(RECOVERY.workspace_corrupt.retry, true);
+  assert.equal(RECOVERY.workspace_corrupt.clean, true);
 });
 
-test('retryDecision: one retry, on another runner, then a human', () => {
-  const first = retryDecision({ class: 'stale_process', infraAttempt: 1, runner: 'r1' });
+test('the class table covers every class with a scope and a retry flag that agree', () => {
+  for (const c of INFRA_CLASSES) {
+    if (RECOVERY[c].retry) assert.equal(RECOVERY[c].scope, 'slot', `${c}: only a slot-level class retries`);
+  }
+});
+
+test('retryDecision: a slot-level class retries once, on a sibling slot, then a human', () => {
+  const first = retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', runner: 'r1', pool: POOL });
   assert.equal(first.retry, true);
-  assert.equal(first.exclude, 'r1');
-  assert.equal(first.recovery, 'retried');
-  assert.equal(retryDecision({ class: 'stale_process', infraAttempt: MAX_INFRA_ATTEMPTS, runner: 'r1' }).retry, false);
-  assert.equal(retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, runner: 'r1' }).recovery, 'cleaned');
-  assert.equal(retryDecision({ class: 'disk_low', infraAttempt: 1, runner: 'r1' }).retry, false);
+  assert.equal(first.target_label, 'unreal-slot-b');
+  assert.deepEqual(first.exclude, { host: 'h1', slot: 'a' });
+  assert.equal(first.recovery, 'cleaned');
+  assert.equal(first.next, null);
+  const second = retryDecision({ class: 'workspace_corrupt', infraAttempt: MAX_INFRA_ATTEMPTS, host: 'h1', slot: 'a', runner: 'r1', pool: POOL });
+  assert.equal(second.retry, false);
+  assert.equal(second.target_label, null);
+  assert.match(second.next, /the retry failed too/);
+  assert.equal(MAX_INFRA_ATTEMPTS, 2);
+  assert.equal(retryDecision({ class: 'disk_low', infraAttempt: 1, host: 'h1', slot: 'a', runner: 'r1', pool: POOL }).retry, false);
 });
 
-test('retryDecision refuses when the pool has no other runner', () => {
-  const d = retryDecision({ class: 'lore_behind', infraAttempt: 1, runner: 'r1', runners: ['r1'] });
+test('retryDecision never retries a host-level class, whatever the pool holds', () => {
+  for (const c of INFRA_CLASSES.filter((x) => RECOVERY[x].scope === 'host')) {
+    const d = retryDecision({ class: c, infraAttempt: 1, host: 'h1', slot: 'a', runner: 'r1', pool: POOL });
+    assert.equal(d.retry, false, c);
+    assert.equal(d.target_label, null, c);
+    assert.equal(d.recovery, 'human', c);
+  }
+  const lore = retryDecision({ class: 'lore_behind', infraAttempt: 1, host: 'h1', slot: 'a', runner: 'r1', pool: POOL });
+  assert.equal(lore.retry, false);
+  assert.equal(lore.next, RECOVERY.lore_behind.human);
+});
+
+test('retryDecision refuses with "no eligible runner" when the pool has no other slot', () => {
+  const alone = [{ host: 'h1', slot: 'a', label: 'unreal-slot-a' }];
+  const d = retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', runner: 'r1', pool: alone });
   assert.equal(d.retry, false);
-  assert.match(d.next, /no other runner/);
-  assert.equal(retryDecision({ class: 'lore_behind', infraAttempt: 1, runner: 'r1', runners: ['r1', 'r2'] }).retry, true);
+  assert.equal(d.target_label, null);
+  assert.match(d.next, /no eligible runner/);
+  assert.match(retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', pool: [] }).next, /no eligible runner/);
+  assert.match(retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', pool: null }).next, /no eligible runner/);
+  // The slot is not known, so no sibling can be chosen: a human checks the runner.
+  assert.match(retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', runner: 'r1', pool: POOL }).next, /no eligible runner/);
+});
+
+test('retryDecision never picks the failed slot, and treats another host with the same slot number as a different slot', () => {
+  const pool = [
+    { host: 'h1', slot: 'a', label: 'unreal-slot-a' },
+    { host: 'h1', slot: 'a', label: 'unreal-slot-a2' }, // a second entry for the failed slot is still the failed slot
+    { host: 'h2', slot: 'b', label: 'unreal-slot-b' },
+  ];
+  const d = retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', runner: 'r1', pool });
+  assert.equal(d.target_label, 'unreal-slot-b');
+  const other = retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', pool: [{ host: 'h2', slot: 'a', label: 'unreal-slot-h2a' }] });
+  assert.equal(other.target_label, 'unreal-slot-h2a');
+  // A pool entry whose host is unknown is conservatively the failed slot when the slot number matches.
+  assert.equal(retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'h1', slot: 'a', pool: [{ host: null, slot: 'a', label: 'x-a' }] }).retry, false);
+});
+
+test('parseRunnerPool reads the FACTORY_RUNNER_SLOTS repo variable tolerantly', () => {
+  assert.deepEqual(parseRunnerPool(POOL_JSON), POOL);
+  assert.deepEqual(parseRunnerPool(''), []);
+  assert.deepEqual(parseRunnerPool(undefined), []);
+  assert.deepEqual(parseRunnerPool('not json {'), []);
+  assert.deepEqual(parseRunnerPool('{"host":"h1"}'), []);
+  assert.deepEqual(parseRunnerPool(JSON.stringify({ slot: 'a', label: 'x' })), []);
+  assert.deepEqual(parseRunnerPool([null, 'x', [1], { slot: 'a', label: 'bad label!' }, { slot: '', label: 'unreal-slot-a' }, { slot: 'a' }]), []);
+  // A slot may be a number; a host may be omitted (null); a duplicate entry is kept once.
+  assert.deepEqual(parseRunnerPool([{ slot: 3, label: 'unreal-slot-3' }, { slot: '3', label: 'unreal-slot-3' }]), [{ host: null, slot: '3', label: 'unreal-slot-3' }]);
+  assert.equal(parseRunnerPool(POOL_JSON).length, 2);
 });
 
 test('guardCleanPath cleans only inside the work root and never the Lore workspace', () => {
@@ -166,15 +239,23 @@ test('renderInfraComment names the class in plain words, with no raw log text, a
   assert.match(text, /infrastructure_failed/);
   assert.match(text, /\*\*Next step:\*\*/);
   assert.match(text, /frees disk space/);
-  const retried = renderInfraComment({ agent: 'cpp-implementer', cls: describeClass('stale_process', { runner: 'r1' }), retried: true });
+  const retried = renderInfraComment({ agent: 'cpp-implementer', cls: describeClass('workspace_corrupt', { runner: 'r1', host: 'h1', slot: 'a', pool: POOL }), retried: true });
   assert.match(retried, /queued one retry/);
   assert.doesNotMatch(retried, /Next step:\*\* [^\n]*frees/);
+});
+
+test('renderInfraComment says no eligible runner when a slot-level failure has no sibling, and names the human step', () => {
+  const cls = describeClass('workspace_corrupt', { runner: 'r1', host: 'h1', slot: 'a', pool: [{ host: 'h1', slot: 'a', label: 'unreal-slot-a' }] });
+  const text = renderInfraComment({ agent: 'cpp-implementer', cls, retried: false });
+  assert.match(text, /no eligible runner/);
+  assert.doesNotMatch(text, /queued one retry/);
 });
 
 // The live pull request a retry of RETRY_WAKE is checked against: open, not halted, not a fork, same head.
 const RETRY_SUBJECT = { type: 'pr', number: 9, headRef: 'factory/issue-9', headSha: 'abc' };
 const LIVE_PR = { open: true, halted: false, fork: false, headRef: 'factory/issue-9', headSha: 'abc' };
-const retryRoute = (wake, pr) => route('repository_dispatch', { action: 'infra.retry', client_payload: { wake, exclude_runner: 'r1', infra_attempt: 2 } }, pr === undefined ? {} : { pr });
+// The payload finalize.mjs dispatches: the failed runner (guard defence) and the sibling label the job is pinned to.
+const retryRoute = (wake, pr, target = 'unreal-slot-b') => route('repository_dispatch', { action: 'infra.retry', client_payload: { wake, exclude_runner: 'r1', target_label: target, infra_attempt: 2 } }, pr === undefined ? {} : { pr });
 
 test('the infra.retry route re-wakes the same agent at the same hop and round, excluding the runner', () => {
   const orig = { agent: 'cpp-implementer', hop: 3, round: 2, subject: RETRY_SUBJECT };
@@ -209,16 +290,45 @@ test('the infra.retry route keeps the lane, runner and model the failed wake had
   const windows = { agent: 'nit-sweeper', lane: 'windows', runs_on: ['self-hosted', 'windows', 'unreal-build'], model: 'haiku', effort: 'medium', hop: 1, round: 0, subject: { type: 'none' } };
   const w = retryRoute(windows, {}).wake[0];
   assert.equal(w.lane, 'windows');
-  assert.deepEqual(w.runs_on, ['self-hosted', 'windows', 'unreal-build']);
+  // The runner labels the agent takes, plus the sibling slot's label (every label must match, so the job lands on that slot).
+  assert.deepEqual(w.runs_on, ['self-hosted', 'windows', 'unreal-build', 'unreal-slot-b']);
   // A fix round's model (sonnet from round 4) survives the retry; the roster's haiku does not replace it.
   const round4 = { agent: 'cpp-implementer', lane: 'windows', hop: 1, round: 4, model: 'sonnet', effort: 'high', subject: { type: 'none' } };
   const r4 = retryRoute(round4, {}).wake[0];
   assert.equal(r4.model, 'sonnet');
-  assert.deepEqual(r4.runs_on, ['self-hosted', 'windows', 'unreal-build'], 'a Windows wake gets the runner labels its agent takes');
+  assert.deepEqual(r4.runs_on, ['self-hosted', 'windows', 'unreal-build', 'unreal-slot-b'], 'a Windows wake gets the runner labels its agent takes, and the sibling label');
   // A hosted wake stays hosted, with no runner labels, even for a Windows-roster agent.
   const hosted = retryRoute({ agent: 'test-engineer', lane: 'hosted', hop: 1, round: 0, subject: { type: 'none' } }, {}).wake[0];
   assert.equal(hosted.lane, 'hosted');
   assert.equal(hosted.runs_on, undefined);
+});
+
+test('the infra.retry route refuses a Windows retry that names no valid target label', () => {
+  const wake = { agent: 'cpp-implementer', lane: 'windows', hop: 1, round: 0, subject: RETRY_SUBJECT };
+  for (const target of [null, '', 'bad label!', 'x'.repeat(61)]) {
+    const r = retryRoute(wake, LIVE_PR, target);
+    assert.equal(r.wake.length, 0, `target ${JSON.stringify(target)}: no agent is woken`);
+    assert.match(r.ignore, /target_label/, `target ${JSON.stringify(target)}: the reason is named`);
+  }
+});
+
+test('the infra.retry route pins a Windows retry to the sibling label, and the failed slot label is not in it', () => {
+  const wake = { agent: 'cpp-implementer', lane: 'windows', hop: 1, round: 0, subject: RETRY_SUBJECT };
+  const r = retryRoute(wake, LIVE_PR, 'unreal-slot-b');
+  assert.equal(r.wake.length, 1);
+  assert.equal(r.wake[0].target_label, 'unreal-slot-b');
+  assert.ok(r.wake[0].runs_on.includes('unreal-slot-b'));
+  assert.ok(!r.wake[0].runs_on.includes('unreal-slot-a'));
+  // A hosted retry has no runner labels to pin, so it is not refused for lacking a target.
+  const hosted = retryRoute({ ...wake, lane: 'hosted' }, LIVE_PR, null);
+  assert.equal(hosted.wake.length, 1);
+  assert.equal(hosted.wake[0].runs_on, undefined);
+});
+
+test('the excluded-runner guard stays in the workflow as defence in depth', () => {
+  const wf = readFileSync(new URL('../.github/workflows/factory.yml', import.meta.url), 'utf8');
+  assert.match(wf, /Refuse an excluded runner/);
+  assert.match(wf, /matrix\.wake\.exclude_runner == runner\.name/);
 });
 
 test('infraRetryPr reads the pull request an infra.retry names from its wake, and nothing else', () => {
@@ -235,6 +345,36 @@ test('the infra.retry route refuses a second attempt, an unknown agent and a bad
   assert.equal(route('repository_dispatch', { action: 'infra.retry', client_payload: { wake: orig, infra_attempt: 1 } }, {}).wake.length, 0);
   assert.equal(route('repository_dispatch', { action: 'infra.retry', client_payload: { wake: { ...orig, agent: 'nobody' }, infra_attempt: 2 } }, {}).wake.length, 0);
   assert.equal(route('repository_dispatch', { action: 'infra.retry', client_payload: { wake: { ...orig, hop: 99 }, infra_attempt: 2 } }, {}).wake.length, 0);
+});
+
+test('a host-level class dispatches no infra.retry, even with a sibling slot in the pool', async () => {
+  const outDir = outDirWith({ 'infra.json': describeClass('lore_behind', { check: 'lore', runner: 'r1', host: 'h1', slot: 'a', infraAttempt: 1, pool: POOL }) });
+  const gh = ghStub();
+  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0, subject: { type: 'issue', number: 93 } }, outDir, env: ENV_POOL, gh, log: () => {}, annotate: () => {} });
+  assert.equal(r.outcome, 'infrastructure_failed');
+  assert.equal(gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches').length, 0);
+});
+
+test('a slot-level class with a sibling slot dispatches exactly one retry, pinned to the sibling label and never the failed slot', async () => {
+  const outDir = outDirWith({ 'infra.json': describeClass('workspace_corrupt', { check: 'git', runner: 'r1', host: 'h1', slot: 'a', infraAttempt: 1, pool: POOL }) });
+  const gh = ghStub();
+  await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0, subject: { type: 'issue', number: 93 } }, outDir, env: ENV_POOL, gh, log: () => {}, annotate: () => {} });
+  const d = gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches');
+  assert.equal(d.length, 1);
+  assert.equal(d[0].body.event_type, 'infra.retry');
+  assert.equal(d[0].body.client_payload.target_label, 'unreal-slot-b');
+  assert.notEqual(d[0].body.client_payload.target_label, 'unreal-slot-a');
+  assert.equal(d[0].body.client_payload.exclude_runner, 'r1');
+});
+
+test('a slot-level class with no eligible sibling dispatches nothing, and the comment says no eligible runner', async () => {
+  const alone = [{ host: 'h1', slot: 'a', label: 'unreal-slot-a' }];
+  const outDir = outDirWith({ 'infra.json': describeClass('workspace_corrupt', { check: 'git', runner: 'r1', host: 'h1', slot: 'a', infraAttempt: 1, pool: alone }) });
+  const gh = ghStub();
+  await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0, subject: { type: 'issue', number: 93 } }, outDir, env: { RUNNER_NAME: 'r1', FACTORY_RUNNER_SLOTS: JSON.stringify(alone) }, gh, log: () => {}, annotate: () => {} });
+  assert.equal(gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches').length, 0);
+  const bodies = gh.calls.filter((c) => c.method === 'POST' && /\/comments$/.test(c.path)).map((c) => c.body.body);
+  assert.ok(bodies.some((b) => /no eligible runner/.test(b)), 'the comment names the reason');
 });
 
 test('build.failed is never sent for an infrastructure failure', () => {
@@ -260,11 +400,11 @@ function outDirWith(files) {
 }
 
 test('a preflight failure on the first attempt dispatches exactly one infra.retry with the same hop and round', async () => {
-  const cls = describeClass('stale_process', { runner: 'r1', slot: 'a', infraAttempt: 1 });
+  const cls = describeClass('workspace_corrupt', { runner: 'r1', host: 'h1', slot: 'a', infraAttempt: 1, pool: POOL });
   const outDir = outDirWith({ 'infra.json': cls });
   const gh = ghStub();
   const wake = { agent: 'cpp-implementer', hop: 2, round: 1, subject: { type: 'issue', number: 93 } };
-  const r = await finalizeRun({ wake, outDir, env: { RUNNER_NAME: 'r1' }, gh, log: () => {}, annotate: () => {} });
+  const r = await finalizeRun({ wake, outDir, env: ENV_POOL, gh, log: () => {}, annotate: () => {} });
   assert.equal(r.outcome, 'infrastructure_failed');
   const dispatches = gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches');
   assert.equal(dispatches.length, 1);
@@ -273,14 +413,15 @@ test('a preflight failure on the first attempt dispatches exactly one infra.retr
   assert.equal(p.wake.hop, 2);
   assert.equal(p.wake.round, 1);
   assert.equal(p.exclude_runner, 'r1');
+  assert.equal(p.target_label, 'unreal-slot-b', 'pinned to the sibling slot label');
   assert.equal(p.infra_attempt, 2);
 });
 
 test('a second infrastructure failure does not retry again', async () => {
-  const cls = describeClass('stale_process', { runner: 'r1', infraAttempt: 2 });
+  const cls = describeClass('workspace_corrupt', { runner: 'r1', host: 'h1', slot: 'a', infraAttempt: 2, pool: POOL });
   const outDir = outDirWith({ 'infra.json': cls });
   const gh = ghStub();
-  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 2, round: 0 }, outDir, env: {}, gh, log: () => {}, annotate: () => {} });
+  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 2, round: 0 }, outDir, env: ENV_POOL, gh, log: () => {}, annotate: () => {} });
   assert.equal(r.outcome, 'infrastructure_failed');
   assert.equal(gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches').length, 0);
 });
@@ -294,11 +435,14 @@ test('a disk failure names a human and does not retry', async () => {
 });
 
 test('a mid-run check id in failure.json is classified and retried, and the raw message is never stored', async () => {
-  const outDir = outDirWith({ 'failure.json': { step: 'apply', exit_code: 1, error_class: 'git', infra_check: 'git', at: new Date().toISOString() } });
+  const outDir = outDirWith({ 'runner.json': { runner: 'r5', host: 'h1', slot: 'a', infra_attempt: 1, ok: true }, 'failure.json':{ step: 'apply', exit_code: 1, error_class: 'git', infra_check: 'git', at: new Date().toISOString() } });
   const gh = ghStub();
-  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: {}, gh, log: () => {}, annotate: () => {} });
+  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: ENV_POOL, gh, log: () => {}, annotate: () => {} });
   assert.equal(r.outcome, 'infrastructure_failed');
-  assert.equal(gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches').length, 1);
+  const d = gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches');
+  assert.equal(d.length, 1);
+  assert.equal(d[0].body.client_payload.exclude_runner, 'r5');
+  assert.equal(d[0].body.client_payload.target_label, 'unreal-slot-b');
 });
 
 test('the infra telemetry is what the run writes to out/run.json', async () => {
@@ -316,7 +460,8 @@ test('the infra telemetry is what the run writes to out/run.json', async () => {
 test('the Stage 0 raw check file (no class yet) is classified and retried, with the runner and attempt it recorded', async () => {
   const outDir = outDirWith({ 'infra.json': { check: 'workspace', detail: 'not writable', runner: 'r4', slot: 'c', infra_attempt: '1', stage: 0 } });
   const gh = ghStub();
-  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: {}, gh, log: () => {}, annotate: () => {} });
+  const pool = JSON.stringify([{ slot: 'c', label: 'unreal-slot-c' }, { slot: 'd', label: 'unreal-slot-d' }]);
+  const r = await finalizeRun({ wake: { agent: 'cpp-implementer', hop: 1, round: 0 }, outDir, env: { FACTORY_RUNNER_SLOTS: pool }, gh, log: () => {}, annotate: () => {} });
   assert.equal(r.outcome, 'infrastructure_failed');
   const run = JSON.parse((await import('node:fs')).readFileSync(join(outDir, 'run.json'), 'utf8'));
   assert.equal(run.infra.class, 'workspace_corrupt');
@@ -325,6 +470,7 @@ test('the Stage 0 raw check file (no class yet) is classified and retried, with 
   const dispatches = gh.calls.filter((c) => c.path === '/repos/{repo}/dispatches');
   assert.equal(dispatches.length, 1);
   assert.equal(dispatches[0].body.client_payload.exclude_runner, 'r4');
+  assert.equal(dispatches[0].body.client_payload.target_label, 'unreal-slot-d');
 });
 
 test('an infra fact with no runner is recorded as no runner, never as the apply job RUNNER_NAME', async () => {
@@ -337,7 +483,9 @@ test('an infra fact with no runner is recorded as no runner, never as the apply 
 
 test('runner.json from a healthy preflight is what the finalizer reads as the runner', () => {
   const outDir = outDirWith({ 'runner.json': { runner: 'r7', slot: 'b', infra_attempt: 2, ok: true } });
-  assert.deepEqual(runnerFacts(outDir), { runner: 'r7', slot: 'b', infraAttempt: 2, recovery: null });
+  assert.deepEqual(runnerFacts(outDir), { runner: 'r7', host: null, slot: 'b', infraAttempt: 2, recovery: null });
+  const withHost = outDirWith({ 'runner.json': { runner: 'r7', host: 'h9', slot: 'b', infra_attempt: 1, ok: true } });
+  assert.equal(runnerFacts(withHost).host, 'h9');
 });
 
 test('a runner that passed after a clean is read as recovery cleaned, and any other recovery value is none', () => {

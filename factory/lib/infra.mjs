@@ -19,19 +19,22 @@ export const INFRA_CLASSES = Object.freeze([
 export const MAX_INFRA_ATTEMPTS = 2;
 
 /**
- * The recovery table. `clean`: the workflow cleans the checkout on the same runner before the retry. `retry`: one
- * automatic retry on another runner is allowed. `human`: who acts when no automatic recovery is possible.
+ * The recovery table. `scope`: `slot` when the fault sits in one runner slot's checkout (a sibling slot on the same
+ * host can take the retry); `host` when the fault is on the whole host or the shared install, so a sibling slot would
+ * fail the same way and nothing is retried. `clean`: the workflow cleans the checkout on the same runner before the
+ * retry. `retry`: one automatic retry on another slot is allowed (only ever for `scope: slot`). `human`: who acts when
+ * no automatic recovery is possible.
  */
 export const RECOVERY = Object.freeze({
-  workspace_corrupt: { clean: true, retry: true, human: 'a human checks the named runner\'s checkout and disk; the factory already cleaned it once' },
-  stale_process: { clean: false, retry: true, human: 'a human stops the foreign editor or build process on the named runner; the factory never stops a process it did not start' },
-  port_conflict: { clean: false, retry: true, human: 'a human frees the MCP port on the named runner' },
-  lore_behind: { clean: false, retry: true, human: 'a human runs `lore sync` on the named runner' },
-  disk_low: { clean: false, retry: false, human: 'a human frees disk space on the named runner; the same class would repeat on every slot' },
-  tooling_missing: { clean: false, retry: false, human: 'a human installs or fixes the named tool on the named runner; the same class would repeat on every slot' },
-  lore_sync_failed: { clean: false, retry: true, human: 'a human runs the Lore sync on the named runner' },
-  manifest_invalid: { clean: false, retry: false, human: 'a human fixes lore-manifest.json on the work branch; the same manifest would fail on every runner' },
-  unknown: { clean: false, retry: false, human: 'a maintainer reads the preflight output in the run log' },
+  workspace_corrupt: { scope: 'slot', clean: true, retry: true, human: 'a human checks the named runner\'s checkout and disk; the factory already cleaned it once' },
+  stale_process: { scope: 'host', clean: false, retry: false, human: 'a human stops the foreign editor or build process on the named host; the factory never stops a process it did not start' },
+  port_conflict: { scope: 'host', clean: false, retry: false, human: 'a human frees the MCP port on the named host; sibling slots share the host\'s port range' },
+  lore_behind: { scope: 'host', clean: false, retry: false, human: 'a human runs `lore sync` on the named host; the shared Lore workspace is behind for every slot' },
+  disk_low: { scope: 'host', clean: false, retry: false, human: 'a human frees disk space on the named host; the same class would repeat on every slot' },
+  tooling_missing: { scope: 'host', clean: false, retry: false, human: 'a human installs or fixes the named tool on the named host; the same class would repeat on every slot' },
+  lore_sync_failed: { scope: 'host', clean: false, retry: false, human: 'a human runs the Lore sync on the named host; the shared workspace is what failed' },
+  manifest_invalid: { scope: 'host', clean: false, retry: false, human: 'a human fixes lore-manifest.json on the work branch; the same manifest would fail on every runner' },
+  unknown: { scope: 'host', clean: false, retry: false, human: 'a maintainer reads the preflight output in the run log' },
 });
 
 /** The workflow step that failed before the agent started, mapped to its class. Unmapped steps are `unknown`. */
@@ -93,23 +96,26 @@ export const SIGNATURES = Object.freeze([
  * `midRun` marks a signature found at finalization (a push or apply step failed). No clean runs at finalization, so
  * a mid-run failure never claims `cleaned`: its recovery is `retried` when one retry is allowed, `human` otherwise.
  */
-export function describeClass(cls, { check = null, runner = null, slot = null, infraAttempt = 1, runners = null, midRun = false, detail = null } = {}) {
+export function describeClass(cls, { check = null, runner = null, slot = null, host = null, infraAttempt = 1, pool = null, midRun = false, detail = null } = {}) {
   const c = INFRA_CLASSES.includes(cls) ? cls : 'unknown';
-  const decision = retryDecision({ class: c, infraAttempt, runner, runners });
+  const decision = retryDecision({ class: c, infraAttempt, host, slot, runner, pool });
   const recovery = midRun && decision.recovery === 'cleaned' ? 'retried' : decision.recovery;
   const where = check ? ` (check \`${sanitize(check, 40)}\`)` : '';
   return {
     class: c,
+    scope: RECOVERY[c].scope,
     check: check ? sanitize(check, 40) : null,
     runner: runner ? sanitize(runner, 60) : null,
+    host: host ? sanitize(host, 60) : null,
     slot: slot ? sanitize(slot, 40) : null,
     infra_attempt: infraAttempt,
     recovery,
     retry: decision.retry,
     exclude: decision.exclude,
+    target_label: decision.target_label,
     mid_run: midRun === true,
     reason: `${REASON[c]}${where}`.trim(),
-    next_step: decision.retry ? null : RECOVERY[c].human,
+    next_step: decision.retry ? null : decision.next,
     // Only set for a sync failure: the two revisions, each 64 hex or `unknown`. Never raw log text.
     ...(detail ? { detail: { wanted: revisionOrUnknown(detail.wanted), found: revisionOrUnknown(detail.found) } } : {}),
   };
@@ -196,22 +202,57 @@ export function syncDetail(text) {
   return m ? { wanted: revisionOrUnknown(m[1]), found: revisionOrUnknown(m[2]) } : null;
 }
 
+/** The runner label a sibling slot exposes, as the operator lists it in FACTORY_RUNNER_SLOTS. */
+export const RUNNER_LABEL_RE = /^[A-Za-z0-9._-]{1,60}$/;
+
 /**
- * Should this infrastructure failure be retried once on another runner? `pool` is the runner names that may take
- * the retry; null means unknown, so the retry is allowed. The retry excludes the failed runner and never changes
- * the hop or the fix round.
+ * Parse the FACTORY_RUNNER_SLOTS repo variable: a JSON array of `{ host, slot, label }`. Tolerant: anything that is
+ * not such an array yields an empty pool, which means no sibling is known and a slot-level failure is not retried.
+ * Entries without a usable slot or label are dropped; duplicates are removed.
  */
-export function retryDecision({ class: cls, infraAttempt = 1, runner = null, runners = null } = {}) {
+export function parseRunnerPool(input) {
+  let list = input;
+  if (typeof input === 'string') {
+    if (!input.trim()) return [];
+    try { list = JSON.parse(input); } catch { return []; }
+  }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const e of list) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+    const host = typeof e.host === 'string' && e.host.length > 0 && e.host.length <= 60 ? e.host : null;
+    const slot = typeof e.slot === 'string' || typeof e.slot === 'number' ? String(e.slot) : null;
+    const label = typeof e.label === 'string' && RUNNER_LABEL_RE.test(e.label) ? e.label : null;
+    if (!slot || slot.length > 40 || !label) continue;
+    const key = `${host ?? ''}\u0000${slot}\u0000${label}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ host, slot, label });
+  }
+  return out;
+}
+
+/**
+ * Should this infrastructure failure be retried once, on another runner slot? Only a `scope: slot` class can be
+ * retried, and only to a pool entry that is not the failed {host, slot}. A host-level class never retries: a sibling
+ * slot on the same host would fail the same way. With no eligible entry the retry is refused and the decision says so.
+ * The retry never changes the hop or the fix round, and `MAX_INFRA_ATTEMPTS` bounds the chain.
+ */
+export function retryDecision({ class: cls, infraAttempt = 1, host = null, slot = null, runner = null, pool = null } = {}) {
   const rec = RECOVERY[cls] ?? RECOVERY.unknown;
-  if (!rec.retry) return { retry: false, recovery: 'human', exclude: null, next: rec.human };
-  if (infraAttempt >= MAX_INFRA_ATTEMPTS) {
-    return { retry: false, recovery: 'human', exclude: null, next: 'the retry failed too; a human checks the runners before the next run' };
+  const excluded = { host: host ?? null, slot: slot ?? null };
+  const none = (next) => ({ retry: false, recovery: 'human', exclude: excluded, target_label: null, next });
+  if (!rec.retry || rec.scope !== 'slot') return none(rec.human);
+  if (infraAttempt >= MAX_INFRA_ATTEMPTS) return none('the retry failed too; a human checks the runners before the next run');
+  if (slot == null) return none('no eligible runner: this run did not record its slot, so no sibling slot can be chosen; a human checks the runner');
+  // A pool entry is the failed slot when its slot matches and its host is the same or unknown on either side.
+  const isFailed = (e) => e.slot === String(slot) && (host == null || e.host == null || e.host === host);
+  const eligible = (Array.isArray(pool) ? pool : []).filter((e) => e && typeof e.label === 'string' && !isFailed(e));
+  if (!eligible.length) {
+    return none('no eligible runner: FACTORY_RUNNER_SLOTS lists no other slot for this class; a human adds a slot label or checks this runner');
   }
-  if (Array.isArray(runners)) {
-    const others = runners.filter((r) => r !== runner);
-    if (!others.length) return { retry: false, recovery: 'human', exclude: null, next: 'no other runner is available for the retry; a human checks the pool' };
-  }
-  return { retry: true, recovery: rec.clean ? 'cleaned' : 'retried', exclude: runner ?? null, next: null };
+  return { retry: true, recovery: rec.clean ? 'cleaned' : 'retried', exclude: excluded, target_label: eligible[0].label, next: null };
 }
 
 /**

@@ -131,7 +131,8 @@ test('AC2: the two new infrastructure classes are known, with recovery rows and 
     assert.equal(typeof RECOVERY[cls].human, 'string');
     assert.ok(describeClass(cls).reason, `${cls} has a reason`);
   }
-  assert.equal(RECOVERY.lore_sync_failed.retry, true, 'a Lore sync failure can retry on another runner');
+  assert.equal(RECOVERY.lore_sync_failed.retry, false, 'a Lore sync failure is host-level (the shared Lore workspace is behind): never retry');
+  assert.equal(RECOVERY.lore_sync_failed.scope, 'host');
   assert.equal(RECOVERY.manifest_invalid.retry, false, 'the same manifest fails on every runner: never retry');
 });
 
