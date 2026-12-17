@@ -161,6 +161,17 @@ export function classifySender(sender, env = process.env) {
 export const harnessOnly = (files) => files.length > 0 && files.every((f) => HARNESS_PATHS.some((re) => re.test(f)));
 /** Issue areas that are pure code: an approved issue in one of these is implemented on a hosted runner. */
 export const HOSTED_AREAS = ['area:factory'];
+/**
+ * Named paths that look harness-only to HARNESS_PATHS but are not: the Unreal scripts (a bare `scripts/unreal` has no
+ * trailing slash for the pattern to see) and lore-manifest.json, which records the content assets.
+ */
+const NOT_HARNESS_BRIEF = [/^scripts\/unreal(\/|$)/, /^lore-manifest\.json$/];
+/**
+ * A brief is harness-only when it names at least one path and every path it names is harness-only (#202). Triage and
+ * spec-writer use this to set area:factory from the paths in their text, so a brief that also names Source/, Content/
+ * or the Unreal scripts never gets it. `paths` come from briefPaths() in effects.mjs.
+ */
+export const harnessBrief = (paths) => harnessOnly(paths) && paths.every((p) => !NOT_HARNESS_BRIEF.some((re) => re.test(p)));
 // Never for an editor agent: content-builder and verify drive the editor over MCP, which a hosted runner does not have, and a
 // content PR's git diff is often only lore-manifest.json and docs (the assets live in Lore), which look harness-only.
 const hostedLane = (files, agent) => (!EDITOR_AGENTS.has(agent) && harnessOnly(files) ? { lane: 'hosted' } : {});
