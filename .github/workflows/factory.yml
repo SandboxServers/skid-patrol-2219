@@ -189,6 +189,17 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           WAKE: ${{ toJSON(matrix.wake) }}
           GH_TOKEN: ${{ github.token }}
+      # The agent-started marker (#197): written just before the model runs, so a failure before it is never agent_failed.
+      # Written inline, not by `cli.mjs mark-started`: this checkout is the pull request's own code, and a branch cut before
+      # that subcommand existed has no such command (it exits 64 and the job would fail before the agent runs). The record
+      # has the same shape as cmdMarkStarted (tests/outcome-attribution.test.mjs runs this line and compares them).
+      - name: Mark agent started
+        id: mark
+        run: |
+          mkdir -p out
+          node -e 'const fs = require("node:fs"); const w = JSON.parse(process.env.WAKE || "{}"); const int = (v, d) => (Number.isInteger(v) ? v : d); fs.writeFileSync("out/agent-started.json", JSON.stringify({ agent: w.agent ?? null, hop: int(w.hop, null), round: int(w.round, 0), started_at: new Date().toISOString() }, null, 2) + "\n");'
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
       - name: Run agent (read-only token)
         id: agent
         run: node factory/cli.mjs run --wake "$WAKE" --out out/result.json --max-turns 150
@@ -419,6 +430,7 @@ jobs:
           CLEAN_OUTCOME: ${{ steps.clean.outcome }}
           INFRA_ATTEMPT: ${{ matrix.wake.infra_attempt || 1 }}
       - name: Lore content
+        id: lore
         env:
           # Strict (-Require) for the Windows-lane agents that build or run the game (LORE_STRICT_AGENTS in
           # factory/lib/routes.mjs; tests/lore-sync.test.mjs fails if this list and that one differ). A missing
@@ -465,6 +477,22 @@ jobs:
         id: start
         run: |
           "at=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_OUTPUT
+      # The agent-started marker (#197): written only here, just before the model can run. Finalize reads it, so a run
+      # that fails before this point is infrastructure_failed, never agent_failed. Written inline, not by
+      # `cli.mjs mark-started`: a branch cut before that subcommand existed would fail here (exit 64) before the agent runs.
+      # The record has the same shape as cmdMarkStarted.
+      - name: Mark agent started
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wake = $env:WAKE | ConvertFrom-Json
+          $hop = $null
+          if ($null -ne $wake.hop) { $hop = [int]$wake.hop }
+          $round = 0
+          if ($null -ne $wake.round) { $round = [int]$wake.round }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          [ordered]@{ agent = $wake.agent; hop = $hop; round = $round; started_at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath out/agent-started.json -Encoding utf8
+        env:
+          WAKE: ${{ toJSON(matrix.wake) }}
       - name: Run agent (read-only token)
         id: agent
         run: node factory/cli.mjs run --wake "$env:WAKE" --out out/result.json --max-turns 150
@@ -495,6 +523,24 @@ jobs:
         env:
           WAKE: ${{ toJSON(matrix.wake) }}
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
+      # Names the pre-agent step that failed (#197), so finalize can record infrastructure_failed with failed_step. It writes
+      # only the step name, never the log text. Runs before the uploads so the record is kept. Only a failed Lore sync, or a
+      # failed preflight that the re-check did not clear, is named; a run that got past both writes nothing.
+      - name: Record failed step
+        if: always()
+        env:
+          LORE_OUTCOME: ${{ steps.lore.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          RECHECK_OUTCOME: ${{ steps.recheck.outcome }}
+        run: |
+          $failed = $null
+          if ($env:LORE_OUTCOME -eq 'failure') { $failed = 'lore' }
+          elseif ($env:PREFLIGHT_OUTCOME -eq 'failure' -and $env:RECHECK_OUTCOME -ne 'success') { $failed = 'preflight' }
+          if ($failed) {
+            New-Item -ItemType Directory -Force -Path out | Out-Null
+            @{ step = $failed } | ConvertTo-Json -Compress | Set-Content -LiteralPath out/failed-step.json -Encoding utf8
+            Write-Host "Recorded failed pre-agent step: $failed"
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

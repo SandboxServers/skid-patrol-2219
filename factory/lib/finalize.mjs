@@ -12,7 +12,7 @@ import { decideOutcome, describe, isCompleted, isPreserved, normalizeOutcome, sa
 import { marker } from './hop.mjs';
 import { validate, stripUnknown, readyErrors } from './validate.mjs';
 import { recordRun } from './scorecard-gh.mjs';
-import { CHECK_CLASS, INFRA_CLASSES, describeClass, infraTelemetry, renderInfraComment, retryDecision, runnerStamp } from './infra.mjs';
+import { CHECK_CLASS, INFRA_CLASSES, classifyStep, describeClass, infraTelemetry, renderInfraComment, retryDecision, runnerStamp } from './infra.mjs';
 import { execute } from './github.mjs';
 import { STATUS } from './config.mjs';
 
@@ -116,11 +116,28 @@ export function readState({ wake = {}, outDir, env = {} }) {
   const resultValid = hasResult ? (result !== null && resultIsValid(agent, result)) : undefined;
   const publishFailed = env.PUSH_OUTCOME === 'failure' || env.APPLY_OUTCOME === 'failure' || env.JOB_STATUS === 'failure';
   const cls = failure?.error_class;
-  const infra = infraFacts({ outDir, failure, env, wake });
+  // The marker is written by the workflow just before the agent runs (inline, same record as `cli.mjs mark-started`). Without it, no model call started.
+  const agentStarted = readOptional(join(outDir, 'agent-started.json')) !== null;
+  // The workflow step that failed before the agent started (`Record failed step`). Only the step name is recorded.
+  const failedStepFile = readOptional(join(outDir, 'failed-step.json'));
+  const failedStep = typeof failedStepFile?.step === 'string' && /^[a-z][a-z_]{0,39}$/.test(failedStepFile.step)
+    ? failedStepFile.step : undefined;
+  let infra = infraFacts({ outDir, failure, env, wake });
+  // A pre-agent step failure with no preflight classification: the step names the class, so it takes the same
+  // comment, retry table and telemetry as a preflight failure. Guarded on the marker: a run that reached the agent
+  // keeps its own outcome.
+  if (!infra && !agentStarted && failedStep) {
+    const who = runnerFacts(outDir);
+    infra = describeClass(classifyStep(failedStep), {
+      check: failedStep, runner: who?.runner ?? null, slot: who?.slot ?? null, infraAttempt: who?.infraAttempt ?? (Number(wake.infra_attempt) || 1),
+    });
+  }
   return {
     cancelled: env.JOB_STATUS === 'cancelled',
     infra,
     infraMidRun: infra?.mid_run === true,
+    agentStarted,
+    failedStep,
     stopped: stop !== null,
     agent: normalizeOutcome(run?.outcome) === 'agent_failed' ? 'failed' : 'ok',
     agentReport: resultValid && result?.status === 'blocked' ? 'blocked' : undefined,
@@ -206,6 +223,12 @@ export async function finalizeRun({ wake = {}, outDir = 'out', env = {}, gh = nu
     const who = runnerFacts(outDir) ?? (state.infra?.runner
       ? { runner: state.infra.runner, slot: state.infra.slot, infraAttempt: state.infra.infra_attempt } : null);
     if (who) telemetry = { ...telemetry, ...runnerStamp({ runner: who.runner, slot: who.slot, infraAttempt: who.infraAttempt, recovery: who.recovery ?? null }) };
+
+    // The marker decides whether a model call started. With no marker none did, so the spend is zero whatever else the
+    // run left, and the failed step (if any) is named for the scorecard and the ledger.
+    telemetry = { ...telemetry, agent_started: state.agentStarted === true };
+    if (!state.agentStarted) telemetry = { ...telemetry, model_calls: 0, cost_usd: 0 };
+    if (state.failedStep) telemetry = { ...telemetry, failed_step: state.failedStep };
 
     // An infrastructure failure: one automatic retry on another runner, when the table allows it. The retry carries
     // the same hop and round (routes.mjs), so it never spends a hop or a fix round.

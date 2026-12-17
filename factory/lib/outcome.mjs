@@ -47,6 +47,11 @@ export function permissionDenied(text) {
  *   infraMidRun    true when `infra` came from a step that failed after the run (a push or apply), not from the preflight
  *   rejected       the factory refused the request itself (non-human approval, an issue with no single kind)
  *   stopped        stop.json: the factory stopped before the model call (pin edited, MCP down, prerequisites missing)
+ *   agentStarted   true only when out/agent-started.json exists: the factory wrote the marker just before `run`. No
+ *                  marker means no model call was started, whatever else the run left behind.
+ *   failedStep     the workflow step that failed before the agent started (for example `lore` or `preflight`). It does
+ *                  not decide the outcome itself: readState (finalize.mjs) turns it into an `infra` fact when there is
+ *                  no marker, so it reaches the same path as a preflight failure.
  *   agent          'failed' when the model run exited non-zero, timed out or gave no structured output; 'ok' otherwise
  *   agentReport    'blocked' when the agent's own result reports a blocker
  *   hasResult      true when result.json exists
@@ -63,6 +68,10 @@ export function permissionDenied(text) {
  * model call, so there is no work to keep. A mid-run infrastructure signature wins only when the run left no saved
  * result. Once a result is saved, the work is finished, and a push or apply error that merely matches a signature is
  * a publication failure: the bundle is kept for `republish`, not thrown away and re-run.
+ *
+ * Invariant: a run with no agent-started marker is never agent_failed. With no marker and no result, the run died
+ * before the model was called, so it is infrastructure_failed. agent_failed needs the marker and a failed or missing
+ * model result. The ten outcomes are the whole vocabulary (OUTCOMES above).
  */
 export function decideOutcome(state = {}) {
   const s = state ?? {};
@@ -71,7 +80,8 @@ export function decideOutcome(state = {}) {
   if (s.infra && !s.infraMidRun) return 'infrastructure_failed';
   if (s.stopped) return 'blocked';
   if (s.infra && !s.hasResult) return 'infrastructure_failed';
-  if (s.agent === 'failed') return 'agent_failed';
+  if (!s.agentStarted && !s.hasResult) return 'infrastructure_failed';
+  if (s.agentStarted && s.agent === 'failed') return 'agent_failed';
   if (s.agentReport === 'blocked') return 'blocked';
   if (!s.hasResult) return 'agent_failed';
   if (s.resultValid === false || s.bundleValid === false) return 'validation_failed';

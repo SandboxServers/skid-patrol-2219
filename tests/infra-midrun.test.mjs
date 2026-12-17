@@ -88,6 +88,7 @@ test('readState marks a mid-run classification and not a preflight one', () => {
 
 test('a valid result whose push fails with a git signature is kept for republish, with no retry and the real spend', async () => {
   const outDir = outDirWith({
+    'agent-started.json': { agent: 'cpp-implementer', hop: 1, round: 0, started_at: NOW.toISOString() },
     'result.json': GOOD,
     'run.json': { agent: 'cpp-implementer', hop: 1, model_calls: 12, cost_usd: 0.87, outcome: 'completed' },
     'failure.json': { step: 'push', exit_code: 128, error_class: 'git', infra_check: 'git', at: NOW.toISOString() },
@@ -107,6 +108,7 @@ test('a valid result whose push fails with a git signature is kept for republish
 
 test('a mid-run infrastructure failure with no saved result keeps the model spend and never claims a clean', async () => {
   const outDir = outDirWith({
+    'agent-started.json': { agent: 'cpp-implementer', hop: 1, round: 0, started_at: NOW.toISOString() },
     'run.json': { agent: 'cpp-implementer', hop: 1, model_calls: 12, cost_usd: 0.87, outcome: 'completed' },
     'failure.json': { step: 'apply', exit_code: 1, error_class: 'git', infra_check: 'git', at: NOW.toISOString() },
   });

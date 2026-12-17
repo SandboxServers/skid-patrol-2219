@@ -2287,7 +2287,25 @@ async function cmdEscape(a) {
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 }
 
-export const COMMANDS = { escape: cmdEscape, route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra };
+/**
+ * Write the agent-started marker (#197) just before `run`: out/agent-started.json. The finalizer reads it. A run with no
+ * marker never reached the model, so it is never agent_failed. The workflow writes the marker, never the agent.
+ */
+async function cmdMarkStarted(a) {
+  const w = a.wake ? parseWake(a) : {};
+  const outDir = String(a.out ?? 'out');
+  mkdirSync(outDir, { recursive: true });
+  const record = {
+    agent: w.agent ?? a.agent ?? null,
+    hop: Number.isInteger(w.hop) ? w.hop : null,
+    round: Number.isInteger(w.round) ? w.round : 0,
+    started_at: new Date().toISOString(),
+  };
+  writeFileSync(join(outDir, 'agent-started.json'), `${JSON.stringify(record, null, 2)}\n`);
+  console.log(`mark-started: ${join(outDir, 'agent-started.json')}`);
+}
+
+export const COMMANDS = { escape: cmdEscape, route: cmdRoute, decompose: cmdDecompose, republish: cmdRepublish, run: cmdRun, apply: recordingFailures('apply', cmdApply), checkpoint: cmdCheckpoint, 'checkpoint-resolve': cmdCheckpointResolve, 'checkpoint-pointer': cmdCheckpointPointer, bundle: cmdBundle, push: recordingFailures('push', cmdPush), dispatch: cmdDispatch, labels: cmdLabels, scope: cmdScope, scorecard: cmdScorecard, finalize: cmdFinalize, finish: cmdFinalize, ready: cmdReady, 'capture-check': cmdCaptureCheck, 'capture-manifest-check': cmdCaptureManifestCheck, 'capture-compare': cmdCaptureCompare, 'capture-calibrate': cmdCaptureCalibrate, 'dependency-probe': cmdDependencyProbe, reconcile: cmdReconcile, infra: cmdInfra, 'mark-started': cmdMarkStarted };
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const a = args(process.argv.slice(2));

@@ -64,6 +64,9 @@ export function runEntry(t) {
     if (t.finding_classes_v != null) entry.finding_classes_v = t.finding_classes_v;
   }
   if (t.republished_from != null) entry.republished_from = t.republished_from;
+  // The attribution of a failed run (#197): whether the agent-started marker was written, and the pre-agent step that failed.
+  if (t.agent_started != null) entry.agent_started = t.agent_started === true;
+  if (t.failed_step != null) entry.failed_step = String(t.failed_step);
   // A self-hosted run carries its runner whether it passed or failed (runnerStamp); a failed one also carries infra.
   const runner = t.infra?.runner ?? t.runner ?? null;
   if (t.infra != null) {
@@ -215,11 +218,22 @@ export function addThreadEvents(ledger, events = []) {
 const sum = (xs) => xs.reduce((a, b) => a + b, 0);
 const r2 = (n) => Math.round(n * 100) / 100;
 
+/**
+ * The outcome a ledger entry counts under. A legacy `agent_failed` with no agent-started marker and no model call never
+ * reached the agent, so it counts as `infrastructure_failed` (#197): a pre-agent failure is not an agent failure.
+ * Entries that carry the marker, or that made a model call, keep their outcome.
+ */
+export function countedOutcome(r) {
+  const o = normalizeOutcome(r.outcome);
+  if (o === 'agent_failed' && r.agent_started !== true && !(Number(r.calls) > 0)) return 'infrastructure_failed';
+  return o;
+}
+
 /** How many runs had each outcome, in OUTCOMES order. Legacy values count under their new names; unknown ones count nowhere here. */
 export function countOutcomes(runs) {
   const counts = {};
   for (const r of runs) {
-    const o = normalizeOutcome(r.outcome);
+    const o = countedOutcome(r);
     if (o) counts[o] = (counts[o] ?? 0) + 1;
   }
   return Object.fromEntries(OUTCOMES.filter((o) => counts[o]).map((o) => [o, counts[o]]));
@@ -254,7 +268,7 @@ export function summarize(runs) {
     return {
       runs: rs.length, calls: sum(rs.map((r) => r.calls)), cost: r2(sum(rs.map((r) => r.cost))), wall_s: Math.round(sum(rs.map((r) => r.wall_s))),
       turns: sum(rs.map((r) => r.turns)), tokens_out: sum(rs.map((r) => r.tout)), cache_hit: input ? Math.round((100 * sum(rs.map((r) => r.cread))) / input) : null,
-      failed: rs.filter((r) => !isCompleted(r.outcome) && normalizeOutcome(r.outcome) !== 'infrastructure_failed').length,
+      failed: rs.filter((r) => !isCompleted(r.outcome) && countedOutcome(r) !== 'infrastructure_failed').length,
       outcomes: countOutcomes(rs),
       // Runs woken by factory.reconcile, and their estimated cost: how much of the spend was repair rather than first-time work.
       repairs: repairs.length, repair_cost: r2(sum(repairs.map((r) => r.cost))),
