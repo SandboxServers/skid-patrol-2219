@@ -808,6 +808,14 @@ The self-hosted runner is the workstation, with permission checks off. The read-
 
 Not done yet, and worth doing with it: a tracked manifest of Lore asset hashes per run, a check that the editor's project root is the job's checkout, and content hashes from Lore in `run.json`.
 
+## Playtest build
+
+`.github/workflows/playtest-build.yml` (M1 brief 08, #216) is run by hand from the Actions tab (`workflow_dispatch`) on the self-hosted Windows Unreal runner. One build at a time (`concurrency: playtest-build`, no cancel). It runs Stage 0 and the Stage 1 preflight, then `sync-content.ps1 -Require`, and fails unless `Content/Maps/L_E1M01.umap` and `Content/Missions/E1M01/DA_E1M01_CourierRoute.uasset` are in `lore-manifest.json` and on disk. It stops if the editor or Live Coding is open, then runs `package.ps1 -Platform Win64 -Config Development -Map /Game/Maps/L_E1M01`.
+
+`package.ps1` also fails after the cook unless the cook log (`Saved/Packages/<Platform>.cook.log`) names the packaged default map and its courier route; `-CheckLog <file>` runs only that check. The default map is `GameDefaultMap` in `Config/Windows/WindowsEngine.ini` (`L_E1M01`), and `DefaultGame.ini` lists `L_E1M01` and `L_Harborline_Course` under `MapsToCook`.
+
+The stage root gets `BUILD.txt` and `SkidPatrol/playtest-stamp.json` (from `write-build-info.ps1`). It uploads as `SkidPatrol2219-playtest-Win64-<sha8>` for 30 days. Rules for the workflow are in `.claude/rules/ci.md`.
+
 ## Deviations from the design
 
 | Design says | Here | Why |
