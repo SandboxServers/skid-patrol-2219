@@ -545,3 +545,11 @@ test('runnerHealth counts a healthy stamped run toward retries_landed and last_h
 test('runnerHealth skips a run with no runner instead of inventing one', () => {
   assert.deepEqual(runnerHealth([{ outcome: 'completed', at: '2026-12-16T11:00:00.000Z' }]), []);
 });
+
+test('retryDecision: host comparison ignores case, so the failed slot is still excluded', () => {
+  const d = retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'H1', slot: 'a', runner: 'r1', pool: POOL });
+  assert.equal(d.retry, true);
+  assert.equal(d.target_label, 'unreal-slot-b');
+  const only = retryDecision({ class: 'workspace_corrupt', infraAttempt: 1, host: 'H1', slot: 'a', runner: 'r1', pool: [POOL[0]] });
+  assert.equal(only.retry, false);
+});
