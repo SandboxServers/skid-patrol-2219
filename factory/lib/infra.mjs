@@ -246,8 +246,9 @@ export function retryDecision({ class: cls, infraAttempt = 1, host = null, slot 
   if (!rec.retry || rec.scope !== 'slot') return none(rec.human);
   if (infraAttempt >= MAX_INFRA_ATTEMPTS) return none('the retry failed too; a human checks the runners before the next run');
   if (slot == null) return none('no eligible runner: this run did not record its slot, so no sibling slot can be chosen; a human checks the runner');
-  // A pool entry is the failed slot when its slot matches and its host is the same or unknown on either side.
-  const isFailed = (e) => e.slot === String(slot) && (host == null || e.host == null || e.host === host);
+  // A pool entry is the failed slot when its slot matches and its host is the same (ignoring case, as typed by hand) or unknown on either side.
+  const sameHost = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  const isFailed = (e) => e.slot === String(slot) && (host == null || e.host == null || sameHost(e.host, host));
   const eligible = (Array.isArray(pool) ? pool : []).filter((e) => e && typeof e.label === 'string' && !isFailed(e));
   if (!eligible.length) {
     return none('no eligible runner: FACTORY_RUNNER_SLOTS lists no other slot for this class; a human adds a slot label or checks this runner');

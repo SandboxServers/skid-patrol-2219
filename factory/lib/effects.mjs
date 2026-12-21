@@ -435,14 +435,6 @@ function stopEffectsRaw(agent, stop, ctx) {
 }
 
 /**
- * @param {string} agent
- * @param {object} out  validated agent output
- * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean, livePr?: { body: string, issue: number } }} ctx
- *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent).
- *   `livePr` is the pull request's body as GitHub has it now and the issue it links to; apply reads it only for a fix
- *   run whose result states `closes` (#118). Absent (a dry run) means no closing line is changed.
- */
-/**
  * The escape check for a triage result, or null when there is none: only a non-duplicate `bug` gets one (#72).
  * `esc` is the candidates file cmdRun wrote ({candidates, searched}); absent or empty, the check says no PR owns it.
  * Apply uses the same result for its comment and for run.json, so the two cannot disagree.
@@ -455,6 +447,14 @@ export function escapeCheckFor(out, esc) {
   return { check, candidate, searched: Array.isArray(esc?.searched) ? esc.searched : [] };
 }
 
+/**
+ * @param {string} agent
+ * @param {object} out  validated agent output
+ * @param {{ hop: number, subject: object, data?: object, perf?: object, runUrl?: string, defaultBranch?: string, pushed?: boolean, livePr?: { body: string, issue: number } }} ctx
+ *   `pushed` is false when the apply job pushed nothing for this run (unknown, as in a dry run, if absent).
+ *   `livePr` is the pull request's body as GitHub has it now and the issue it links to; apply reads it only for a fix
+ *   run whose result states `closes` (#118). Absent (a dry run) means no closing line is changed.
+ */
 export function planEffects(agent, out, ctx) {
   const fx = stamp(planEffectsRaw(agent, out, ctx), ctx.round);
   const n = ctx.subject?.number;

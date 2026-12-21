@@ -270,11 +270,6 @@ export function resumeBlock(resume, { nonce = randomBytes(6).toString('hex') } =
 }
 
 /**
- * `threads` is the pull request's review threads, given only for pull request subjects (reviewers and fixers
- * on a PR). Reviewers are told to close their own; fixers to answer.
- * `resume` is set only when cmdRun restored a checkpoint for this run (#91); absent, the prompt is unchanged.
- */
-/**
  * The escape candidates for a triage run (#72): merged PRs that touched the paths the report names, from git.
  * The model only chooses among them; it proposes nothing outside the list.
  */
@@ -291,6 +286,11 @@ function escapeBlock(esc) {
   ].join('\n');
 }
 
+/**
+ * `threads` is the pull request's review threads, given only for pull request subjects (reviewers and fixers
+ * on a PR). Reviewers are told to close their own; fixers to answer.
+ * `resume` is set only when cmdRun restored a checkpoint for this run (#91); absent, the prompt is unchanged.
+ */
 export function buildPrompt(agent, { subject, hop, event, data, context, contract, amendments, projectOnly = false, nonce, contextRole = 'subject', threads, dependency, incremental, resume, escape }) {
   const task = TASK[agent];
   if (!task) throw new Error(`no prompt for agent ${agent}`);
