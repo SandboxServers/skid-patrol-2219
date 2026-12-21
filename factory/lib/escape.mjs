@@ -43,7 +43,7 @@ export function extractPaths(text = '', exists = () => true) {
   for (const m of text.matchAll(/\b((?:Source|tests|Content|factory|docs|plugins)\/[A-Za-z0-9_./-]+)/g)) {
     found.add(m[1].replace(/[./]+$/, ''));
   }
-  for (const m of text.matchAll(/\bSkidPatrol[A-Za-z]*\b/g)) found.add(`Source/${m[0]}`);
+  for (const m of text.matchAll(/\bSkidPatrol[A-Za-z]+\b/g)) found.add(`Source/${m[0]}`);
   return [...found].filter((p) => p && !p.includes('..') && exists(p)).sort();
 }
 
@@ -82,8 +82,10 @@ export function attribute({ commits, paths, issuePr = null, defectIsSource = fal
 }
 
 /**
- * Read-only git history for `paths` on `ref`. Returns `attribute` results. Paths that are not in the tree are
- * dropped, and with no resolvable path the answer is `[]` without touching history.
+ * Read-only git history for `paths` on `ref`. Returns `{ candidates, searched }`: `candidates` is the `attribute`
+ * list (empty when nothing scores) and `searched` is the paths that exist in the tree. Paths that are not in the
+ * tree are dropped, and with no resolvable path the answer is `{ candidates: [], searched: [] }` without touching
+ * history. `ref` is the tip that `git log` walks back from; it is not a lower bound. A git failure throws.
  */
 export function candidates({ repoDir, ref = 'origin/main', paths = [], issuePr = null, defectIsSource, fixMergedAt = null, now = Date.now(), limit = MAX_CANDIDATES }) {
   const resolved = paths.filter((p) => !p.includes('..') && existsIn(repoDir, p));
@@ -226,7 +228,7 @@ export function renderEscapeComment({ issue, check, candidate = null, searched =
     '',
     `Miss: **${check.miss}**. ${check.miss_reason}`,
     '',
-    '👤 **You:** reply `/escape accept`, `/escape edit <your wording>` or `/escape discard`. Nothing is filed for you.',
+    '👤 **You:** reply `/escape accept`, `/escape edit <your wording>` or `/escape discard`. Nothing is filed for you. Replies are recorded once the reply route ships.',
   ];
   return `${lines.join('\n')}\n\n${marker({ issue, pr: check.pr, miss: check.miss, proposal_sha: hash })}`;
 }

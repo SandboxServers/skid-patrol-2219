@@ -280,3 +280,29 @@ test('report is deterministic: the same evidence and plan give the same text (id
   };
   assert.equal(build(), build());
 });
+
+test('stalled chain: citations are the newest in-window run keys; out-of-window halts do not count', () => {
+  const halt = (p) => ({ ...p, halted: true, haltedAt: 'code-reviewer' });
+  const prs = [...base(), { number: 6, runs: [1, 2, 3, 4].map((i) => run(6, i)) }].map((p) => {
+    if (p.number === 1) return halt({ ...p, runs: [...p.runs, run(1, 9, { at: at(0.5) })] });
+    if (p.number === 2) return halt(p);
+    if (p.number === 3) return halt({ ...p, runs: p.runs.map((r) => ({ ...r, at: at(30) })) });
+    return p;
+  });
+  const c = detect({ prs, nits: [], now: NOW }).candidates.find((x) => x.signal === 'stalled-chain');
+  assert.deepEqual(c.prs, [1, 2]);
+  assert.ok(c.citations.includes('1-run9'));
+  assert.equal(c.citations.length, 2);
+  // with PR 2 also stale, only one in-window halt remains: no candidate
+  const prs2 = prs.map((p) => (p.number === 2 ? { ...p, runs: p.runs.map((r) => ({ ...r, at: at(30) })) } : p));
+  assert.equal(detect({ prs: prs2, nits: [], now: NOW }).candidates.some((x) => x.signal === 'stalled-chain'), false);
+});
+
+test('report: a class both accepted and dropped is reported as proposed, not dropped', () => {
+  const detected = detect({ prs: base(), nits: nitRepeat(), now: NOW });
+  const key = detected.candidates[0].class_key;
+  const plan = { accepted: [{ class_key: key }], reportOnly: [], dropped: [{ class_key: key, reason: 'dup' }] };
+  const text = buildReport({ week: '2026-12-14', detected, plan });
+  assert.match(text, /proposed in this PR/);
+  assert.doesNotMatch(text, /not opened: dup/);
+});

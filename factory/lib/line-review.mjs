@@ -85,10 +85,17 @@ export function detect({ prs, nits = [], now, days = THRESHOLDS.windowDays }) {
   }
 
   // 4. Stalled chain: 2+ chains halted at the same step.
+  // Only chains halted within the window count. Each carries its newest run key, so the proposal has a citation.
   const halted = new Map();
-  for (const p of prs) if (p.halted && p.haltedAt) halted.set(p.haltedAt, [...(halted.get(p.haltedAt) ?? []), p.number]);
+  for (const p of prs) {
+    if (!p.halted || !p.haltedAt || !p.runs.some((r) => inWindow(r.at, now, days))) continue;
+    const newest = [...p.runs].sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
+    halted.set(p.haltedAt, [...(halted.get(p.haltedAt) ?? []), { number: p.number, key: newest?.key ?? null }]);
+  }
   for (const [step, list] of halted) {
-    if (list.length >= THRESHOLDS.stalledChains) out.candidates.push({ class_key: `stall/${step}`, signal: 'stalled-chain', prs: list, citations: [] });
+    if (list.length >= THRESHOLDS.stalledChains) {
+      out.candidates.push({ class_key: `stall/${step}`, signal: 'stalled-chain', prs: list.map((x) => x.number), citations: list.map((x) => x.key).filter(Boolean) });
+    }
   }
 
   return out;
@@ -193,9 +200,10 @@ export function buildReport({ week, detected, plan, inProgress = new Map() }) {
   }
 
   const status = new Map();
-  for (const a of plan.accepted) status.set(a.class_key, 'proposed in this PR');
-  for (const r of plan.reportOnly) status.set(r.class_key, 'report only, see below');
+  // Later writes win: dropped first, then report-only, then accepted, so an accepted class is never reported as dropped.
   for (const d of plan.dropped) status.set(d.class_key, `not opened: ${oneLine(d.reason, 160)}`);
+  for (const r of plan.reportOnly) status.set(r.class_key, 'report only, see below');
+  for (const a of plan.accepted) status.set(a.class_key, 'proposed in this PR');
 
   out.push('## Candidates', '');
   if (!detected.candidates.length) out.push('None this week.', '');

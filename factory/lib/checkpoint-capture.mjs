@@ -15,7 +15,6 @@ const EXCLUDED = [':(exclude)out', ':(exclude)transcript'];
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
-/** A refusal: the checkpoint is not kept, and the reason says why. Anything else is a failed capture, also not kept. */
 /**
  * The run-metadata paths (out/, transcript/) in a branch's file list. The bundle and push guards refuse a branch
  * that carries any: those records are never committed (#177).
@@ -24,6 +23,7 @@ export function committedRunMetadata(files) {
   return runMetadataPaths(files);
 }
 
+/** A refusal: the checkpoint is not kept, and the reason says why. Anything else is a failed capture, also not kept. */
 export class Refused extends Error {}
 
 /** Runs git in `repo`. Output is returned as text and as a buffer (a patch can carry binary data). */

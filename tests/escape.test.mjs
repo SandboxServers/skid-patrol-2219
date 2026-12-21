@@ -347,3 +347,9 @@ test('cli: apply --dry-run on a triage result plans the escape comment from esca
   assert.equal(bad.length, 1);
   assert.match(bad[0].body, /No merged PR clearly owns this/);
 });
+
+test('extractPaths: a bare SkidPatrol is not a module path, SkidPatrolSkid is', () => {
+  const all = () => true;
+  assert.deepEqual(extractPaths('SkidPatrol crashes on boot', all), []);
+  assert.deepEqual(extractPaths('SkidPatrol and SkidPatrolSkid', all), ['Source/SkidPatrolSkid']);
+});

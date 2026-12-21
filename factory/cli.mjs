@@ -1168,7 +1168,6 @@ async function cmdFinalize(a) {
   catch (e) { console.error(`finalize: step outputs not written: ${e.message}`); }
 }
 
-/** Add fields to out/run.json when it exists, so the finalizer can name what landed or was dropped. Never throws. */
 /**
  * The escape candidates for a triage run (#72): the paths its title and body name that exist in the tree, and the
  * merged PRs that touched them. Read-only git; a git failure leaves no candidates, and the check says so.
@@ -1192,6 +1191,7 @@ function readEscapeCandidates(outDir) {
   catch (e) { console.error(`escape candidates not read: ${e.message}`); return undefined; }
 }
 
+/** Add fields to out/run.json when it exists, so the finalizer can name what landed or was dropped. Never throws. */
 function mergeRunJson(outDir, fields) {
   try {
     const f = join(outDir, 'run.json');
@@ -2043,7 +2043,10 @@ async function markLanded(gh, effects, runId, repo) {
   for (const [i, e] of effects.entries()) {
     if (e.op === 'createPr') {
       const owner = String(repo ?? gh.repo).split('/')[0];
-      const [open] = await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
+      // The docs head reads through openDocsPrs, the one docs lookup (#150); other heads keep their own query.
+      const [open] = e.head === DOCS_BRANCH
+        ? await openDocsPrs(gh)
+        : await gh.req('GET', `/repos/{repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${e.head}`)}&base=${encodeURIComponent(e.base)}`);
       if (open) { e.result = open; e.landed = 'an open pull request for the head already exists'; }
     } else if (e.op === 'comment') {
       const tag = republishEffectTag(runId, i);
@@ -2303,12 +2306,17 @@ async function cmdInfra(a) {
   process.exitCode = 2;
 }
 
-/** escape candidates --paths <a,b> [...] [--since <ref>] [--limit 5]: read-only attribution for a defect. No model, no writes. */
+/**
+ * escape candidates --paths <a,b> [...] [--since <ref>] [--limit 5]: read-only attribution for a defect. No model, no writes.
+ * `--since <ref>` is the tip that `git log` walks back from (default origin/main); it is not a lower bound on time.
+ * `--limit` is clamped to 1..5.
+ */
 async function cmdEscape(a) {
   const [sub] = a._.slice(1);
   if (sub !== 'candidates' || a.paths === undefined && a._.length < 3) throw new Error('usage: escape candidates --paths <p,...> [--since <ref>] [--limit 5]');
   const paths = [...(typeof a.paths === 'string' ? a.paths.split(',') : []), ...a._.slice(2)].map((p) => p.trim()).filter(Boolean);
-  const limit = Math.min(Number(a.limit ?? 5) || 5, 5);
+  const requested = Math.trunc(Number(a.limit ?? 5));
+  const limit = Number.isFinite(requested) ? Math.min(Math.max(requested, 1), 5) : 5;
   const issuePr = a.issue_pr === undefined || a.issue_pr === true ? null : Number(a.issue_pr);
   const result = candidates({
     repoDir: resolve(a.repo ?? '.'),
